@@ -67,6 +67,9 @@ class FakeDriver(RuntimeDriver):
         self.calls.append(("prepare",))
         return {"firewall": True}
 
+    def refresh_companions(self):
+        self.calls.append(("refresh_companions",))
+
     @staticmethod
     def image_id(image):
         return "sha256:id-" + image.rsplit(":", 1)[1][-12:]

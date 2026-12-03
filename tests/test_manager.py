@@ -480,6 +480,30 @@ async def test_prepare_failure_is_kept(manager, driver):
     assert manager.prepare_error == "firewall missing"
 
 
+async def test_companion_images_refresh_between_prepares(manager, driver, cfg):
+    """A new companion image (e.g. a bdh-aec fix) is pulled within minutes, not at the next hourly prepare()."""
+    assert cfg.companion_refresh_interval < cfg.firewall_interval
+
+    def refreshes():
+        return driver.calls.count(("refresh_companions",))
+
+    await manager.tick(1000.0)
+    assert driver.calls.count(("prepare",)) == 1
+    await manager.tick(1000.0 + cfg.companion_refresh_interval / 2)
+    assert refreshes() == 0
+    await manager.tick(1001.0 + cfg.companion_refresh_interval)
+    assert refreshes() == 1
+    assert driver.calls.count(("prepare",)) == 1
+
+
+async def test_companion_refresh_failure_keeps_the_loop_alive(manager, driver, cfg):
+    def boom():
+        raise DriverError("registry down")
+
+    await manager.tick(1000.0)
+    driver.refresh_companions = boom
+    await manager.tick(1001.0 + cfg.companion_refresh_interval)
+
 NEW_PREFIX = "ghcr.io/blackdiamondhub/"
 
 
