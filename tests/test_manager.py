@@ -342,6 +342,70 @@ async def test_stopped_apps_are_not_restarted(manager, driver):
     assert driver.containers["hello"]["running"] is False
 
 
+async def test_hold_keeps_on_demand_app_up_until_released(manager, driver, catalog, clock, cfg):
+    await installed(manager)
+    await manager.start("hello")
+    manager.hold("hello", "timer-1", clock() + 3 * cfg.idle_timeout, "Pasta")
+    clock.advance(2 * cfg.idle_timeout)
+    again = Manager(cfg, driver, catalog, clock=clock)  # holds survive a supervisor restart
+    await again.reconcile_app("hello")
+    assert driver.containers["hello"]["running"] is True
+    assert list(again.view(again.apps["hello"])["holds"]) == ["timer-1"]
+    again.release("hello", "timer-1")
+    clock.advance(cfg.idle_timeout - 10)  # a full idle window after the release
+    await again.reconcile_app("hello")
+    assert driver.containers["hello"]["running"] is True
+    clock.advance(20)
+    await again.reconcile_app("hello")
+    assert driver.containers["hello"]["running"] is False
+
+
+async def test_hold_expires_and_is_capped(manager, driver, clock, cfg):
+    await installed(manager)
+    await manager.start("hello")
+    view = manager.hold("hello", "flight", clock() + 7 * 24 * 3600)
+    assert view["holds"]["flight"]["until"] == clock() + 24 * 3600
+    clock.advance(24 * 3600 + 1)
+    assert manager.view(manager.apps["hello"])["holds"] == {}
+    await manager.reconcile_app("hello")
+    assert driver.containers["hello"]["running"] is False
+
+
+async def test_hold_count_is_capped(manager):
+    await installed(manager)
+    for n in range(20):
+        manager.hold("hello", f"t{n}", manager.clock() + 60)
+    with pytest.raises(ConflictError):
+        manager.hold("hello", "t20", manager.clock() + 60)
+    manager.hold("hello", "t0", manager.clock() + 120)  # renewing one is fine
+
+
+async def test_scheduled_wake_starts_idle_app_once(manager, driver, clock, cfg):
+    await installed(manager)
+    manager.wake_at("hello", "AS341", clock() + 3600, "AS 341 to SFO")
+    await manager.run_wakes()
+    assert not driver.containers.get("hello", {}).get("running")
+    clock.advance(3601)
+    await manager.run_wakes()
+    await settle(manager)
+    assert driver.containers["hello"]["running"] is True
+    assert manager.apps["hello"]["wakes"] == {}
+    await manager.stop("hello", desired=IDLE)
+    await manager.run_wakes()
+    assert driver.containers["hello"]["running"] is False
+
+
+async def test_scheduled_wake_leaves_admin_stopped_app_alone(manager, driver, clock):
+    await installed(manager)
+    await manager.start("hello")
+    await manager.stop("hello")
+    manager.wake_at("hello", "w", clock() + 10)
+    clock.advance(11)
+    await manager.run_wakes()
+    assert driver.containers["hello"]["running"] is False
+    assert manager.apps["hello"]["wakes"] == {}
+
+
 async def test_upgrade_restarts_running_app(manager, driver):
     await installed(manager)
     await manager.start("hello")

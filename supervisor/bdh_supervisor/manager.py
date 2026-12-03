@@ -11,6 +11,11 @@ from .attest import AttestationError, NoVerification
 from .catalog import CatalogError, same_image
 from .driver import DriverError
 from .models import (
+    MAX_HOLD_S,
+    MAX_HOLDS,
+    MAX_REASON,
+    MAX_WAKE_AHEAD_S,
+    MAX_WAKES,
     AppPlan,
     ImageRef,
     clamp_memory,
@@ -117,6 +122,8 @@ class Manager:
         out["network"] = plan.network
         out["lifecycle"] = plan.lifecycle
         out["memory_mb"] = plan.memory_mb
+        out["holds"] = {k: h for k, h in (rec.get("holds") or {}).items() if h["until"] > self.clock()}
+        out["wakes"] = rec.get("wakes") or {}
         out["upstream"] = T.upstream(self.cfg, plan)
         out["previous_version"] = (rec.get("previous") or {}).get("version")
         out["rollback_available"] = bool((rec.get("previous") or {}).get("snapshot"))
@@ -374,6 +381,64 @@ class Manager:
         state = await asyncio.to_thread(self.driver.state, app_id)
         return {"app_id": app_id, "running": state.running, "desired": rec["desired"]}
 
+    # -- holds and scheduled wakes ----------------------------------------
+    # Persisted (unlike activity) so a supervisor restart doesn't drop a running timer.
+
+    def _put_entry(self, app_id, field, key, at_field, at, limit, cap, reason):
+        rec = self.get(app_id)
+        now = self.clock()
+        entries = {k: v for k, v in (rec.get(field) or {}).items() if v[at_field] > now}
+        if at <= now:
+            entries.pop(key, None)
+        else:
+            if key not in entries and len(entries) >= cap:
+                raise ConflictError(f"{app_id} already has {cap} {field}")
+            entries[key] = {at_field: min(at, now + limit), "reason": reason[:MAX_REASON]}
+        rec[field] = entries
+        return rec
+
+    def hold(self, app_id, key, until, reason=""):
+        """Keep ``app_id`` from idling until ``until`` (capped at MAX_HOLD_S ahead)."""
+        rec = self._put_entry(app_id, "holds", key, "until", until, MAX_HOLD_S, MAX_HOLDS, reason)
+        # Ending or clearing a hold leaves a full idle window from now.
+        rec["last_activity"] = self.clock()
+        self.save()
+        return self.view(rec)
+
+    def release(self, app_id, key):
+        return self.hold(app_id, key, 0)
+
+    def wake_at(self, app_id, key, at, reason=""):
+        """Start ``app_id`` at ``at`` (up to MAX_WAKE_AHEAD_S ahead) if it's asleep then."""
+        rec = self._put_entry(app_id, "wakes", key, "at", at, MAX_WAKE_AHEAD_S, MAX_WAKES, reason)
+        self.save()
+        return self.view(rec)
+
+    def cancel_wake(self, app_id, key):
+        return self.wake_at(app_id, key, 0)
+
+    def held(self, rec, now):
+        return any(h["until"] > now for h in (rec.get("holds") or {}).values())
+
+    async def run_wakes(self):
+        """Start idle apps whose scheduled wake is due (an admin's stop still wins)."""
+        now = self.clock()
+        for app_id, rec in list(self.apps.items()):
+            wakes = rec.get("wakes") or {}
+            due = [k for k, w in wakes.items() if w["at"] <= now]
+            if not due:
+                continue
+            for k in due:
+                wakes.pop(k)
+            self.save()
+            if rec.get("desired") == STOPPED:
+                continue
+            if rec.get("desired") == RUNNING:
+                rec["last_activity"] = now
+                continue
+            log.info("%s: scheduled wake (%s)", app_id, ", ".join(due))
+            await self._restart_quietly(app_id)
+
     async def delete(self, app_id, purge_data=False):
         async with self.lock(app_id):
             self.get(app_id)
@@ -455,7 +520,8 @@ class Manager:
                 if rec.get("failures") and now - rec.get("last_start", 0) > self.cfg.stable_after:
                     rec["failures"], rec["error"] = 0, ""
                     self.save()
-                if plan.lifecycle == "on_demand" and now - rec.get("last_activity", 0) > self.cfg.idle_timeout:
+                if (plan.lifecycle == "on_demand" and not self.held(rec, now)
+                        and now - rec.get("last_activity", 0) > self.cfg.idle_timeout):
                     log.info("%s idle; stopping", app_id)
                     rec["desired"] = IDLE
                     self.save()
@@ -519,6 +585,8 @@ class Manager:
                               or now - self._polled_at > self.cfg.catalog_poll_interval):
             self._polled_at = now
             await self.poll_catalog()
+        if self.prepared:
+            await self.run_wakes()
         for app_id in list(self.apps):
             await self.reconcile_app(app_id)
 

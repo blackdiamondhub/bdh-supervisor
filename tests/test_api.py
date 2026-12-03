@@ -111,3 +111,15 @@ def test_rollback_and_catalog_refresh(client, driver, catalog):
     assert r.status_code == 200 and r.json()["installed_version"] == "1.0.0"
     assert client.post("/catalog/refresh").json() == {"upgraded": []}
     assert client.post("/runtime/refresh").status_code == 404
+
+
+def test_holds_and_wakes(client):
+    client.put("/apps/hello", json=body())
+    hold = client.put("/apps/hello/holds/timer:1", json={"until": 9e9, "reason": "Pasta"})
+    assert hold.status_code == 200 and hold.json()["holds"]["timer:1"]["reason"] == "Pasta"
+    assert client.put("/apps/hello/holds/a%20b", json={"until": 9e9}).status_code == 422
+    assert client.put("/apps/hello/holds/x", json={"until": 9e9, "reason": "y" * 121}).status_code == 422
+    assert client.delete("/apps/hello/holds/timer:1").json()["holds"] == {}
+    assert "AS341" in client.put("/apps/hello/wakes/AS341", json={"at": 9e9}).json()["wakes"]
+    assert client.delete("/apps/hello/wakes/AS341").json()["wakes"] == {}
+    assert client.put("/apps/nope/holds/x", json={"until": 9e9}).status_code == 404

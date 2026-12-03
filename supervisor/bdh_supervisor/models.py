@@ -15,6 +15,13 @@ LIFECYCLES = ("always", "on_demand")
 COMPANIONS = ("go2rtc", "aec")
 MAX_SLOT = 253
 MIN_MEMORY_MB, DEFAULT_MEMORY_MB, MAX_MEMORY_MB = 48, 96, 256
+# Holds keep an on-demand app up; wakes start it at a set time. An app names its own
+# (e.g. one per timer or flight) and has to renew a hold to keep it past MAX_HOLD_S.
+HOLD_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+MAX_HOLD_S = 24 * 3600
+MAX_WAKE_AHEAD_S = 30 * 24 * 3600
+MAX_HOLDS = MAX_WAKES = 20
+MAX_REASON = 120
 
 
 def valid_app_id(value):
