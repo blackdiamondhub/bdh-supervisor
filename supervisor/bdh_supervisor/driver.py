@@ -40,6 +40,10 @@ class RuntimeDriver(ABC):
         Returns ``{"firewall": bool, ...}``. Called at startup and periodically.
         """
 
+    def refresh_companions(self):
+        """Re-pull the companion image tags (`prepare` does this too); running
+        companions on an older image then show up in `state().stale_companions`."""
+
     @abstractmethod
     def pull(self, app_id, ref):
         """Pull ``ref`` (an :class:`~bdh_supervisor.models.ImageRef`) by digest and

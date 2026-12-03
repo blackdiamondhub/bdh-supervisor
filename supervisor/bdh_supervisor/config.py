@@ -78,6 +78,7 @@ class Config:
     reconcile_interval: int = 15
     catalog_poll_interval: int = 6 * 3600
     firewall_interval: int = 3600
+    companion_refresh_interval: int = 600
     start_timeout: int = 30
     pull_timeout: int = 900
     snapshot_timeout: int = 600
@@ -121,6 +122,7 @@ class Config:
             allow_http=os.environ.get("BDH_ALLOW_HTTP") == "1",
             idle_timeout=_int("BDH_IDLE_TIMEOUT", cls.idle_timeout),
             catalog_poll_interval=_int("BDH_CATALOG_POLL_INTERVAL", cls.catalog_poll_interval),
+            companion_refresh_interval=_int("BDH_COMPANION_REFRESH_INTERVAL", cls.companion_refresh_interval),
             start_timeout=_int("BDH_START_TIMEOUT", cls.start_timeout),
             egress_ports=tuple(
                 int(p) for p in os.environ.get("BDH_EGRESS_PORTS", "80,443").split(",") if p.strip()

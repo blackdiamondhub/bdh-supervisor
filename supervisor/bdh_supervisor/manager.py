@@ -58,6 +58,7 @@ class Manager:
         self.resumed = False
         self.last_poll = None
         self._last_prepare = 0.0
+        self._refreshed_at = 0.0
         self._polled_at = None
 
     # -- persistence -----------------------------------------------------
@@ -502,7 +503,14 @@ class Manager:
         """One reconcile pass; ``now`` is a monotonic timestamp."""
         if not self.prepared or now - self._last_prepare > self.cfg.firewall_interval:
             if await self.prepare():
-                self._last_prepare = now
+                self._last_prepare = self._refreshed_at = now
+        elif self.prepared and now - self._refreshed_at > self.cfg.companion_refresh_interval:
+            # Pick up a new companion image (e.g. a bdh-aec fix) well before the next prepare().
+            self._refreshed_at = now
+            try:
+                await asyncio.to_thread(self.driver.refresh_companions)
+            except Exception as exc:  # noqa: BLE001 - keep the loop alive
+                log.warning("companion refresh failed: %s", exc)
         if self.prepared and not self.resumed:
             await self.resume()
         # Poll on the first prepared pass, not one interval later: Watchtower restarts

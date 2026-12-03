@@ -40,10 +40,10 @@ class DockerDriver(RuntimeDriver):
         self._ensure_network(T.egress_network_spec(self.cfg))
         self.firewall_ok = self.apply_firewall()
         self._ensure_gateway()
-        self._refresh_companion_images()
+        self.refresh_companions()
         return {"firewall": self.firewall_ok}
 
-    def _refresh_companion_images(self):
+    def refresh_companions(self):
         """Re-pull the companions' tags; ``state`` then flags containers on an old image."""
         for name in COMPANIONS:
             ref = T.companion_image(self.cfg, name)
