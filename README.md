@@ -87,7 +87,10 @@ The GitHub org moved from `blackdiamondlodge` to `blackdiamondhub`. Only `ghcr.i
   `aec` ([bdh-aec](https://github.com/blackdiamondhub/bdh-aec), doorbell echo cancellation) is for `lan` apps that also declare `go2rtc`. It runs on the host network as the same unprivileged user with a 128 MB limit. Its HTTP port, `12200+slot`, listens on loopback only. It serves `/aec.ts` to go2rtc and the `/api/talk` websocket, which the app relays from the kiosk after checking who may talk. It relays talk audio through a loopback-only port at `12500+slot` to go2rtc. The app receives its address as `BDH_AEC_URL`.
   Companion images are tags (`BDH_GO2RTC_IMAGE`, `BDH_AEC_IMAGE`). The supervisor re-pulls them every 10 minutes (`BDH_COMPANION_REFRESH_INTERVAL`), and restarts a running app whose companion is on an older image. Stopped apps pick up the new image on their next start. Likewise, each container the supervisor creates is labelled with a hash of its generated spec (`bdh.spec`: image, command, env, go2rtc config, ports, mounts). When a supervisor update changes what it would generate, running apps are recreated once on the next reconcile; containers from before the label existed are recreated once.
 * **Lifecycle**
-  * `on_demand` (default): the app is stopped after 10 minutes without activity (`BDH_IDLE_TIMEOUT`).
+  * `on_demand` (default): the app is stopped after 10 minutes without activity (`BDH_IDLE_TIMEOUT`), or after the manifest's `idle_timeout` (60–3600 s).
+    * **Holds** keep it up past that, e.g. while a timer runs. Each hold has a key, an end time (at most 24 h ahead; renew to keep it longer) and a reason; up to 20 per app. Ending or clearing a hold leaves a full idle window from then.
+    * **Scheduled wakes** start an idle app at a set time (at most 30 days ahead, up to 20 per app), e.g. 2 h before a tracked flight. A wake doesn't start an app an admin stopped.
+    * Holds and wakes are saved, so they survive a supervisor restart.
   * `always`: the app is kept running.
   * Crashed apps are restarted with exponential backoff from 5 s to 300 s. The failure count resets after 10 minutes of stable running.
 
@@ -136,6 +139,10 @@ The API is served over HTTP on the unix socket `BDH_SUPERVISOR_SOCKET` (default 
 | `POST /apps/{id}/stop` | | |
 | `POST /apps/{id}/restart` | `?wait=true` | |
 | `POST /apps/{id}/activity` | | `{running, desired}`. Resets the idle timer and does **not** start the app. |
+| `PUT /apps/{id}/holds/{key}` | `{until, reason}` (Unix time; a past time clears it) | view. Keeps an on-demand app from idling. `409` past 20 holds. |
+| `DELETE /apps/{id}/holds/{key}` | | view |
+| `PUT /apps/{id}/wakes/{key}` | `{at, reason}` (Unix time; a past time cancels it) | view. Starts the app at `at` if it's idle then. `409` past 20 wakes. |
+| `DELETE /apps/{id}/wakes/{key}` | | view |
 | `POST /apps/{id}/rollback` | | view. Restores N-1 and the pre-upgrade `/data` snapshot, and pins the app. `409` if there is nothing to roll back to or an upgrade is in progress. |
 | `GET /apps/{id}/health` | | `{running, healthy, status, exit_code, oom_killed, failures}` |
 | `GET /apps/{id}/logs` | `?lines=200` (max 1000) | text/plain, the last N lines of the app and its companions |
@@ -154,7 +161,9 @@ View fields:
 * Image: `image`, `build`, `pinned`.
 * Runtime: `desired` (`running`, `stopped` or `idle`), `failures`, `last_exit`, `last_activity`.
 * `manifest`: the validated PluginSpec, including `network`, `lifecycle`, `memory_mb` and `companions`.
-* Effective values: `network`, `lifecycle` and `memory_mb`, together with **`upstream`**, the URL the hub proxies to (`http://10.213.<slot>.2:8000`, or `http://127.0.0.1:<9200+slot>` for `lan`).
+* Effective values: `network`, `lifecycle`, `memory_mb` and `idle_timeout`, together with **`upstream`**, the URL the hub proxies to (`http://10.213.<slot>.2:8000`, or `http://127.0.0.1:<9200+slot>` for `lan`).
+* `holds` (`{key: {until, reason}}`, live ones only) and `wakes` (`{key: {at, reason}}`).
+* Keys are `[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}`; reasons are at most 120 characters.
 
 Apps are identified by catalog id (`[a-z0-9][a-z0-9_-]{0,63}`).
 

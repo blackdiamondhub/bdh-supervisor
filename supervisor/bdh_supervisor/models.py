@@ -15,6 +15,14 @@ LIFECYCLES = ("always", "on_demand")
 COMPANIONS = ("go2rtc", "aec")
 MAX_SLOT = 253
 MIN_MEMORY_MB, DEFAULT_MEMORY_MB, MAX_MEMORY_MB = 48, 96, 256
+MIN_IDLE_TIMEOUT, MAX_IDLE_TIMEOUT = 60, 3600
+# Holds keep an on-demand app up; wakes start it at a set time. An app names its own
+# (e.g. one per timer or flight) and has to renew a hold to keep it past MAX_HOLD_S.
+HOLD_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+MAX_HOLD_S = 24 * 3600
+MAX_WAKE_AHEAD_S = 30 * 24 * 3600
+MAX_HOLDS = MAX_WAKES = 20
+MAX_REASON = 120
 
 
 def valid_app_id(value):
@@ -40,6 +48,14 @@ def clamp_memory(value):
     if not isinstance(value, int) or isinstance(value, bool):
         return DEFAULT_MEMORY_MB
     return max(MIN_MEMORY_MB, min(MAX_MEMORY_MB, value))
+
+
+def idle_timeout(manifest, default):
+    """The manifest's ``idle_timeout`` (seconds) clamped to a sane range, else ``default``."""
+    value = (manifest or {}).get("idle_timeout")
+    if not isinstance(value, int) or isinstance(value, bool):
+        return default
+    return max(MIN_IDLE_TIMEOUT, min(MAX_IDLE_TIMEOUT, value))
 
 
 def manifest_companions(manifest):
