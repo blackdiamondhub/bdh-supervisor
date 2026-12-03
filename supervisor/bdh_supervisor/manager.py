@@ -20,7 +20,6 @@ from .models import (
     ImageRef,
     clamp_memory,
     effective_network,
-    idle_timeout,
     manifest_companions,
 )
 
@@ -123,7 +122,6 @@ class Manager:
         out["network"] = plan.network
         out["lifecycle"] = plan.lifecycle
         out["memory_mb"] = plan.memory_mb
-        out["idle_timeout"] = idle_timeout(rec.get("manifest"), self.cfg.idle_timeout)
         out["holds"] = {k: h for k, h in (rec.get("holds") or {}).items() if h["until"] > self.clock()}
         out["wakes"] = rec.get("wakes") or {}
         out["upstream"] = T.upstream(self.cfg, plan)
@@ -523,8 +521,7 @@ class Manager:
                     rec["failures"], rec["error"] = 0, ""
                     self.save()
                 if (plan.lifecycle == "on_demand" and not self.held(rec, now)
-                        and now - rec.get("last_activity", 0) > idle_timeout(rec.get("manifest"),
-                                                                              self.cfg.idle_timeout)):
+                        and now - rec.get("last_activity", 0) > self.cfg.idle_timeout):
                     log.info("%s idle; stopping", app_id)
                     rec["desired"] = IDLE
                     self.save()

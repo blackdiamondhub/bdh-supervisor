@@ -380,19 +380,6 @@ async def test_hold_count_is_capped(manager):
     manager.hold("hello", "t0", manager.clock() + 120)  # renewing one is fine
 
 
-async def test_per_app_idle_timeout(manager, driver, clock):
-    driver.manifest_for("hello", idle_timeout=1800)
-    await installed(manager)
-    await manager.start("hello")
-    assert manager.view(manager.apps["hello"])["idle_timeout"] == 1800
-    clock.advance(1790)
-    await manager.reconcile_app("hello")
-    assert driver.containers["hello"]["running"] is True
-    clock.advance(20)
-    await manager.reconcile_app("hello")
-    assert driver.containers["hello"]["running"] is False
-
-
 async def test_scheduled_wake_starts_idle_app_once(manager, driver, clock, cfg):
     await installed(manager)
     manager.wake_at("hello", "AS341", clock() + 3600, "AS 341 to SFO")
