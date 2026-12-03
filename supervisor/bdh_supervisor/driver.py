@@ -43,6 +43,7 @@ class RuntimeDriver(ABC):
     def refresh_companions(self):
         """Re-pull the companion image tags (`prepare` does this too); running
         companions on an older image then show up in `state().stale_companions`."""
+        return None
 
     @abstractmethod
     def pull(self, app_id, ref):
