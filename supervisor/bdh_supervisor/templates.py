@@ -39,6 +39,8 @@ MANAGED = "bdh.managed"
 SPEC_LABEL = "bdh.spec"
 LOG_CONFIG = {"type": "json-file", "config": {"max-size": "1m", "max-file": "2"}}
 COMPANION_MEMORY_MB = 192
+# 16 simultaneous doorbell streams peaked at ~117 MB on MI (idle ~23 MB).
+AEC_MEMORY_MB = 128
 HELPER_MEMORY_MB = 128
 NO_HEALTHCHECK = {"test": ["NONE"]}
 GO2RTC_PORT = 1984
@@ -270,7 +272,7 @@ def aec_container(cfg, plan):
             "HOME": "/tmp",
         },
         "labels": labels(plan.app_id, "aec"),
-        "host_config": _hardened(COMPANION_MEMORY_MB, cfg.pids_limit, 16, "host", 1.0),
+        "host_config": _hardened(AEC_MEMORY_MB, cfg.pids_limit, 16, "host", 1.0),
         "mounts": [],
         "network": None,
         "ipv4_address": None,

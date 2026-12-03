@@ -193,6 +193,10 @@ def test_aec_lan_sits_beside_go2rtc(cfg):
             ports.add(base + slot)
     assert len(ports) == 4 * 254
     assert {http, talk} == {cfg.lan_aec_port_base + 7, cfg.lan_aec_talk_port_base + 7}
+    # AEC is far lighter than go2rtc, which keeps its larger limit for WebRTC.
+    go2rtc, _ = _go2rtc_args(cfg, p)
+    assert spec["host_config"]["mem_limit"] == "128m"
+    assert go2rtc["host_config"]["mem_limit"] == "192m"
 
 
 @pytest.mark.parametrize("network,companions", [("none", ("go2rtc", "aec")), ("lan", ("aec",))])
