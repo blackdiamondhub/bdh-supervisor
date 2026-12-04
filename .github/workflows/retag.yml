@@ -1,0 +1,73 @@
+name: Retag runtime base
+
+# Points bdh-app-runtime:hub-api-N (stable) or hub-api-N-beta at an
+# already-published runtime image, e.g. to roll the stable base back or to
+# promote a build once its bdh-sdk is final. N comes from the image itself.
+# The stable tag refuses an image whose bdh-sdk is a pre-release.
+#
+#   gh workflow run retag.yml -f source=sha-<commit> -f channel=stable
+#   gh workflow run retag.yml -f source=sha256:<digest> -f channel=beta
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "Published runtime image: sha-<commit> tag or sha256:<digest>"
+        required: true
+      channel:
+        description: "Tag to move"
+        type: choice
+        options: [stable, beta]
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  retag:
+    runs-on: ubuntu-latest
+    env:
+      IMG: ghcr.io/blackdiamondhub/bdh-app-runtime
+      SOURCE: ${{ inputs.source }}
+      CHANNEL: ${{ inputs.channel }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Retag
+        run: |
+          set -euo pipefail
+          case "$SOURCE" in
+            sha256:*) ref="$IMG@$SOURCE" ;;
+            sha-*) ref="$IMG:$SOURCE" ;;
+            *) echo "::error::source must be sha-<commit> or sha256:<digest>"; exit 1 ;;
+          esac
+          digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" == sha256:* ]] || { echo "::error::no digest for $ref"; exit 1; }
+          docker pull -q "$IMG@$digest"
+          sdk=$(docker run --rm --entrypoint python "$IMG@$digest" -c \
+            "import importlib.metadata as m; print(m.version('bdh-sdk'))")
+          api=$(docker run --rm --entrypoint cat "$IMG@$digest" /opt/bdh/hub_api)
+          [[ "$api" =~ ^[0-9]+$ ]] || { echo "::error::bad hub_api '$api'"; exit 1; }
+          pre=$(python3 -c "import sys; sys.path.insert(0, 'scripts'); import sdk_channel; \
+            print(str(sdk_channel.is_prerelease(sys.argv[1])).lower())" "$sdk")
+          tag="hub-api-$api"
+          if [ "$CHANNEL" = beta ]; then
+            tag="$tag-beta"
+          elif [ "$pre" = true ]; then
+            echo "::error::$IMG@$digest has bdh-sdk $sdk (a pre-release); the stable $tag only takes a final SDK"
+            exit 1
+          fi
+          docker buildx imagetools create -t "$IMG:$tag" "$IMG@$digest"
+          now=$(docker buildx imagetools inspect "$IMG:$tag" --format '{{json .Manifest}}' | jq -r .digest)
+          [ "$now" = "$digest" ] || { echo "::error::$IMG:$tag is $now, wanted $digest"; exit 1; }
+          echo "### \`$IMG:$tag\` -> \`$digest\` (bdh-sdk $sdk)" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -29,6 +29,25 @@ jobs:
       - name: Hub API version
         id: api
         run: echo "hub_api=$(sed -n 's/^ARG HUB_API=//p' runtime/Dockerfile)" >> "$GITHUB_OUTPUT"
+      - name: Runtime tags
+        # hub-api-N-beta always follows main. The stable hub-api-N only moves
+        # when the pinned bdh-sdk is a final release: the catalog builds stable
+        # app versions on hub-api-N and beta versions on hub-api-N-beta, so a
+        # pre-release SDK never reaches stable hubs.
+        id: tags
+        run: |
+          out=$(python3 scripts/sdk_channel.py runtime/requirements.in)
+          echo "$out" | tee -a "$GITHUB_OUTPUT"
+          prerelease=$(sed -n 's/^prerelease=//p' <<<"$out")
+          img=ghcr.io/blackdiamondhub/bdh-app-runtime
+          api=${{ steps.api.outputs.hub_api }}
+          {
+            echo "tags<<EOF"
+            echo "$img:hub-api-$api-beta"
+            echo "$img:sha-${{ github.sha }}"
+            [ "$prerelease" = true ] || echo "$img:hub-api-$api"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
       - name: bdh-app-runtime
         id: runtime
         uses: docker/build-push-action@v6
@@ -36,21 +55,28 @@ jobs:
           context: .
           file: runtime/Dockerfile
           push: true
-          tags: |
-            ghcr.io/blackdiamondhub/bdh-app-runtime:hub-api-${{ steps.api.outputs.hub_api }}
-            ghcr.io/blackdiamondhub/bdh-app-runtime:sha-${{ github.sha }}
-          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.blackdiamondlodge.bdh.sdk=${{ steps.tags.outputs.version }}
       - uses: actions/attest-build-provenance@v2
         with:
           subject-name: ghcr.io/blackdiamondhub/bdh-app-runtime
           subject-digest: ${{ steps.runtime.outputs.digest }}
           push-to-registry: true
       - name: Base digest
-        # The catalog builder builds every app FROM this digest (it resolves
-        # hub-api-N itself; a new digest there means a rebuild of all apps).
+        # The catalog builder builds apps FROM these digests (it resolves
+        # hub-api-N and hub-api-N-beta itself; a new digest there means a
+        # rebuild of that channel's apps).
         run: |
           echo "ghcr.io/blackdiamondhub/bdh-app-runtime@${{ steps.runtime.outputs.digest }}"
-          echo "### bdh-app-runtime: \`ghcr.io/blackdiamondhub/bdh-app-runtime@${{ steps.runtime.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### bdh-app-runtime: \`ghcr.io/blackdiamondhub/bdh-app-runtime@${{ steps.runtime.outputs.digest }}\`"
+            echo "bdh-sdk ${{ steps.tags.outputs.version }} (pre-release: ${{ steps.tags.outputs.prerelease }}); tags:"
+            echo '```'
+            echo "${{ steps.tags.outputs.tags }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: bdh-supervisor
         id: supervisor
         uses: docker/build-push-action@v6
