@@ -10,8 +10,8 @@ asgiref==3.13.0 \
     # via
     #   channels
     #   django
-bdh-sdk @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.62.0b2/bdh_sdk-0.62.0b2-py3-none-any.whl \
-    --hash=sha256:dc40a0941d8d43ead1929775a1c81ea9e874314ee17b383d1601517b39c7e3b8
+bdh-sdk @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.62.0/bdh_sdk-0.62.0-py3-none-any.whl \
+    --hash=sha256:101b413d911a98a65cda85fe589cfc4de252354ba6c5f1ee7475f1455c2dbe93
     # via -r runtime/requirements.in
 certifi==2026.10.23 \
     --hash=sha256:a9895e6e2758b371e0545e321a3a8fd1fcfd9829ada8824a936dfb16aaaf36cd \
