@@ -4,10 +4,12 @@ Runs Black Diamond Hub apps, each in its own hardened container built from its o
 
 | Image | Tags | What it is |
 |---|---|---|
-| `ghcr.io/blackdiamondhub/bdh-app-runtime` | `hub-api-2`, `sha-<commit>` | The **base** every app image is built `FROM`. It contains only the common runtime: Python 3.13, Django, uvicorn (one worker), whitenoise, requests, websocket-client, channels, websockets and the pinned `bdh-sdk`. It also ships `/opt/bdh/constraints.txt` (its exact pins), `/opt/bdh/check.py` and `/opt/bdh/hub_api`, and is labelled `org.blackdiamondlodge.bdh.runtime=1` and `org.blackdiamondlodge.bdh.hub_api=2`. App libraries are **not** in the base. |
+| `ghcr.io/blackdiamondhub/bdh-app-runtime` | `hub-api-2`, `hub-api-2-beta`, `sha-<commit>` | The **base** every app image is built `FROM`. It contains only the common runtime: Python 3.13, Django, uvicorn (one worker), whitenoise, requests, websocket-client, channels, websockets and the pinned `bdh-sdk`. It also ships `/opt/bdh/constraints.txt` (its exact pins), `/opt/bdh/check.py` and `/opt/bdh/hub_api`, and is labelled `org.blackdiamondlodge.bdh.runtime=1`, `org.blackdiamondlodge.bdh.hub_api=2` and `org.blackdiamondlodge.bdh.sdk=<bdh-sdk version>`. App libraries are **not** in the base. |
 | `ghcr.io/blackdiamondhub/bdh-supervisor` | `latest`, `sha-<commit>` | The supervisor: a small FastAPI service and the **only** process with the Docker socket. The same image also provides the gateway container and the one-shot firewall helper. |
 
 `publish.yml` pushes both images on every push to `main`, attests them (`actions/attest-build-provenance` with `push-to-registry`), and writes the base digest to the run summary. Both GHCR packages are public, so hubs pull them without credentials.
+
+The base has two channel tags. `hub-api-N-beta` always follows `main`. The stable `hub-api-N` moves only when the `bdh-sdk` pinned in `runtime/requirements.in` is a final release ([`scripts/sdk_channel.py`](scripts/sdk_channel.py) does the PEP 440 check). The catalog builds stable app versions on `hub-api-N` and beta versions on `hub-api-N-beta`, so a pre-release SDK never reaches stable hubs; ship it to beta first and let the final SDK release move both tags. To point a tag at an already-published base (a rollback, say), run `retag.yml`: `gh workflow run retag.yml -f source=sha-<commit> -f channel=stable` (or `channel=beta`, or `source=sha256:<digest>`). It refuses to put a pre-release SDK on the stable tag.
 
 The hub never talks to Docker. It tells the supervisor *which app and which version*, plus what the admin approved. The image comes from the catalog. Mounts, users, capabilities, limits and networking come from platform templates in [`templates.py`](supervisor/bdh_supervisor/templates.py) and are never taken from the request or the image.
 
@@ -15,13 +17,13 @@ The hub never talks to Docker. It tells the supervisor *which app and which vers
 
 Apps don't build images. An app repo publishes a GitHub release with a wheel, a hash-locked lockfile and its manifest (the SDK's `app-release.yml`). The catalog repo's builder workflow (`bdh-app-catalog/.github/workflows/build.yml`) then, for each app:
 
-1. builds `ghcr.io/blackdiamondhub/bdh-app-<id>` from the SDK template, `FROM bdh-app-runtime:hub-api-2@sha256:…`;
+1. builds `ghcr.io/blackdiamondhub/bdh-app-<id>` from the SDK template, `FROM bdh-app-runtime@sha256:…` (the digest of `hub-api-2` for a stable version, `hub-api-2-beta` for a beta);
 2. installs the wheel and its locked dependencies with `pip install --require-hashes -c /opt/bdh/constraints.txt`, runs `pip check`, and fails if any base-owned distribution changed;
 3. runs `compileall` on the app layer and resets `USER` to the non-root user;
 4. smoke-tests the image (imports, migrations, `/_bdh/health`);
 5. pushes the image, attests it, and opens one catalog PR with the new entries.
 
-A base bump rebuilds every app in one matrix run and one catalog PR. Only apps marked `custom_base: true` in the catalog may add raw Dockerfile steps.
+A base bump rebuilds the apps of that channel in one matrix run and one catalog PR. Only apps marked `custom_base: true` in the catalog may add raw Dockerfile steps.
 
 A catalog version entry for an image looks like this:
 
