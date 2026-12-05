@@ -3,7 +3,7 @@ from fastapi.testclient import TestClient
 
 from bdh_supervisor.api import create_app
 
-from .conftest import SUP_TOKEN, TOKEN
+from .conftest import SUP_TOKEN, TOKEN, image_for
 
 
 @pytest.fixture
@@ -123,3 +123,16 @@ def test_holds_and_wakes(client):
     assert "AS341" in client.put("/apps/hello/wakes/AS341", json={"at": 9e9}).json()["wakes"]
     assert client.delete("/apps/hello/wakes/AS341").json()["wakes"] == {}
     assert client.put("/apps/nope/holds/x", json={"until": 9e9}).status_code == 404
+
+
+REBUILT = image_for("hello", "1.0.0", "rebuilt")
+
+
+@pytest.mark.parametrize("bad", [
+    {"expect_image": "alpine"}, {"expect_image": "evil@sha256:" + "0" * 63},
+    {"mode": "install", "expect_image": REBUILT}, {"mode": "settings", "expect_image": REBUILT},
+])
+def test_expect_image_is_a_digest_and_only_for_a_rebuild(client, bad):
+    """The hub names a build to compare against; it can never choose what is pulled."""
+    assert client.put("/apps/hello", json=body(**bad)).status_code == 422
+

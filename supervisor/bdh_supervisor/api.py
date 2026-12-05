@@ -13,7 +13,7 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import attest
 from .catalog import Catalog
@@ -41,6 +41,16 @@ class InstallRequest(BaseModel):
         "install", description="install: install or move to version; settings: runtime settings only "
                                "(version ignored); rebuild: the live version's current catalog build.")
     auto_update: bool | None = Field(None, description="Nightly rebuilds on/off; None keeps the stored value.")
+    expect_image: str | None = Field(
+        None, max_length=512, pattern=r"^[a-z0-9][a-z0-9./_-]*@sha256:[0-9a-f]{64}$",
+        description="rebuild only: the catalog build the hub checked. Compared, never pulled: the "
+                    "supervisor refuses with digest_changed when the catalog now names another.")
+
+    @model_validator(mode="after")
+    def _expect_image_only_for_rebuild(self):
+        if self.expect_image is not None and self.mode != "rebuild":
+            raise ValueError("expect_image is only for mode=rebuild")
+        return self
 
     @field_validator("version")
     @classmethod

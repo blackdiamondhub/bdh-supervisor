@@ -542,29 +542,61 @@ async def test_a_catalog_read_that_aged_on_the_lock_is_read_again(manager, drive
         assert rec["image"] == image_for("hello", "1.0.0", "rebuilt-2") and NEW not in pulls(driver)
 
 
-@pytest.mark.parametrize("pending", ["queued", "failed"])
-async def test_an_admin_rebuild_never_undoes_a_pending_version_install(manager, driver, catalog, pending):
+async def test_an_admin_rebuild_never_undoes_a_pending_version_install(manager, driver, catalog):
     """Reviewer #71-2: an install PUT for 1.1.0 has recorded the new version but
-    its _sync hasn't staged the upgrade yet (or the install failed)."""
+    its _sync hasn't staged the upgrade yet."""
     await rebuilt(manager, catalog)
-    if pending == "failed":
-        catalog.error = CatalogError("hello 1.1.0 is not in the catalog")
-        await installed(manager, version="1.1.0")
-        catalog.error = None
-        assert manager.apps["hello"]["status"] == FAILED
-    else:
-        await manager.put("hello", request(version="1.1.0"))  # no settle: _sync hasn't run
-        assert manager.apps["hello"]["upgrade"] is None
+    await manager.put("hello", request(version="1.1.0"))  # no settle: _sync hasn't run
     rec = manager.apps["hello"]
+    assert rec["upgrade"] is None
     assert (rec["version"], rec["installed_version"]) == ("1.1.0", "1.0.0")
     before = json.loads(json.dumps(rec))
     with pytest.raises(RequestError) as err:
         await manager.put("hello", request(mode="rebuild"))
-    assert err.value.status == 409
-    assert err.value.kind == ("upgrading" if pending == "queued" else "version_pending")
+    assert (err.value.status, err.value.kind) == (409, "upgrading")
     assert manager.apps["hello"] == before and rec["version"] == "1.1.0"
     await settle(manager)
     assert NEW not in pulls(driver)
+
+
+async def test_a_failed_version_update_releases_the_retained_version_for_a_rebuild(manager, driver, catalog):
+    """Ruling #505 item 1: once the 1.1.0 install has failed and stopped, the
+    admin's explicit rebuild of the retained 1.0.0 goes ahead (D4)."""
+    await rebuilt(manager, catalog)
+    catalog.error = CatalogError("hello 1.1.0 is not in the catalog")
+    await installed(manager, version="1.1.0")
+    catalog.error = None
+    rec = manager.apps["hello"]
+    assert rec["status"] == FAILED and not rec.get("upgrade")
+    assert (rec["version"], rec["installed_version"]) == ("1.1.0", "1.0.0")
+    view = await manager.put("hello", request(mode="rebuild", expect_image=NEW))
+    assert view["rebuild_target"]["image"] == NEW
+    assert rec["version"] == "1.0.0"  # the explicit rebuild targets the live version
+    await settle(manager)
+    assert NEW in pulls(driver)
+    assert (rec["installed_version"], rec["image"], rec["status"]) == ("1.0.0", NEW, INSTALLED)
+
+
+async def test_a_rebuild_of_a_build_the_hub_did_not_check_is_refused(manager, driver, catalog):
+    """Ruling #505 item 3: two catalog snapshots for the same version. The hub
+    checked NEW; the catalog now names another build, so nothing is staged."""
+    await rebuilt(manager, catalog)
+    catalog.builds["hello"] = "rebuilt-again"  # published after the hub checked NEW
+    rec = manager.apps["hello"]
+    before = json.loads(json.dumps(rec))
+    with pytest.raises(RequestError) as err:
+        await manager.put("hello", request(mode="rebuild", expect_image=NEW))
+    assert (err.value.status, err.value.kind) == (409, "digest_changed")
+    assert manager.apps["hello"] == before
+    await settle(manager)
+    assert NEW not in pulls(driver)
+    # The build it did check goes ahead; the old-org name of the same digest counts as the same.
+    catalog.builds["hello"] = "rebuilt"
+    legacy = NEW.replace("ghcr.io/blackdiamondhub/", "ghcr.io/blackdiamondlodge/")
+    view = await manager.put("hello", request(mode="rebuild", expect_image=legacy))
+    assert view["rebuild_target"]["image"] == NEW
+    await settle(manager)
+    assert rec["image"] == NEW
 
 
 # -- the HTTP API -------------------------------------------------------------------

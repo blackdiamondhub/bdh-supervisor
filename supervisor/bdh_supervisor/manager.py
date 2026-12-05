@@ -360,7 +360,10 @@ class Manager:
             if rec.get("upgrade") or rec.get("status") == INSTALLING:
                 # INSTALLING covers an install PUT whose _sync hasn't staged its upgrade yet.
                 raise RequestError(409, "upgrading", f"{app_id} is being upgraded")
-            if (rec.get("version") or rec["installed_version"]) != rec["installed_version"]:
+            if (rec.get("status") != FAILED
+                    and (rec.get("version") or rec["installed_version"]) != rec["installed_version"]):
+                # Another version is on its way. A terminal failure releases this:
+                # the admin may rebuild the retained version (D4).
                 raise RequestError(409, "version_pending",
                                    f"{app_id} is set to move to {rec['version']}; "
                                    f"installed_version={rec['installed_version']}")
@@ -377,6 +380,13 @@ class Manager:
                 raise RequestError(409, "needs_approval",
                                    f"{app_id}'s new build asks for more: {', '.join(chk['widened'])}")
             ref = chk["ref"]
+            if req.get("expect_image") and not same_image(req["expect_image"], ref.image,
+                                                         self.cfg.accepted_prefixes):
+                # The hub approved another build than the catalog names now: never
+                # install one it didn't check (it asks the admin to reload).
+                raise RequestError(409, "digest_changed",
+                                   f"{app_id} {ref.version}: the catalog now has {ref.image}, "
+                                   f"not {req['expect_image']}")
             if same_image(rec["image"], ref.image, self.cfg.accepted_prefixes):
                 raise RequestError(409, "current", f"{app_id} already runs the catalog's build")
             changed_runtime = self._apply_settings(rec, req)
