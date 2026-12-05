@@ -2,7 +2,6 @@
 only in each app's 03:00 window (or by an admin's rebuild), one at a time,
 rechecked under the app's lock."""
 import asyncio
-import dataclasses
 import json
 import logging
 import os
@@ -17,7 +16,6 @@ from bdh_supervisor.api import create_app
 from bdh_supervisor.attest import AttestationError
 from bdh_supervisor.catalog import CatalogError
 from bdh_supervisor.manager import FAILED, INSTALLED, INSTALLING, RUNNING, Manager, RequestError, zone
-from bdh_supervisor.models import ImageRef
 
 from .conftest import PREFIX, SUP_TOKEN, TOKEN, image_for, local_ts
 from .test_manager import installed, request, settle
@@ -480,28 +478,120 @@ async def test_an_old_state_file_loads_with_defaults(cfg, driver, catalog, verif
 LEGACY = "ghcr.io/blackdiamondlodge/"
 
 
-async def test_the_legacy_org_prefix_is_not_a_new_build(cfg, driver, catalog, verifier, clock):
-    cfg = dataclasses.replace(cfg, image_prefixes=(PREFIX, LEGACY))
-    manager = Manager(cfg, driver, catalog, verifier, clock=clock)
-    real = catalog.image
+def test_same_image_knows_the_org_rename_under_the_default_config(cfg):
+    from bdh_supervisor.catalog import same_image
+    assert cfg.accepted_prefixes == (PREFIX,), "the deployed default accepts only the new org"
+    old = LEGACY + OLD[len(PREFIX):]
+    assert same_image(old, OLD, cfg.accepted_prefixes) and same_image(OLD, old, cfg.accepted_prefixes)
+    assert not same_image(old, NEW, cfg.accepted_prefixes)
+    assert not same_image("evil.io/blackdiamondhub/" + OLD[len(PREFIX):], OLD, cfg.accepted_prefixes)
 
-    def legacy(app_id, version, hub_api, force=True):
-        ref = real(app_id, version, hub_api, force)
-        return ImageRef(ref.version, LEGACY + ref.image[len(PREFIX):], ref.base, ref.build)
 
-    catalog.image = legacy
-    await installed(manager)
-    assert manager.apps["hello"]["image"].startswith(LEGACY)
-    catalog.image = real  # the catalog now names the same digest under the new org
+async def test_the_legacy_org_prefix_is_not_a_new_build(manager, cfg, driver, catalog, clock):
+    """Reviewer #71-4: default config (new org only); the state file still names
+    the image (and a failed build) under the old org, the catalog the new one."""
+    assert cfg.accepted_prefixes == (PREFIX,)
+    rec = await installed(manager)
+    rec["image"] = LEGACY + OLD[len(PREFIX):]
+    manager.save()
     await night(manager, clock)
-    rec = manager.apps["hello"]
     assert rec["rebuild_available"] is False and len(driver.named("pull")) == 1
+    # A failed build recorded under the old org is still that build.
     catalog.builds["hello"] = "rebuilt"
+    rec["rebuild_failed"] = {"image": LEGACY + NEW[len(PREFIX):], "at": clock()}
     await night(manager, clock, "2026-12-06 03:10")
+    assert len(driver.named("pull")) == 1
+    rec["rebuild_failed"] = None
+    await night(manager, clock, "2026-12-07 03:10")
     assert rec["image"] == NEW and driver.named("pull")[-1][2] == NEW
 
 
+async def _waiting_on(lock):
+    for _ in range(500):
+        if getattr(lock, "_waiters", None):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("nothing waited on the lock")
+
+
+@pytest.mark.parametrize("change", ["newer", "rebuilt-2"])
+async def test_a_catalog_read_that_aged_on_the_lock_is_read_again(manager, driver, catalog, clock, change):
+    """Reviewer #71-1: the pass waits on the app's lock past 60 s; what the
+    catalog says after the wait is what counts."""
+    await rebuilt(manager, catalog)
+    clock.now = local_ts(NIGHT)
+    lock = manager.lock("hello")
+    await lock.acquire()
+    loads = catalog.loads
+    task = asyncio.create_task(manager.poll_catalog())
+    await _waiting_on(lock)
+    assert catalog.loads == loads + 1  # the detection read, fresh when the wait began
+    clock.advance(120)
+    if change == "newer":
+        catalog.newer.add("hello")
+    else:
+        catalog.builds["hello"] = "rebuilt-2"
+    lock.release()
+    await task
+    await settle(manager)
+    assert catalog.loads == loads + 2 and catalog.checked[-1] == ("hello", loads + 2)
+    rec = manager.apps["hello"]
+    if change == "newer":
+        assert rec["image"] == OLD and pulls(driver) == [OLD]
+    else:
+        assert rec["image"] == image_for("hello", "1.0.0", "rebuilt-2") and NEW not in pulls(driver)
+
+
+@pytest.mark.parametrize("pending", ["queued", "failed"])
+async def test_an_admin_rebuild_never_undoes_a_pending_version_install(manager, driver, catalog, pending):
+    """Reviewer #71-2: an install PUT for 1.1.0 has recorded the new version but
+    its _sync hasn't staged the upgrade yet (or the install failed)."""
+    await rebuilt(manager, catalog)
+    if pending == "failed":
+        catalog.error = CatalogError("hello 1.1.0 is not in the catalog")
+        await installed(manager, version="1.1.0")
+        catalog.error = None
+        assert manager.apps["hello"]["status"] == FAILED
+    else:
+        await manager.put("hello", request(version="1.1.0"))  # no settle: _sync hasn't run
+        assert manager.apps["hello"]["upgrade"] is None
+    rec = manager.apps["hello"]
+    assert (rec["version"], rec["installed_version"]) == ("1.1.0", "1.0.0")
+    before = json.loads(json.dumps(rec))
+    with pytest.raises(RequestError) as err:
+        await manager.put("hello", request(mode="rebuild"))
+    assert err.value.status == 409
+    assert err.value.kind == ("upgrading" if pending == "queued" else "version_pending")
+    assert manager.apps["hello"] == before and rec["version"] == "1.1.0"
+    await settle(manager)
+    assert NEW not in pulls(driver)
+
+
 # -- the HTTP API -------------------------------------------------------------------
+
+def test_an_omitted_time_zone_is_never_utc(cfg, driver, catalog, verifier, clock):
+    """Reviewer #71-3: left out keeps the stored zone (none for a new app);
+    '' and an unknown zone mean no nightly rebuilds."""
+    app = create_app(cfg, driver, catalog, verifier, run_background=False)
+    manager = app.state.manager
+    manager.clock = clock
+    with TestClient(app, headers={"Authorization": f"Bearer {SUP_TOKEN}"}) as client:
+        body = {"version": "1.0.0", "token": TOKEN, "slot": 1, "network": "none"}
+        r = client.put("/apps/hello", json=body)
+        assert r.status_code == 202 and r.json()["time_zone"] == ""
+        r = client.put("/apps/hello", json={**body, "time_zone": "America/Vancouver"})
+        assert r.json()["time_zone"] == "America/Vancouver"
+        for mode in ("install", "settings"):
+            r = client.put("/apps/hello", json={**body, "mode": mode})
+            assert r.json()["time_zone"] == "America/Vancouver", mode
+        for tz in ("", "Nowhere/Bogus"):
+            r = client.put("/apps/hello", json={**body, "time_zone": tz})
+            assert r.json()["time_zone"] == tz
+            rec = manager.apps["hello"]
+            for hour in (3, 10, 20):  # 03:00 UTC included
+                assert manager.in_window(rec, local_ts(f"2026-12-05 {hour:02d}:10", "UTC")) is None
+                assert "time zone" in manager._gate(rec, local_ts(f"2026-12-05 {hour:02d}:10", "UTC"))
+
 
 def test_api_modes_flag_and_errors(cfg, driver, catalog, verifier):
     app = create_app(cfg, driver, catalog, verifier, run_background=False)
@@ -587,15 +677,29 @@ async def test_a_night_of_thirty_rebuilds(cfg, driver, catalog, verifier, clock)
     a05 = manager.apps["a05"]
     assert a05["start_pending"] and a05["desired"] == RUNNING and not driver.containers.get("a05")
     assert manager.apps["idler"]["desired"] != RUNNING, "an idle app wasn't stopped during the pass"
+    # Contention (reviewer #71-1): a06, next in line, is busy for 90 s (its lock
+    # held), and a newer a06 is published meanwhile. The pass's read was fresh
+    # when it started waiting; it must read again under the lock and skip a06.
+    a06_lock = manager.lock("a06")
+    await a06_lock.acquire()
     gate.set()
+    await _waiting_on(a06_lock)
+    clock.advance(90)
+    catalog.newer.add("a06")
+    reads_before = catalog.loads
+    a06_lock.release()
     await settle(manager)
+    assert manager.apps["a06"]["image"] == old["a06"], "admitted from a read that aged on the lock"
+    a06_reads = [r for a, r in catalog.checked if a == "a06"]
+    assert a06_reads[-1] > reads_before, "a06 was checked against the read from before the wait"
+    catalog.newer.discard("a06")
     assert driver.containers["a05"]["running"] and driver.containers["a05"]["plan"].image == new["a05"]
 
     cutoff = local_ts("2026-12-05 04:00")
     assert admitted and all(at < cutoff for _, at in admitted), admitted
     assert clock() > cutoff  # the last admitted one finished after 04:00
     done = [a for a in apps if manager.apps[a]["image"] == new[a]]
-    assert "a03" in done and "a07" not in done
+    assert "a03" in done and "a07" not in done and "a06" not in done
     a07 = manager.apps["a07"]
     assert a07["status"] == FAILED and a07["rebuild_failed"]["image"] == new["a07"] and a07["image"] == old["a07"]
     left = [a for a in apps if a not in done and a != "a07"]

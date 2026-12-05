@@ -40,6 +40,7 @@ class FakeCatalog:
         self.clock = None
         self.newer = set()  # apps with a newer version that wins over a rebuild
         self.widen = {}  # app -> what its new build asks for beyond the installed manifest
+        self.checked = []  # (app, read number) per check
 
     def image(self, app_id, version, hub_api, force=True):
         self.calls.append((app_id, version, hub_api))
@@ -54,13 +55,22 @@ class FakeCatalog:
             self.clock.advance(self.load_delay)
         if self.load_error:
             raise self.load_error
-        return {"read": self.loads}
+        # A snapshot: a check against this read sees the catalog as it was then.
+        return {"read": self.loads, "builds": dict(self.builds), "newer": set(self.newer)}
 
     def check(self, data, app_id, version, hub_api, manifest):
         assert data and "read" in data
-        ref = self.image(app_id, version, hub_api, False)
+        self.checked.append((app_id, data["read"]))
+        if getattr(self.image, "__func__", None) is FakeCatalog.image:
+            self.calls.append((app_id, version, hub_api))
+            if self.error:
+                raise self.error
+            build = data["builds"].get(app_id, "")
+            ref = ImageRef(version, image_for(app_id, version, build), BASE, build)
+        else:  # a test replaced image(): follow it
+            ref = self.image(app_id, version, hub_api, False)
         wider = list(self.widen.get(app_id) or [])
-        return {"ref": ref, "newer": app_id in self.newer, "blocked": "needs_approval" if wider else "",
+        return {"ref": ref, "newer": app_id in data["newer"], "blocked": "needs_approval" if wider else "",
                 "widened": wider}
 
 

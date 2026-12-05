@@ -316,7 +316,13 @@ class Manager:
         new = {"token": req["token"], "slot": req["slot"], "approved_network": req["network"],
                "allow_lan": req["allow_lan"]}
         changed = any(rec.get(k) != v for k, v in new.items())
-        rec.update({**new, "time_zone": req["time_zone"], "hub_brand": req["hub_brand"]})
+        rec.update({**new, "hub_brand": req["hub_brand"]})
+        if req.get("time_zone") is not None:
+            rec["time_zone"] = req["time_zone"]
+        else:
+            # Not said: keep the zone the hub sent before; a new app has none
+            # (never UTC by default: no zone means no nightly rebuilds).
+            rec.setdefault("time_zone", "")
         if req.get("auto_update") is not None:
             rec["auto_update"] = bool(req["auto_update"])
         return changed
@@ -351,8 +357,13 @@ class Manager:
                 raise RequestError(409, "version_mismatch",
                                    f"{app_id} runs {rec['installed_version']}, not {req['version']}; "
                                    f"installed_version={rec['installed_version']}")
-            if rec.get("upgrade"):
+            if rec.get("upgrade") or rec.get("status") == INSTALLING:
+                # INSTALLING covers an install PUT whose _sync hasn't staged its upgrade yet.
                 raise RequestError(409, "upgrading", f"{app_id} is being upgraded")
+            if (rec.get("version") or rec["installed_version"]) != rec["installed_version"]:
+                raise RequestError(409, "version_pending",
+                                   f"{app_id} is set to move to {rec['version']}; "
+                                   f"installed_version={rec['installed_version']}")
             try:
                 data = await asyncio.to_thread(self.catalog.load, True)
             except (CatalogError, OSError) as exc:
@@ -1093,23 +1104,38 @@ class Manager:
             return "this build failed before", None
         return "", ref
 
+    async def _fresh(self, data, fetched_at, app_id):
+        """``(data, fetched_at)`` no older than CATALOG_FRESH_S, or None if the
+        re-read failed (the pass stops: stale data never admits a build)."""
+        if self.clock() - fetched_at <= CATALOG_FRESH_S:
+            return data, fetched_at
+        try:
+            data = await asyncio.to_thread(self.catalog.load, True)
+        except (CatalogError, OSError) as exc:
+            left = [a for a in self._available() if a >= app_id]
+            log.warning("rebuilds stopped: catalog unavailable (%s); %d apps left for the next window",
+                        exc, len(left))
+            return None
+        return data, self.clock()
+
     async def _apply_pass(self, data, fetched_at):
         for app_id in self._available():
             reason = self._gate(self.apps.get(app_id), self.clock())
             if reason:
                 log.info("rebuild %s skipped: %s", app_id, reason)
                 continue
-            if self.clock() - fetched_at > CATALOG_FRESH_S:
-                try:
-                    data = await asyncio.to_thread(self.catalog.load, True)
-                except (CatalogError, OSError) as exc:
-                    left = [a for a in self._available() if a >= app_id]
-                    log.warning("rebuilds stopped: catalog unavailable (%s); %d apps left for the next window",
-                                exc, len(left))
-                    return
-                fetched_at = self.clock()
+            fresh = await self._fresh(data, fetched_at, app_id)
+            if fresh is None:
+                return
+            data, fetched_at = fresh
             restart = False
             async with self.lock(app_id):
+                # The lock wait may have aged the catalog read: re-read it here,
+                # under the lock, so what's admitted is what the catalog says now.
+                fresh = await self._fresh(data, fetched_at, app_id)
+                if fresh is None:
+                    return
+                data, fetched_at = fresh
                 rec = self.apps.get(app_id)
                 # Everything again, now: the fetch or the lock wait may have
                 # taken us past the window, and a PUT or rollback may have landed.

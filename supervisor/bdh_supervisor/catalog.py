@@ -30,6 +30,7 @@ import urllib.request
 
 from packaging.version import InvalidVersion, Version
 
+from .config import NEW_ORG, OLD_ORG
 from .models import DIGEST_RE, ImageRef
 
 MAX_CATALOG_BYTES = 4 * 1024 * 1024
@@ -80,12 +81,29 @@ def unprefixed(ref, prefixes):
     return None
 
 
+# Known registry moves, for comparison only: an image recorded under the old
+# org is the same image as the new org's ref with the same name and digest,
+# whether or not the old prefix is still accepted for pulls.
+RENAMED = {f"ghcr.io/{OLD_ORG}/": f"ghcr.io/{NEW_ORG}/"}
+
+
+def _renamed(ref):
+    if isinstance(ref, str):
+        for old, new in RENAMED.items():
+            if ref.startswith(old):
+                return new + ref[len(old):]
+    return ref
+
+
 def same_image(a, b, prefixes):
-    """True if ``a`` and ``b`` are the same name and digest under accepted prefixes."""
+    """True if ``a`` and ``b`` are the same name and digest under accepted
+    prefixes (an image recorded before the org rename counts under the new one)."""
     if a == b:
         return True
-    rest = unprefixed(a, prefixes)
-    return rest is not None and "@" in rest and rest == unprefixed(b, prefixes)
+    prefixes = _prefixes(prefixes)
+    prefixes = (*prefixes, *(RENAMED.get(p, p) for p in prefixes))
+    rest = unprefixed(_renamed(a), prefixes)
+    return rest is not None and "@" in rest and rest == unprefixed(_renamed(b), prefixes)
 
 
 def image_ref(entry, app_id, prefix):

@@ -34,7 +34,8 @@ class InstallRequest(BaseModel):
     slot: int = Field(ge=0, le=MAX_SLOT, description="The app's hub port minus APP_PORT_BASE.")
     network: Literal[NETWORKS] = "none"
     allow_lan: bool = False
-    time_zone: str = Field("UTC", description="IANA zone; '' = unknown (no nightly rebuilds).")
+    time_zone: str | None = Field(None, description="IANA zone; '' = unknown (no nightly rebuilds); "
+                                                    "left out keeps the stored zone (none for a new app).")
     hub_brand: dict = Field(default_factory=dict)
     mode: Literal["install", "settings", "rebuild"] = Field(
         "install", description="install: install or move to version; settings: runtime settings only "
