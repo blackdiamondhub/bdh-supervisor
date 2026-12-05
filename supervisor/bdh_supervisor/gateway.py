@@ -13,12 +13,21 @@ which otherwise has no route anywhere. It offers apps exactly two things:
   (``BDH_EGRESS_PORTS``, default 80,443). The proxy connects to the address it
   checked, so DNS rebinding can't redirect it.
 
+- port 3129: a control listener for the supervisor (``GET /ready``). It only
+  answers connections that arrived on the gateway's own ``bdh-egress``
+  address (``BDH_GATEWAY_CONTROL_NET``); one that arrived on an app network
+  address is closed unread. The supervisor checks a replacement gateway at a
+  spare egress address before swapping it in, then moves it to ``.254``: the
+  listeners are bound to 0.0.0.0, so they keep serving across the move.
+
 The gateway holds no secrets and keeps no state.
 """
 import asyncio
 import ipaddress
+import json
 import logging
 import os
+import signal
 import socket
 import sys
 
@@ -53,6 +62,14 @@ def proxy_allowed_from(local_ip, prefix):
     parts = local_ip.split(".")
     return (len(parts) == 4 and ".".join(parts[:2]) == prefix and parts[3] == "254"
             and parts[2] != "255")
+
+
+def control_allowed_from(local_ip, control_net):
+    """Only connections that arrived on the gateway's bdh-egress address."""
+    try:
+        return ipaddress.ip_address(local_ip) in ipaddress.ip_network(control_net)
+    except ValueError:
+        return False
 
 
 def split_host_port(value, default_port):
@@ -151,12 +168,41 @@ def rewrite_absolute(method, target, version, headers):
 
 
 class Gateway:
-    def __init__(self, broker_target, prefix, egress_ports):
+    def __init__(self, broker_target, prefix, egress_ports, control_net=None, rev=""):
         host, port = split_host_port(broker_target, 8099)
         self.broker = (host, port)
         self.prefix = prefix
         self.egress_ports = frozenset(egress_ports)
+        self.control_net = control_net or f"{prefix}.255.0/24"
+        self.rev = rev
         self.slots = asyncio.Semaphore(MAX_CONNECTIONS)
+
+    async def control(self, reader, writer):
+        local = (writer.get_extra_info("sockname") or ("",))[0]
+        if not control_allowed_from(local, self.control_net):
+            writer.close()
+            return
+        try:
+            method, target, _version, _headers = parse_head(await read_head(reader))
+        except (Denied, TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError):
+            writer.close()
+            return
+        if method == "GET" and target == "/ready":
+            await self._send(writer, 200, "OK", {"ok": True, "rev": self.rev, "address": local})
+        else:
+            await self._send(writer, 404, "Not Found", {"ok": False})
+
+    @staticmethod
+    async def _send(writer, status, reason, payload):
+        body = json.dumps(payload).encode()
+        writer.write(f"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n"
+                     f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+        try:
+            await writer.drain()
+        except ConnectionError:
+            pass
+        finally:
+            writer.close()
 
     async def relay(self, reader, writer):
         async with self.slots:
@@ -209,13 +255,23 @@ class Gateway:
             writer.close()
 
 
-async def serve(relay_port, proxy_port, gateway):
+async def serve(relay_port, proxy_port, gateway, control_port=3129):
     relay = await asyncio.start_server(gateway.relay, "0.0.0.0", relay_port)
     proxy = await asyncio.start_server(gateway.proxy, "0.0.0.0", proxy_port, limit=MAX_HEAD)
-    log.info("gateway: relay :%s -> %s:%s, proxy :%s (ports %s)", relay_port, *gateway.broker,
-             proxy_port, sorted(gateway.egress_ports))
-    async with relay, proxy:
-        await asyncio.gather(relay.serve_forever(), proxy.serve_forever())
+    control = await asyncio.start_server(gateway.control, "0.0.0.0", control_port, limit=MAX_HEAD)
+    log.info("gateway %s: relay :%s -> %s:%s, proxy :%s (ports %s), control :%s (%s)",
+             gateway.rev or "dev", relay_port, *gateway.broker, proxy_port, sorted(gateway.egress_ports),
+             control_port, gateway.control_net)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError):  # pragma: no cover - not the main thread
+            pass
+    async with relay, proxy, control:
+        await stop.wait()
+    log.info("gateway: stopping")
 
 
 def main():
@@ -225,9 +281,12 @@ def main():
         os.environ.get("BDH_BROKER_TARGET", "172.17.0.1:8099"),
         os.environ.get("BDH_SUBNET_PREFIX", "10.213"),
         [int(p) for p in os.environ.get("BDH_EGRESS_PORTS", "80,443").split(",") if p.strip()],
+        control_net=os.environ.get("BDH_GATEWAY_CONTROL_NET") or None,
+        rev=os.environ.get("BDH_GATEWAY_REV", ""),
     )
     asyncio.run(serve(int(os.environ.get("BDH_GATEWAY_RELAY_PORT", "8099")),
-                      int(os.environ.get("BDH_GATEWAY_PROXY_PORT", "3128")), gateway))
+                      int(os.environ.get("BDH_GATEWAY_PROXY_PORT", "3128")), gateway,
+                      int(os.environ.get("BDH_GATEWAY_CONTROL_PORT", "3129"))))
 
 
 if __name__ == "__main__":

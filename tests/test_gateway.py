@@ -1,4 +1,6 @@
 import asyncio
+import json
+import socket
 
 import pytest
 
@@ -103,3 +105,62 @@ async def test_relay_forwards_to_broker():
     rport = relay.sockets[0].getsockname()[1]
     async with broker, relay:
         assert await _request(rport, b"hello") == b"broker:hello"
+
+
+@pytest.mark.parametrize(("local", "net", "ok"), [
+    ("10.213.255.254", "10.213.255.0/24", True), ("10.213.255.250", "10.213.255.0/24", True),
+    ("10.213.7.254", "10.213.255.0/24", False), ("10.213.7.253", "10.213.255.0/24", False),
+    ("", "10.213.255.0/24", False), ("10.213.255.254", "nonsense", False),
+])
+def test_control_only_on_the_egress_address(local, net, ok):
+    assert G.control_allowed_from(local, net) is ok
+
+
+async def _control(control_net):
+    gw = G.Gateway("127.0.0.1:1", "10.213", [443], control_net=control_net, rev="r1")
+    server = await asyncio.start_server(gw.control, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        ready = await _request(port, b"GET /ready HTTP/1.1\r\nHost: x\r\n\r\n")
+        other = await _request(port, b"GET /slots HTTP/1.1\r\nHost: x\r\n\r\n")
+    return ready, other
+
+
+async def test_control_ready_answers_on_the_control_network():
+    ready, other = await _control("127.0.0.0/8")
+    assert ready.startswith(b"HTTP/1.1 200")
+    body = json.loads(ready.split(b"\r\n\r\n", 1)[1])
+    assert body == {"ok": True, "rev": "r1", "address": "127.0.0.1"}
+    assert other.startswith(b"HTTP/1.1 404")
+
+
+async def test_control_closes_connections_from_app_networks_unread():
+    try:
+        ready, other = await _control("10.213.255.0/24")
+    except ConnectionResetError:  # closed with the request unread
+        return
+    assert ready == b"" and other == b""
+
+
+async def test_serve_listens_on_the_control_port_and_stops_on_sigterm():
+    import os
+    import signal
+
+    gw = G.Gateway("127.0.0.1:1", "10.213", [443], control_net="127.0.0.0/8")
+    socks = [socket.socket() for _ in range(3)]
+    for s in socks:
+        s.bind(("127.0.0.1", 0))
+    ports = [s.getsockname()[1] for s in socks]
+    for s in socks:
+        s.close()
+    task = asyncio.create_task(G.serve(ports[0], ports[1], gw, ports[2]))
+    data = b""
+    for _ in range(100):
+        try:
+            data = await _request(ports[2], b"GET /ready HTTP/1.1\r\n\r\n")
+            break
+        except OSError:
+            await asyncio.sleep(0.02)
+    assert data.startswith(b"HTTP/1.1 200")
+    os.kill(os.getpid(), signal.SIGTERM)
+    await asyncio.wait_for(task, 5)

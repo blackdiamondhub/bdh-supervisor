@@ -25,6 +25,7 @@ def all_specs(cfg):
     specs.append(T.data_copy_container("hello", IMAGE, "restore"))
     specs.append(T.manifest_probe("hello", IMAGE))
     specs.append(T.gateway_container(cfg, "supervisor"))
+    specs.append(T.gateway_container(cfg, "supervisor", candidate=True))
     return specs
 
 
@@ -216,3 +217,15 @@ def test_unknown_companion_is_refused(cfg):
 
 def test_labels_opt_out_of_watchtower():
     assert T.labels("hello")["com.centurylinklabs.watchtower.enable"] == "false"
+
+
+def test_gateway_candidate_differs_only_in_name_and_address(cfg):
+    final = T.gateway_container(cfg, "gw@sha256:" + "a" * 64)
+    cand = T.gateway_container(cfg, "gw@sha256:" + "a" * 64, candidate=True)
+    assert (final["name"], final["ipv4_address"]) == (T.GATEWAY_NAME, f"{cfg.subnet_prefix}.255.254")
+    assert (cand["name"], cand["ipv4_address"]) == (T.GATEWAY_NEXT_NAME, f"{cfg.subnet_prefix}.255.250")
+    same = {k: v for k, v in cand.items() if k not in ("name", "ipv4_address")}
+    assert same == {k: v for k, v in final.items() if k not in ("name", "ipv4_address")}
+    env = final["environment"]
+    assert env["BDH_GATEWAY_CONTROL_PORT"] == str(T.GATEWAY_CONTROL_PORT)
+    assert env["BDH_GATEWAY_CONTROL_NET"] == cfg.egress_cidr

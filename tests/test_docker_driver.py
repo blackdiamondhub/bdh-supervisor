@@ -176,7 +176,7 @@ def test_prepare_repulls_companion_tags_best_effort(cfg):
     d._ensure_gateway = lambda: None
     d.api.pull.side_effect = lambda ref: (_ for _ in ()).throw(APIError("offline")) \
         if ref == cfg.go2rtc_image else None
-    assert d.prepare() == {"firewall": True}
+    assert d.prepare()["firewall"] is True
     assert [c.args[0] for c in d.api.pull.call_args_list] == [cfg.go2rtc_image, cfg.aec_image]
 
 

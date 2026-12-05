@@ -7,8 +7,11 @@ import io
 import json
 import logging
 import tarfile
+import threading
+import time
 import urllib.request
 import uuid
+from pathlib import Path
 
 import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
@@ -25,14 +28,22 @@ APP_JSON = "/opt/bdh/app.json"
 BASE_LABEL = "org.blackdiamondlodge.bdh.runtime"
 HUB_API_LABEL = "org.blackdiamondlodge.bdh.hub_api"
 MAX_MANIFEST_BYTES = 256 * 1024
+GATEWAY_READY_TIMEOUT = 20
+GATEWAY_ATTACH_TRIES = 3
+# Retry a failed gateway pull/replace after 1, 2, 5, 15, then every 60 min.
+GATEWAY_BACKOFF = (60, 120, 300, 900, 3600)
 
 
 class DockerDriver(RuntimeDriver):
-    def __init__(self, cfg, client=None):
+    def __init__(self, cfg, client=None, clock=time.monotonic, sleep=time.sleep):
         self.cfg = cfg
         self.client = client or docker.from_env(version="auto", timeout=120)
         self.api = self.client.api
         self.firewall_ok = False
+        self.clock, self._sleep = clock, sleep
+        self._gw_lock = threading.RLock()
+        self._gw_health = {"state": "unknown", "detail": "", "ref": cfg.gateway_ref}
+        self._gw_failures, self._gw_retry_at = 0, 0.0
 
     # -- shared pieces -------------------------------------------------
 
@@ -42,7 +53,7 @@ class DockerDriver(RuntimeDriver):
         self.firewall_ok = self.apply_firewall()
         self._ensure_gateway()
         self.refresh_companions()
-        return {"firewall": self.firewall_ok}
+        return {"firewall": self.firewall_ok, "gateway": self.gateway_health()}
 
     def refresh_companions(self):
         """Re-pull the companions' tags; ``state`` then flags containers on an old image."""
@@ -106,37 +117,238 @@ class DockerDriver(RuntimeDriver):
             labels=wanted_labels, options=spec["options"],
         )
 
-    def _ensure_gateway(self):
-        image_id = self._image_id(self.cfg.supervisor_image)
-        try:
-            c = self.client.containers.get(T.GATEWAY_NAME)
-            if c.status == "running" and c.image.id == image_id:
-                self._connect_gateway_everywhere()
-                return
-            c.remove(force=True)
-        except NotFound:
-            pass
-        self._create(T.gateway_container(self.cfg, self.cfg.supervisor_image), start=True)
-        self._connect_gateway_everywhere()
+    # -- the shared gateway ------------------------------------------------
+    #
+    # The gateway runs its own image (cfg.gateway_ref, pinned by digest and
+    # baked into the supervisor release), so a supervisor-only release leaves
+    # it alone. It is replaced only when its image or spec changes, and then
+    # verify-first: a candidate starts at the spare egress address and must
+    # answer /ready before the old one goes; the candidate is then renamed
+    # and moved to .254 (same process, so no second recreate). If the new one
+    # can't be attached, the previous image comes back. A failed pull keeps
+    # the running gateway and retries with backoff (gateway_tick).
 
-    def _connect_gateway_everywhere(self):
+    def gateway_health(self):
+        return dict(self._gw_health)
+
+    def gateway_tick(self):
+        """Retry a failed gateway update once its backoff has passed."""
+        if self._gw_retry_at and self.clock() >= self._gw_retry_at:
+            try:
+                self._ensure_gateway()
+            except DriverError as exc:
+                log.warning("gateway retry failed: %s", exc)
+        return self.gateway_health()
+
+    def _gw_set(self, state, detail="", **extra):
+        self._gw_health = {"state": state, "detail": detail, "ref": self.cfg.gateway_ref, **extra}
+        if state == "ok":
+            self._gw_failures, self._gw_retry_at = 0, 0.0
+
+    def _gw_backoff(self, state, detail):
+        delay = GATEWAY_BACKOFF[min(self._gw_failures, len(GATEWAY_BACKOFF) - 1)]
+        self._gw_failures += 1
+        self._gw_retry_at = self.clock() + delay
+        self._gw_set(state, detail, retry_in=delay)
+        log.warning("gateway %s: %s (retry in %ss)", state, detail, delay)
+
+    def _gateway_attrs(self, name=T.GATEWAY_NAME):
+        try:
+            return self.api.inspect_container(name)
+        except NotFound:
+            return None
+
+    def _gateway_current(self, attrs, spec, image_id):
+        """Same image (local image ID vs the container's image ID: like for
+        like, never a manifest digest) and same spec stamp."""
+        stamp = ((attrs.get("Config") or {}).get("Labels") or {}).get(T.SPEC_LABEL)
+        return bool(image_id) and attrs.get("Image") == image_id and stamp in self._stamps(spec)
+
+    def _ensure_gateway(self):
+        with self._gw_lock:
+            ref = self.cfg.gateway_ref
+            current = self._gateway_attrs()
+            running = bool(current and (current.get("State") or {}).get("Running"))
+            try:
+                self._ensure_image(ref)
+            except DriverError as exc:
+                if running:
+                    self._gw_backoff("stale", f"{exc}; keeping the running gateway")
+                    self._connect_gateway_everywhere()
+                    return
+                self._gw_backoff("down", str(exc))
+                raise
+            spec = T.gateway_container(self.cfg, ref)
+            image_id = self._image_id(ref)
+            if current is None:
+                adopted = self._adopt_candidate(spec, image_id)
+                if adopted:
+                    return
+            if running and self._gateway_current(current, spec, image_id):
+                self._remove_container(T.GATEWAY_NEXT_NAME)
+                self._connect_gateway_everywhere()
+                self._verify_gateway(spec, image_id)
+                return
+            if not running:
+                # Nothing is serving: no point in a candidate.
+                self._remove_container(T.GATEWAY_NEXT_NAME)
+                self._create(spec, start=True)
+                self._connect_gateway_everywhere()
+                self._verify_gateway(spec, image_id)
+                return
+            self._replace_gateway(spec, image_id, current)
+
+    def _adopt_candidate(self, spec, image_id):
+        """A supervisor stopped between removing the old gateway and renaming
+        the candidate: finish the swap with the candidate instead of a new one."""
+        cand = self._gateway_attrs(T.GATEWAY_NEXT_NAME)
+        if not cand:
+            return False
+        if (cand.get("State") or {}).get("Running") and self._gateway_current(cand, spec, image_id):
+            log.info("gateway: adopting the replacement left by an interrupted swap")
+            self.api.rename(cand["Id"], T.GATEWAY_NAME)
+            self._connect_gateway_everywhere()
+            self._verify_gateway(spec, image_id)
+            return True
+        self._remove_container(T.GATEWAY_NEXT_NAME)
+        return False
+
+    def _replace_gateway(self, spec, image_id, current):
+        self._save_prev(current)
+        cand = T.gateway_container(self.cfg, spec["image"], candidate=True)
+        self._create(cand, start=True, stamp=T.spec_hash(spec))
+        spare = cand["ipv4_address"]
+        if not self._ready(spare, GATEWAY_READY_TIMEOUT):
+            self._remove_container(T.GATEWAY_NEXT_NAME)
+            self._gw_backoff("degraded", f"the new gateway did not answer at {spare}; keeping the old one")
+            return
+        log.info("gateway: replacing %s with %s", current.get("Image", "")[:19], image_id[:19])
+        self._remove_container(T.GATEWAY_NAME)
+        self.api.rename(T.GATEWAY_NEXT_NAME, T.GATEWAY_NAME)
+        self._connect_gateway_everywhere()
+        self._verify_gateway(spec, image_id)
+
+    def _verify_gateway(self, spec, image_id):
+        """Check the gateway answers at .254 and sits on every network it should;
+        repair the attachments, then recreate, then fall back to the previous image."""
+        for attempt in range(GATEWAY_ATTACH_TRIES + 1):
+            missing = self._missing_attachments()
+            if not missing and self._ready(spec["ipv4_address"], GATEWAY_READY_TIMEOUT if attempt else 5):
+                self._gw_set("ok", image_id=image_id, rev=self._gateway_rev(image_id))
+                return True
+            log.warning("gateway: not ready or missing on %s (attempt %s)", missing or "-", attempt + 1)
+            if attempt == GATEWAY_ATTACH_TRIES:
+                break
+            try:
+                self._connect_gateway_everywhere()
+            except (APIError, NotFound) as exc:
+                log.warning("gateway: reattach failed: %s", exc)
+        log.error("gateway: recreating from %s", spec["image"])
+        self._create(spec, start=True)
+        try:
+            self._connect_gateway_everywhere()
+        except (APIError, NotFound) as exc:
+            log.warning("gateway: attach after recreate failed: %s", exc)
+        if not self._missing_attachments() and self._ready(spec["ipv4_address"], GATEWAY_READY_TIMEOUT):
+            self._gw_set("ok", image_id=image_id, rev=self._gateway_rev(image_id))
+            return True
+        prev = self._load_prev()
+        if prev and prev != image_id:
+            log.error("gateway: falling back to the previous image %s", prev[:19])
+            self._create(dict(spec, image=prev), start=True)
+            try:
+                self._connect_gateway_everywhere()
+            except (APIError, NotFound) as exc:
+                log.warning("gateway: attach after fallback failed: %s", exc)
+            self._gw_backoff("degraded", "the new gateway could not be attached; running the previous one")
+            return False
+        self._gw_backoff("degraded", "the gateway could not be attached")
+        return False
+
+    def _missing_attachments(self):
+        want = self._gateway_networks()
+        attrs = self._gateway_attrs() or {}
+        have = {name: (n or {}).get("IPAddress")
+                for name, n in ((attrs.get("NetworkSettings") or {}).get("Networks") or {}).items()}
+        return sorted(name for name, ip in want.items() if have.get(name) != ip)
+
+    def _gateway_networks(self):
+        """{network name: gateway address} for bdh-egress and every app network."""
+        want = {T.EGRESS_NETWORK: T.host_ip(self.cfg, 255, T.GATEWAY_HOST)}
         for net in self.client.networks.list(filters={"label": [f"{T.MANAGED}=1", "bdh.role=network"]}):
             ip = (net.attrs.get("Labels") or {}).get(GATEWAY_IP_LABEL)
             if ip:
-                self._connect_gateway(net, ip)
+                want[net.name] = ip
+        return want
+
+    def _ready(self, ip, timeout):
+        url = f"http://{ip}:{T.GATEWAY_CONTROL_PORT}/ready"
+        deadline = self.clock() + timeout
+        while True:
+            try:
+                with self._urlopen(url, 2) as resp:
+                    if resp.status == 200 and json.loads(resp.read(4096) or b"{}").get("ok"):
+                        return True
+            except (OSError, ValueError):
+                pass
+            if self.clock() >= deadline:
+                return False
+            self._sleep(0.5)
+
+    @staticmethod
+    def _urlopen(url, timeout):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=timeout)
+
+    def _gateway_rev(self, image_id):
+        try:
+            labels = (self.api.inspect_image(image_id).get("Config") or {}).get("Labels") or {}
+        except (APIError, NotFound):
+            return ""
+        return labels.get(T.GATEWAY_REV_LABEL, "")
+
+    def _prev_path(self):
+        return Path(self.cfg.state_dir) / "gateway.prev"
+
+    def _save_prev(self, attrs):
+        try:
+            self._prev_path().write_text(json.dumps({"image_id": attrs.get("Image", ""),
+                                                     "ref": (attrs.get("Config") or {}).get("Image", "")}))
+        except OSError as exc:
+            log.warning("gateway: cannot record the previous image: %s", exc)
+
+    def _load_prev(self):
+        try:
+            image_id = json.loads(self._prev_path().read_text()).get("image_id") or ""
+        except (OSError, ValueError, AttributeError):
+            return ""
+        return image_id if image_id and self._image_id(image_id) else ""
+
+    def _connect_gateway_everywhere(self):
+        with self._gw_lock:
+            self._connect_gateway(self.client.networks.get(T.EGRESS_NETWORK),
+                                  T.host_ip(self.cfg, 255, T.GATEWAY_HOST))
+            for net in self.client.networks.list(filters={"label": [f"{T.MANAGED}=1", "bdh.role=network"]}):
+                ip = (net.attrs.get("Labels") or {}).get(GATEWAY_IP_LABEL)
+                if ip:
+                    self._connect_gateway(net, ip)
 
     def _connect_gateway(self, net, ip):
-        net.reload()
-        for cid, info in (net.attrs.get("Containers") or {}).items():
-            if info.get("Name") == T.GATEWAY_NAME:
-                if (info.get("IPv4Address") or "").split("/")[0] == ip:
-                    return
-                net.disconnect(cid, force=True)
-        net.connect(T.GATEWAY_NAME, ipv4_address=ip)
+        with self._gw_lock:
+            gw = self._gateway_attrs() or {}
+            net.reload()
+            for cid, info in (net.attrs.get("Containers") or {}).items():
+                # By ID: a renamed candidate can still be listed under its old name.
+                if cid == gw.get("Id") or info.get("Name") == T.GATEWAY_NAME:
+                    if (info.get("IPv4Address") or "").split("/")[0] == ip:
+                        return
+                    net.disconnect(cid, force=True)
+            net.connect(T.GATEWAY_NAME, ipv4_address=ip)
 
     # -- containers ----------------------------------------------------
 
-    def _create(self, spec, start=False):
+    def _create(self, spec, start=False, stamp=None):
+        """``stamp`` overrides the spec stamp (a gateway candidate carries the
+        final spec's, so it is current once renamed and moved)."""
         self._remove_container(spec["name"])
         host_kwargs = dict(spec["host_config"])
         mounts = [Mount(m["target"], m["source"], type=m["type"], read_only=m["read_only"])
@@ -149,7 +361,7 @@ class DockerDriver(RuntimeDriver):
             networking = self.api.create_networking_config({spec["network"]: endpoint})
         created = self.api.create_container(
             spec["image"], command=spec["command"], name=spec["name"], user=spec["user"],
-            environment=spec["environment"], labels={**spec["labels"], T.SPEC_LABEL: T.spec_hash(spec)},
+            environment=spec["environment"], labels={**spec["labels"], T.SPEC_LABEL: stamp or T.spec_hash(spec)},
             entrypoint=spec["entrypoint"],
             working_dir=spec.get("working_dir"), healthcheck=spec.get("healthcheck"),
             host_config=host_config, networking_config=networking, detach=True,
@@ -353,12 +565,9 @@ class DockerDriver(RuntimeDriver):
         self._create(T.app_container(self.cfg, plan), start=True)
 
     def _ensure_gateway_running(self):
-        try:
-            c = self.client.containers.get(T.GATEWAY_NAME)
-            if c.status == "running":
-                return
-        except NotFound:
-            pass
+        attrs = self._gateway_attrs()
+        if attrs and (attrs.get("State") or {}).get("Running"):
+            return
         self._ensure_gateway()
 
     def _app_containers(self, app_id):

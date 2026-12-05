@@ -157,6 +157,7 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
     async def healthz():
         return {"ok": True, "prepared": manager.prepared, "error": manager.prepare_error,
                 "firewall": manager.prepare_info.get("firewall"), "hub_api": cfg.hub_api,
+                "gateway": manager.prepare_info.get("gateway") or {},
                 "attestation": cfg.attestation, "last_catalog_poll": manager.last_poll,
                 "apps": len(manager.apps),
                 # Capability flag (#505): PUT modes, auto_update, nightly rebuild window.

@@ -10,6 +10,7 @@ docker run --rm --network host --pid host --cap-add SYS_PTRACE -v /var/run/docke
     -e BDH_DOCKER_TESTS=1 \
     -e BDH_TEST_IMAGES=dist/images.json \
     -e BDH_TEST_SUPERVISOR_IMAGE="${SUPERVISOR_IMAGE:-bdh-supervisor:test}" \
+    -e BDH_TEST_GATEWAY_IMAGE="${GATEWAY_IMAGE:-bdh-gateway:test}" \
     -e BDH_RSS_LIMIT_MB="${BDH_RSS_LIMIT_MB:-70}" \
     -e BDH_RSS_REPORT=dist/rss.json \
     python:3.13 sh -c '
