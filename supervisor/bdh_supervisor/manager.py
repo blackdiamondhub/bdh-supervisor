@@ -102,9 +102,13 @@ def _identity(volume):
 
 # Driver calls that change an app's containers, images or volumes. They all
 # go through ``Manager._docker``, so a caller cancelled under a per-app lock
-# keeps that lock until Docker is done (tests/test_locks.py enforces both).
+# keeps that lock until Docker is done, and shutdown waits for them.
 MUTATING_DRIVER_CALLS = frozenset({"pull", "snapshot", "restore", "gc", "start", "stop", "remove",
                                    "remove_volume"})
+# Driver calls that change shared state (firewall, networks, gateway, companion
+# images). No per-app lock, but they go through ``_docker`` too so shutdown
+# waits for them. tests/test_locks.py enforces both lists.
+SHARED_DRIVER_CALLS = frozenset({"prepare", "refresh_companions"})
 
 
 class Manager:
@@ -164,7 +168,7 @@ class Manager:
         return self.locks.setdefault(app_id, asyncio.Lock())
 
     async def _docker(self, name, *args):
-        """Run a mutating driver call in a thread; a cancel waits for Docker to finish."""
+        """Run a changing driver call in a thread, tracked; a cancel waits for Docker to finish."""
         return await _uncancellable(asyncio.to_thread(getattr(self.driver, name), *args), self)
 
     def get(self, app_id):
@@ -755,7 +759,7 @@ class Manager:
 
     async def prepare(self):
         try:
-            self.prepare_info = await asyncio.to_thread(self.driver.prepare)
+            self.prepare_info = await self._docker("prepare")
             self.prepared, self.prepare_error = True, ""
         except (DriverError, OSError, Exception) as exc:  # noqa: BLE001 - keep the loop alive
             self.prepare_error = str(exc)
@@ -851,7 +855,7 @@ class Manager:
             # Pick up a new companion image (e.g. a bdh-aec fix) well before the next prepare().
             self._refreshed_at = now
             try:
-                await asyncio.to_thread(self.driver.refresh_companions)
+                await self._docker("refresh_companions")
             except Exception as exc:  # noqa: BLE001 - keep the loop alive
                 log.warning("companion refresh failed: %s", exc)
         if self.prepared and not self.resumed:

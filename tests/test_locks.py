@@ -13,6 +13,7 @@ import asyncio
 import inspect
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -20,13 +21,14 @@ import pytest
 from bdh_supervisor import manager as manager_module
 from bdh_supervisor.api import create_app
 from bdh_supervisor.driver import RuntimeDriver
-from bdh_supervisor.manager import MUTATING_DRIVER_CALLS, Manager
+from bdh_supervisor.manager import MUTATING_DRIVER_CALLS, SHARED_DRIVER_CALLS, Manager
 
 from .test_manager import installed, request, settle
 
-# Driver calls that only read, or that never run under a per-app lock.
-READ_ONLY_DRIVER_CALLS = frozenset({"prepare", "refresh_companions", "state", "logs", "stats", "health",
-                                    "data_volumes", "volumes_in_use"})
+TRACKED = MUTATING_DRIVER_CALLS | SHARED_DRIVER_CALLS
+# Driver calls that only read.
+READ_ONLY_DRIVER_CALLS = frozenset({"state", "logs", "stats", "health", "data_volumes", "volumes_in_use"})
+PACKAGE = Path(manager_module.__file__).parent
 
 
 @pytest.fixture
@@ -38,30 +40,39 @@ def manager(cfg, driver, catalog, verifier, clock):
 
 def test_every_driver_call_is_classified():
     methods = {n for n, _ in inspect.getmembers(RuntimeDriver, inspect.isfunction) if not n.startswith("_")}
-    assert methods == MUTATING_DRIVER_CALLS | READ_ONLY_DRIVER_CALLS
-    assert not MUTATING_DRIVER_CALLS & READ_ONLY_DRIVER_CALLS
+    assert methods == MUTATING_DRIVER_CALLS | SHARED_DRIVER_CALLS | READ_ONLY_DRIVER_CALLS
+    assert not MUTATING_DRIVER_CALLS & SHARED_DRIVER_CALLS
+    assert not TRACKED & READ_ONLY_DRIVER_CALLS
 
 
-def test_no_mutating_driver_call_bypasses_the_guard():
-    tree = ast.parse(Path(manager_module.__file__).read_text(encoding="utf-8"))
+def _is_driver(node):
+    return ast.unparse(node).split(".")[-1] == "driver"
+
+
+def test_no_changing_driver_call_bypasses_the_tracked_path():
+    """Anywhere in the package (but the drivers themselves), a changing driver
+    call is only ever named as ``self._docker("<name>", ...)``."""
     raw, guarded = [], set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
+    for path in sorted(PACKAGE.glob("*.py")):
+        if path.name in ("driver.py", "docker_driver.py"):
             continue
-        func = node.func
-        if isinstance(func, ast.Attribute) and func.attr == "_docker":
-            assert isinstance(node.args[0], ast.Constant), ast.unparse(node)
-            guarded.add(node.args[0].value)
-        for arg in node.args:
-            # self.driver.<name> passed anywhere (to_thread, run_in_executor...) or called directly
-            if (isinstance(arg, ast.Attribute) and ast.unparse(arg.value) == "self.driver"
-                    and arg.attr in MUTATING_DRIVER_CALLS):
-                raw.append(ast.unparse(node))
-        if (isinstance(func, ast.Attribute) and ast.unparse(func.value) == "self.driver"
-                and func.attr in MUTATING_DRIVER_CALLS):
-            raw.append(ast.unparse(node))
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            # driver.<name>, self.driver.<name>, manager.driver.<name>: called, passed
+            # to to_thread/run_in_executor, or stored.
+            if isinstance(node, ast.Attribute) and node.attr in TRACKED and _is_driver(node.value):
+                raw.append(f"{path.name}:{node.lineno} {ast.unparse(node)}")
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if (isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2
+                    and _is_driver(node.args[0]) and isinstance(node.args[1], ast.Constant)
+                    and node.args[1].value in TRACKED):
+                raw.append(f"{path.name}:{node.lineno} {ast.unparse(node)}")
+            if isinstance(func, ast.Attribute) and func.attr == "_docker":
+                assert path.name == "manager.py" and isinstance(node.args[0], ast.Constant), ast.unparse(node)
+                guarded.add(node.args[0].value)
     assert raw == [], "use self._docker(...) for: " + "; ".join(raw)
-    assert guarded == MUTATING_DRIVER_CALLS
+    assert guarded == TRACKED
 
 
 # -- the operations ---------------------------------------------------------
@@ -164,8 +175,9 @@ PARAMS = pytest.mark.parametrize(("setup", "method", "expect"), [(s, m, e) for _
                                  ids=[f"{n}-{m}" for n, _, m, _ in CASES])
 
 
-def test_every_mutating_call_is_exercised():
+def test_every_changing_call_is_exercised():
     assert {method for _, _, method, _ in CASES} == MUTATING_DRIVER_CALLS
+    assert {method for method, _ in LOOP_CASES} == SHARED_DRIVER_CALLS
 
 
 def hold_up(driver, method, entered, release, on_return=None):
@@ -282,3 +294,45 @@ def test_shutdown_waits_for_docker_work_in_flight(cfg, driver, catalog, verifier
         assert_ends(await recovered(manager, driver), driver, expect)
 
     asyncio.run(restart())
+
+
+# -- a graceful shutdown with the background loop running ---------------------
+
+def _first_tick(manager):
+    pass  # the first tick prepares
+
+
+def _refresh_tick(manager):
+    manager.prepared = manager.resumed = True
+    manager._last_prepare = time.monotonic()
+    manager._refreshed_at = float("-inf")
+
+
+# (the shared Docker call to hold up, how to make the loop's next tick make it)
+LOOP_CASES = [("prepare", _first_tick), ("refresh_companions", _refresh_tick)]
+
+
+@pytest.mark.parametrize(("method", "setup"), LOOP_CASES, ids=[m for m, _ in LOOP_CASES])
+def test_shutdown_with_the_loop_running_waits_for_shared_docker_work(cfg, driver, catalog, verifier,
+                                                                     method, setup):
+    """Shared work (firewall, networks, gateway, companion pulls) has no per-app
+    lock, but the shutdown still waits for it."""
+    events = []
+
+    async def serve_then_stop():
+        app = create_app(cfg, driver, catalog, verifier)  # with the reconcile loop
+        manager = app.state.manager
+        setup(manager)
+        entered, release = threading.Event(), threading.Event()
+        hold_up(driver, method, entered, release, on_return=lambda: events.append("docker done"))
+        async with app.router.lifespan_context(app):
+            for _ in range(500):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert entered.is_set(), f"the loop never called {method}"
+            threading.Timer(0.3, release.set).start()
+        events.append(("shutdown done", len(manager.inflight)))
+
+    asyncio.run(serve_then_stop())  # then cancels whatever is left
+    assert events == ["docker done", ("shutdown done", 0)]
