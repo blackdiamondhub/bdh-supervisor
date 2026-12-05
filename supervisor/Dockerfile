@@ -26,5 +26,15 @@ RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /tmp/requ
 COPY supervisor/bdh_supervisor /usr/local/lib/python3.13/site-packages/bdh_supervisor
 RUN python -m compileall -q /usr/local/lib/python3.13/site-packages/bdh_supervisor
 
+# The bdh-gateway image released with this supervisor (name@sha256:..., set by
+# publish.yml). Without it (local and CI candidate builds) the supervisor runs
+# the gateway from its own image, as before.
+ARG GATEWAY_REF=""
+LABEL org.blackdiamondhub.bdh.gateway_ref="${GATEWAY_REF}"
+RUN if [ -n "$GATEWAY_REF" ]; then \
+        case "$GATEWAY_REF" in *@sha256:*) ;; *) echo "GATEWAY_REF must be pinned by digest" >&2; exit 1;; esac; \
+        mkdir -p /opt/bdh && printf '%s\n' "$GATEWAY_REF" > /opt/bdh/gateway.ref; \
+    fi
+
 VOLUME ["/state"]
 CMD ["python", "-m", "bdh_supervisor"]

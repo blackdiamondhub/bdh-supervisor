@@ -152,7 +152,7 @@ MUTATING_DRIVER_CALLS = frozenset({"pull", "snapshot", "restore", "gc", "start",
 # Driver calls that change shared state (firewall, networks, gateway, companion
 # images). No per-app lock, but they go through ``_docker`` too so shutdown
 # waits for them. tests/test_locks.py enforces both lists.
-SHARED_DRIVER_CALLS = frozenset({"prepare", "refresh_companions"})
+SHARED_DRIVER_CALLS = frozenset({"prepare", "refresh_companions", "gateway_tick"})
 
 
 class Manager:
@@ -1186,6 +1186,15 @@ class Manager:
                 await self._docker("refresh_companions")
             except Exception as exc:  # noqa: BLE001 - keep the loop alive
                 log.warning("companion refresh failed: %s", exc)
+        if self.prepared:
+            # Retries a failed gateway pull/replace on its own backoff, not the hourly prepare().
+            try:
+                health = await self._docker("gateway_tick")
+            except Exception as exc:  # noqa: BLE001 - keep the loop alive
+                log.warning("gateway check failed: %s", exc)
+            else:
+                if health:
+                    self.prepare_info = {**self.prepare_info, "gateway": health}
         if self.prepared and not self.resumed:
             await self.resume()
         # Poll on the first prepared pass, not one interval later: Watchtower restarts

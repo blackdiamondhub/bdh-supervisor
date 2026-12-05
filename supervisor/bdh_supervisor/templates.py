@@ -33,7 +33,14 @@ UID = "10001:10001"
 APP_PORT = 8000
 GATEWAY_RELAY_PORT = 8099
 GATEWAY_PROXY_PORT = 3128
+GATEWAY_CONTROL_PORT = 3129
 GATEWAY_NAME = "bdh-gateway"
+# A replacement gateway is started under this name at the spare egress
+# address, checked, then renamed and moved to .254 (DockerDriver._replace_gateway).
+GATEWAY_NEXT_NAME = "bdh-gateway-next"
+GATEWAY_HOST = 254
+GATEWAY_SPARE_HOST = 250
+GATEWAY_REV_LABEL = "org.blackdiamondhub.bdh.gateway_rev"
 EGRESS_NETWORK = "bdh-egress"
 MANAGED = "bdh.managed"
 SPEC_LABEL = "bdh.spec"
@@ -405,16 +412,22 @@ def manifest_probe(app_id, image):
     }
 
 
-def gateway_container(cfg, image):
+def gateway_container(cfg, image, candidate=False):
+    """The gateway's spec. ``candidate`` is the same container under the
+    replacement name at the spare egress address; it is stamped with the
+    final spec's hash (see DockerDriver._replace_gateway), so the stamp
+    survives the rename and move."""
     env = {
         "BDH_GATEWAY_RELAY_PORT": str(GATEWAY_RELAY_PORT),
         "BDH_GATEWAY_PROXY_PORT": str(GATEWAY_PROXY_PORT),
+        "BDH_GATEWAY_CONTROL_PORT": str(GATEWAY_CONTROL_PORT),
+        "BDH_GATEWAY_CONTROL_NET": cfg.egress_cidr,
         "BDH_BROKER_TARGET": f"{cfg.broker_host}:{cfg.broker_port}",
         "BDH_SUBNET_PREFIX": cfg.subnet_prefix,
         "BDH_EGRESS_PORTS": ",".join(str(p) for p in cfg.egress_ports),
     }
     return {
-        "name": GATEWAY_NAME,
+        "name": GATEWAY_NEXT_NAME if candidate else GATEWAY_NAME,
         "image": image,
         "entrypoint": ["python", "-m", "bdh_supervisor.gateway"],
         "command": None,
@@ -424,7 +437,7 @@ def gateway_container(cfg, image):
         "host_config": {**_hardened(64, 64, 8, EGRESS_NETWORK, 0.5), "restart_policy": {"Name": "unless-stopped"}},
         "mounts": [],
         "network": EGRESS_NETWORK,
-        "ipv4_address": host_ip(cfg, 255, 254),
+        "ipv4_address": host_ip(cfg, 255, GATEWAY_SPARE_HOST if candidate else GATEWAY_HOST),
     }
 
 

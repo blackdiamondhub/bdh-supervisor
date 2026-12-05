@@ -57,6 +57,25 @@ jobs:
           name: rss
           path: dist/rss.json
           if-no-files-found: ignore
+  runtime-audit:
+    # The app runtime base's lock against OSV with the SDK's audit (the same
+    # one app CI runs). Warn mode: it annotates and summarises, never fails.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: blackdiamondhub/bdh-sdk
+          ref: v0
+          path: .sdk
+      - name: Audit runtime/requirements.txt
+        run: |
+          if [ ! -x .sdk/builder/audit.sh ]; then
+            echo "::notice::bdh-sdk v0 has no builder/audit.sh yet; skipping"
+            exit 0
+          fi
+          bash .sdk/builder/audit.sh runtime/requirements.txt bdh-app-runtime warn build
+
   candidate-images:
     runs-on: ubuntu-latest
     steps:

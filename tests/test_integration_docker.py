@@ -98,6 +98,7 @@ def env(tmp_path_factory):
         image_prefix=PREFIX,
         attestation="off",
         supervisor_image=os.environ.get("BDH_TEST_SUPERVISOR_IMAGE", "bdh-supervisor:test"),
+        gateway_image=os.environ.get("BDH_TEST_GATEWAY_IMAGE", ""),
         broker_host=BROKER_HOST,
         broker_port=BROKER_PORT,
         firewall="required",
@@ -112,6 +113,7 @@ def env(tmp_path_factory):
     try:
         info = driver.prepare()
         assert info["firewall"], "the firewall helper failed; see the supervisor log"
+        assert info["gateway"]["state"] == "ok", info["gateway"]
         yield {"cfg": cfg, "driver": driver, "client": client, "catalog": catalog, "images": images, "T": T,
                "manager": Manager(cfg, driver, catalog)}
     finally:
@@ -129,6 +131,7 @@ def _teardown(cfg, driver, client):
                  lambda: client.volumes.get(T.snapshot_volume(APP)).remove(force=True),
                  lambda: driver.gc(APP, set()),
                  lambda: client.containers.get(T.GATEWAY_NAME).remove(force=True),
+                 lambda: client.containers.get(T.GATEWAY_NEXT_NAME).remove(force=True),
                  lambda: driver._run_once(T.firewall_container(cfg, cfg.supervisor_image, "remove"), 60),
                  lambda: client.networks.get(T.EGRESS_NETWORK).remove()):
         try:
@@ -453,6 +456,140 @@ async def test_quick_restarts_reopen_the_database(env):
                 driver.stop(APP)
     finally:
         driver.stop(APP)
+
+
+# Opens a connection to the gateway's broker relay, holds it for {hold}s
+# (while the test changes the supervisor), then uses it.
+HELD_SESSION = """
+import socket, time
+s = socket.create_connection(("{host}", 8099), timeout=5)
+time.sleep({hold})
+try:
+    s.sendall(b"GET /_broker/ping HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n")
+    s.settimeout(10)
+    print(s.recv(64).decode("latin-1").splitlines()[0])
+except OSError as exc:
+    print("DROPPED", exc)
+"""
+
+
+def _derived_image(client, base, tag, label):
+    """A new image ID from ``base`` (one more label): a new release of it."""
+    import io as _io
+    client.images.build(fileobj=_io.BytesIO(f"FROM {base}\nLABEL org.blackdiamondhub.test={label}\n".encode()),
+                        tag=tag, rm=True)
+    return client.images.get(tag).id
+
+
+async def test_gateway_lifecycle(env):
+    """The gateway runs its own image: a supervisor-only release keeps the
+    container (and a live session through it); a new gateway image replaces it
+    exactly once, verify-first at the spare address and then moved to .254;
+    rolling back is one more swap; an interrupted swap is finished on the next
+    pass, adopting the candidate if the old gateway is already gone."""
+    import dataclasses
+
+    import docker
+
+    from bdh_supervisor.docker_driver import DockerDriver
+    from bdh_supervisor.models import AppPlan
+
+    cfg, client, T = env["cfg"], env["client"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE (scripts/build.sh builds it)")
+    driver = env["driver"]
+    plan = AppPlan(app_id=APP, version=env["images"]["version"], image=env["images"]["hello"][0], slot=SLOT,
+                   network="outbound", memory_mb=96, token=TOKEN)
+    await asyncio.to_thread(driver.start, plan)
+    gw_ip = T.gateway_ip(cfg, SLOT, "outbound")
+
+    def gateway():
+        return client.containers.get(T.GATEWAY_NAME)
+
+    def ping():
+        app = client.containers.get(T.container_name(APP))
+        return _exec_py(app, FETCH.format(url=f"http://{gw_ip}:8099/_broker/ping"))[1]
+
+    def check(drv, image_id):
+        gw = gateway()
+        assert gw.attrs["Image"] == image_id
+        nets = gw.attrs["NetworkSettings"]["Networks"]
+        assert nets[T.EGRESS_NETWORK]["IPAddress"] == T.host_ip(cfg, 255, T.GATEWAY_HOST), nets
+        assert nets[T.app_network(APP)]["IPAddress"] == gw_ip, nets
+        assert drv._missing_attachments() == []
+        assert drv.gateway_health()["state"] == "ok", drv.gateway_health()
+        with pytest.raises(docker.errors.NotFound):
+            client.containers.get(T.GATEWAY_NEXT_NAME)
+        assert ping().startswith("HTTP 200")
+        return gw.id
+
+    try:
+        for _ in range(120):
+            if driver.health(plan):
+                break
+            time.sleep(0.5)
+        else:
+            raise AssertionError(driver.logs(APP, 100))
+        gw_image = client.images.get(cfg.gateway_image).id
+        first = check(driver, gw_image)
+        assert driver.gateway_health()["rev"], "the gateway image carries no rev label"
+
+        # 1. A supervisor-only release (new supervisor image, same gateway ref,
+        #    new process): no recreate, and a session open across it survives.
+        sup_next = "bdh-supervisor:test-next"
+        _derived_image(client, cfg.supervisor_image, sup_next, "sup-next")
+        app = client.containers.get(T.container_name(APP))
+        held = {}
+        t = threading.Thread(target=lambda: held.setdefault(
+            "out", _exec_py(app, HELD_SESSION.format(host=gw_ip, hold=6))[1]))
+        t.start()
+        time.sleep(1)
+        released = DockerDriver(dataclasses.replace(cfg, supervisor_image=sup_next), client)
+        info = await asyncio.to_thread(released.prepare)
+        assert info["firewall"] and info["gateway"]["state"] == "ok", info
+        t.join(20)
+        assert gateway().id == first, "a supervisor-only release recreated the gateway"
+        assert re.match(r"HTTP/1\.[01] 200", held.get("out", "")), held
+
+        # 2. A new gateway image: exactly one swap, verify-first, moved to .254.
+        gw_next = "bdh-gateway:test-next"
+        next_id = _derived_image(client, cfg.gateway_image, gw_next, "gw-next")
+        upgraded_cfg = dataclasses.replace(cfg, gateway_image=gw_next)
+        upgraded = DockerDriver(upgraded_cfg, client)
+        await asyncio.to_thread(upgraded.prepare)
+        second = check(upgraded, next_id)
+        assert second != first
+        await asyncio.to_thread(upgraded.prepare)  # idempotent
+        assert gateway().id == second, "an unchanged gateway was recreated"
+
+        # 3. Rollback to the previous image: one more swap.
+        await asyncio.to_thread(driver.prepare)
+        third = check(driver, gw_image)
+        assert third != second
+
+        # 4. Interrupted swap, supervisor gone after starting the candidate:
+        #    the next pass replaces the stale candidate and swaps once.
+        cand = T.gateway_container(upgraded_cfg, gw_next, candidate=True)
+        upgraded._create(cand, start=True, stamp=T.spec_hash(T.gateway_container(upgraded_cfg, gw_next)))
+        await asyncio.to_thread(upgraded.prepare)
+        fourth = check(upgraded, next_id)
+        assert fourth not in (third,)
+
+        # 5. Interrupted after removing the old gateway, before the rename:
+        #    the candidate is adopted, not replaced.
+        upgraded._create(T.gateway_container(cfg, cfg.gateway_image, candidate=True), start=True,
+                         stamp=T.spec_hash(T.gateway_container(cfg, cfg.gateway_image)))
+        cand_id = client.containers.get(T.GATEWAY_NEXT_NAME).id
+        gateway().remove(force=True)
+        await asyncio.to_thread(driver.prepare)
+        assert check(driver, gw_image) == cand_id, "the interrupted swap's candidate was not adopted"
+    finally:
+        driver.stop(APP)
+        for tag in ("bdh-supervisor:test-next", "bdh-gateway:test-next"):
+            try:
+                client.images.remove(tag, force=True)
+            except Exception:  # noqa: BLE001 - the gateway may still use it; the runner is throwaway
+                pass
 
 
 def _send(url, path, headers):

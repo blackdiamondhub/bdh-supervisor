@@ -329,8 +329,14 @@ def _refresh_tick(manager):
     manager._refreshed_at = float("-inf")
 
 
+def _gateway_tick(manager):
+    manager.prepared = manager.resumed = True
+    manager._last_prepare = manager._refreshed_at = time.monotonic()
+
+
 # (the shared Docker call to hold up, how to make the loop's next tick make it)
-LOOP_CASES = [("prepare", _first_tick), ("refresh_companions", _refresh_tick)]
+LOOP_CASES = [("prepare", _first_tick), ("refresh_companions", _refresh_tick),
+              ("gateway_tick", _gateway_tick)]
 
 
 @pytest.mark.parametrize(("method", "setup"), LOOP_CASES, ids=[m for m, _ in LOOP_CASES])

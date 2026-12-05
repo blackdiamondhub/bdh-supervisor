@@ -45,6 +45,13 @@ class RuntimeDriver(ABC):
         companions on an older image then show up in `state().stale_companions`."""
         return None
 
+    def gateway_tick(self):
+        """Retry a failed gateway update once its backoff has passed (called
+        every reconcile pass; cheap when nothing is due). Returns the gateway's
+        health, ``{"state": "ok"|"stale"|"degraded"|"down"|"unknown", ...}``,
+        or ``{}`` for drivers without a gateway."""
+        return {}
+
     @abstractmethod
     def pull(self, app_id, ref):
         """Pull ``ref`` (an :class:`~bdh_supervisor.models.ImageRef`) by digest and
