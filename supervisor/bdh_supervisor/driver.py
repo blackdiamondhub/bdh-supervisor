@@ -97,3 +97,20 @@ class RuntimeDriver(ABC):
     @abstractmethod
     def health(self, plan, timeout=2.0):
         """True if the app answers its health check."""
+
+    # -- leftover data (see templates.owned_volume) ----------------------
+
+    @abstractmethod
+    def data_volumes(self, app_id=None):
+        """Owned data and snapshot volumes (of ``app_id``, or of every app):
+        ``[{"app_id", "name", "role", "labels", "created"}]``. Raises DriverError."""
+
+    @abstractmethod
+    def volumes_in_use(self, names):
+        """The ``names`` that any container, running or stopped, mounts. Raises DriverError."""
+
+    @abstractmethod
+    def remove_volume(self, name):
+        """Remove one volume. Returns ``"removed"``, ``"not_found"``, ``"in_use"``,
+        ``"driver"`` (Docker answered with another error) or ``"lost"`` (no answer,
+        so it may or may not be gone); never raises."""

@@ -178,3 +178,116 @@ def test_prepare_repulls_companion_tags_best_effort(cfg):
         if ref == cfg.go2rtc_image else None
     assert d.prepare() == {"firewall": True}
     assert [c.args[0] for c in d.api.pull.call_args_list] == [cfg.go2rtc_image, cfg.aec_image]
+
+
+# -- leftover data (#477) ----------------------------------------------------------
+
+class _Volumes:
+    """docker-py's ``client.volumes`` over a dict, so mounts can be checked."""
+
+    def __init__(self):
+        self.made = {}
+
+    def get(self, name):
+        from docker.errors import NotFound
+
+        if name not in self.made:
+            raise NotFound(name)
+        vol = mock.MagicMock()
+        vol.remove.side_effect = lambda force=False: self.made.pop(name)
+        return vol
+
+    def create(self, name, labels=None):
+        self.made[name] = dict(labels or {})
+
+
+def test_ensure_volume_stamps_a_fresh_nonce(cfg):
+    from bdh_supervisor import templates as T
+
+    d = DockerDriver(cfg, client=mock.MagicMock())
+    d.client.volumes = vols = _Volumes()
+    d._ensure_volume("bdh-app-hello-data", "hello", "data")
+    first = vols.made["bdh-app-hello-data"]
+    assert T.owned_volume("bdh-app-hello-data", first) == ("hello", "data")
+    assert len(first[T.VOLUME_ID_LABEL]) == 32
+    d._ensure_volume("bdh-app-hello-data", "hello", "data")  # exists: untouched
+    assert vols.made["bdh-app-hello-data"] is first
+    del vols.made["bdh-app-hello-data"]
+    d._ensure_volume("bdh-app-hello-data", "hello", "data")
+    assert vols.made["bdh-app-hello-data"][T.VOLUME_ID_LABEL] != first[T.VOLUME_ID_LABEL]
+
+
+@pytest.mark.parametrize("action", ["start", "snapshot", "restore"])
+def test_every_mount_of_app_data_creates_the_volume_first(cfg, action):
+    """Docker would create a missing named volume on mount, without the nonce."""
+    d = DockerDriver(cfg, client=mock.MagicMock())
+    d.client.volumes = vols = _Volumes()
+    d._ensure_image = lambda image: None
+    d._remove_app_containers = lambda app_id: None
+    d._remove_network = lambda app_id: None
+    mounted = []
+
+    def check(spec, *a, **kw):
+        for m in spec.get("mounts") or []:
+            if m["type"] == "volume":
+                assert m["source"] in vols.made, f"{m['source']} mounted before it was created"
+                mounted.append(m["source"])
+        return (0, "") if a else "cid"
+
+    d._create = check
+    d._run_once = check
+    if action == "start":
+        d.start(_plan())
+    elif action == "snapshot":
+        d.snapshot("cameras", IMAGE)
+    else:
+        vols.create("bdh-app-cameras-data-snap", {})
+        d.restore("cameras", IMAGE)
+    assert "bdh-app-cameras-data" in mounted
+
+
+def test_data_volumes_lists_only_owned_volumes(cfg):
+    from bdh_supervisor import templates as T
+
+    d = DockerDriver(cfg, client=mock.MagicMock())
+    good = T.labels("hello", "data", {T.VOLUME_ID_LABEL: "a" * 32})
+    d.api.volumes.return_value = {"Volumes": [
+        {"Name": "bdh-app-hello-data", "Labels": good, "CreatedAt": "t1"},
+        {"Name": "bdh-app-hello-data-snap", "Labels": T.labels("hello", "data"), "CreatedAt": "t1"},
+        {"Name": "bdh-app-x-data", "Labels": T.labels("hello", "data"), "CreatedAt": "t1"},
+        {"Name": "bdh-app-y-data", "Labels": None, "CreatedAt": "t1"},
+    ]}
+    assert d.data_volumes("hello") == [{"app_id": "hello", "name": "bdh-app-hello-data", "role": "data",
+                                        "labels": good, "created": "t1"}]
+    assert d.api.volumes.call_args.kwargs["filters"] == {"label": ["bdh.managed=1", "bdh.app=hello"]}
+
+
+def test_volume_helpers_map_docker_errors(cfg):
+    from docker.errors import APIError, DockerException, NotFound
+
+    from bdh_supervisor.driver import DriverError
+
+    d = DockerDriver(cfg, client=mock.MagicMock())
+    conflict = APIError("volume is in use", response=mock.MagicMock(status_code=409))
+    other = APIError("boom", response=mock.MagicMock(status_code=500))
+    import requests
+
+    results = iter([None, NotFound("gone"), conflict, other, OSError("socket"),
+                    requests.exceptions.ReadTimeout("read timed out"), DockerException("no reply")])
+
+    def remove(name):
+        r = next(results)
+        if r:
+            raise r
+
+    d.api.remove_volume.side_effect = remove
+    assert [d.remove_volume("v") for _ in range(7)] == ["removed", "not_found", "in_use", "driver",
+                                                       "lost", "lost", "lost"]
+
+    d.api.containers.side_effect = lambda all, filters: [{"Id": "c"}] if filters["volume"] == "b" else []
+    assert d.volumes_in_use(["a", "b"]) == ["b"]
+    assert all(c.kwargs["all"] for c in d.api.containers.call_args_list)
+
+    d.api.volumes.side_effect = APIError("daemon gone")
+    with pytest.raises(DriverError):
+        d.data_volumes()

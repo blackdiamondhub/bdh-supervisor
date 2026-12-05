@@ -27,7 +27,7 @@ add anonymous volumes or environment.
 import hashlib
 import json
 
-from .models import NETWORK_LAN, NETWORK_OUTBOUND
+from .models import NETWORK_LAN, NETWORK_OUTBOUND, valid_app_id
 
 UID = "10001:10001"
 APP_PORT = 8000
@@ -60,6 +60,47 @@ def data_volume(app_id):
 
 def snapshot_volume(app_id):
     return f"bdh-app-{app_id}-data-snap"
+
+
+# A random id stamped on each data/snapshot volume when the supervisor creates
+# it (Docker can't relabel a volume later), so a volume replaced under the same
+# name, even within the same second, is a different volume.
+VOLUME_ID_LABEL = "bdh.volume_id"
+DATA_ROLES = {"data": data_volume, "snapshot": snapshot_volume}
+
+
+def owned_volume(name, labels):
+    """``(app_id, role)`` if this volume is an app's data, else None.
+
+    Ownership needs the exact name *and* the labels together: ``bdh.managed=1``,
+    ``bdh.app=<id>`` and ``bdh.role`` ``data``/``snapshot``, with the name the
+    supervisor gives that app's volume of that role. Anything else (unlabelled,
+    another app's id, a wrong role, a look-alike name) is never an app's data.
+    """
+    labels = labels or {}
+    app_id, role = labels.get("bdh.app"), labels.get("bdh.role")
+    if labels.get(MANAGED) != "1" or role not in DATA_ROLES or not app_id or not valid_app_id(app_id):
+        return None
+    if name != DATA_ROLES[role](app_id):
+        return None
+    return app_id, role
+
+
+def volume_identity(volume):
+    """What tells this volume apart from one replaced under its name."""
+    vid = (volume.get("labels") or {}).get(VOLUME_ID_LABEL)
+    return vid if vid else f"legacy:{volume.get('created') or ''}"
+
+
+def data_generation(claim, volumes):
+    """The opaque generation of an app's leftover data: its claim plus each volume's identity.
+
+    ``volumes`` are ``{"name", "role", "labels", "created"}``. It changes when an
+    install claims the data (a new claim) or a volume is replaced (a new id).
+    """
+    lines = sorted(f"{v['name']}|{v['role']}|{volume_identity(v)}" for v in volumes)
+    raw = "\n".join(["v1", claim or "", *lines])
+    return hashlib.sha256(raw.encode()).hexdigest()[:32]
 
 
 def subnet(cfg, slot):
