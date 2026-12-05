@@ -192,7 +192,7 @@ Apps are identified by catalog id (`[a-z0-9][a-z0-9_-]{0,63}`).
 | 502 | `driver` | Docker refused the first volume, nothing was removed; `kept` lists the volumes (`reason_code` `driver`, or `not_tried` for one after it) |
 | 502 | `unknown` | What happened can't be attributed to this call: Docker didn't answer, a refused volume is gone anyway, a volume vanished after another was removed, or Docker couldn't be re-read. No names are given; list again |
 
-The volumes are removed one at a time, snapshot first, and the first reply other than "removed" stops the delete. A volume Docker reports as already gone before anything was removed is `changed`. Once the first removal starts, the app's lock is held until Docker and the saved state agree, even if the caller goes away.
+The volumes are removed one at a time, snapshot first, and the first reply other than "removed" stops the delete. A volume Docker reports as already gone before anything was removed is `changed`. Once the first removal starts, the app's lock is held until Docker and the saved state agree, even if the caller goes away. The same holds for every Docker call that changes an app (pull, stop, snapshot, restore, start, uninstall, image GC): a cancelled request or task keeps the per-app lock until Docker is done, so the next install, delete or restart never overlaps it.
 
 An older supervisor answers `GET /data` with a 404 that has no `kind`. Known limit: replacing a pre-nonce volume by hand with the Docker CLI, copying its labels, within the same second as its creation time isn't detected.
 
