@@ -1,11 +1,16 @@
 """App state and lifecycle: installs/upgrades, rollback, starts, idle stops, crash backoff."""
 import asyncio
 import contextvars
+import functools
+import importlib.resources
 import json
 import logging
 import os
+import re
 import time
 import uuid
+import zoneinfo
+from datetime import datetime
 from pathlib import Path
 
 from . import templates as T
@@ -33,7 +38,34 @@ PUBLIC_FIELDS = (
     "app_id", "version", "slot", "approved_network", "allow_lan", "status", "error",
     "installed_version", "desired", "failures", "last_exit", "last_activity", "manifest",
     "image", "build", "pinned",
+    # Same-version rebuilds (#505): what the last catalog poll found, what an
+    # admitted rebuild is installing and the build that last failed.
+    "auto_update", "time_zone", "rebuild_available", "catalog_image", "rebuild_blocked",
+    "rebuild_target", "rebuild_failed", "last_catalog_poll",
 )
+REBUILD_DEFAULTS = {"auto_update": True, "pinned": False, "rebuild_available": None, "catalog_image": "",
+                    "rebuild_blocked": "", "rebuild_target": None, "rebuild_failed": None,
+                    "last_catalog_poll": None}
+# A catalog read is reused across a nightly pass while it's at most this old.
+CATALOG_FRESH_S = 60
+_ZONE_RE = re.compile(r"^[A-Za-z0-9_+\-]+(/[A-Za-z0-9_+\-]+)*$")
+
+
+@functools.lru_cache(maxsize=64)
+def zone(name):
+    """The time zone `name` from the pinned tzdata package, or None if it isn't one.
+
+    Read from tzdata rather than the image's system files, so the window
+    follows the zone rules this release pins (e.g. BC's permanent UTC-7).
+    """
+    if not name or not _ZONE_RE.match(name):
+        return None
+    try:
+        res = importlib.resources.files("tzdata.zoneinfo").joinpath(*name.split("/"))
+        with res.open("rb") as fh:
+            return zoneinfo.ZoneInfo.from_file(fh, key=name)
+    except (OSError, ValueError, ModuleNotFoundError):
+        return None
 
 
 class NotFoundError(Exception):
@@ -42,6 +74,18 @@ class NotFoundError(Exception):
 
 class ConflictError(Exception):
     pass
+
+
+class RequestError(Exception):
+    """A PUT the supervisor refuses: an HTTP status, a `kind` the hub acts on, and a message."""
+
+    def __init__(self, status, kind, detail):
+        super().__init__(detail)
+        self.status = status
+        self.kind = kind
+
+    def body(self):
+        return {"detail": str(self), "kind": self.kind}
 
 
 class DataError(Exception):
@@ -136,6 +180,7 @@ class Manager:
         self._last_prepare = 0.0
         self._refreshed_at = 0.0
         self._polled_at = None
+        self._poll_task = None
 
     # -- persistence -----------------------------------------------------
 
@@ -152,7 +197,12 @@ class Manager:
         claims = data.get("data")
         claims = {k: v for k, v in claims.items() if isinstance(v, dict) and v.get("claim")} \
             if isinstance(claims, dict) else {}
-        return data.get("apps", {}), claims
+        apps = data.get("apps", {})
+        for rec in apps.values():
+            # Records from before #505 have none of these; old code keeps them as-is.
+            for key, default in REBUILD_DEFAULTS.items():
+                rec.setdefault(key, default)
+        return apps, claims
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -216,10 +266,25 @@ class Manager:
     # -- install / upgrade -----------------------------------------------
 
     async def put(self, app_id, req):
-        """Record what the hub wants and sync it (install/upgrade) in the background."""
+        """Record what the hub wants and act on it in the background.
+
+        ``req["mode"]``:
+
+        * ``install`` (the default, and all an old hub sends): install or move
+          to ``version``. The same version never pulls a new build of itself.
+        * ``settings``: runtime settings only, for an installed app. ``version``
+          is ignored, so the rollback pin and the live version stay.
+        * ``rebuild``: an admin's update of the live version to the catalog's
+          current build; staged and saved before this returns.
+        """
         for other_id, other in self.apps.items():
             if other_id != app_id and other["slot"] == req["slot"]:
                 raise ConflictError(f"slot {req['slot']} is used by {other_id}")
+        mode = req.get("mode") or "install"
+        if mode == "rebuild":
+            return await self._put_rebuild(app_id, req)
+        if mode == "settings":
+            return await self._put_settings(app_id, req)
         async with self.lock(app_id):
             rec = self.apps.get(app_id)
             fresh = rec is None
@@ -227,25 +292,127 @@ class Manager:
                 rec = {"app_id": app_id, "installed_version": "", "manifest": {}, "desired": IDLE,
                        "image": "", "image_id": "", "base": "", "build": "", "previous": None,
                        "upgrade": None, "failures": 0, "next_start": 0, "last_start": 0,
-                       "last_activity": 0, "last_exit": None, "error": "", "status": INSTALLING}
-            new = {"token": req["token"], "slot": req["slot"], "approved_network": req["network"],
-                   "allow_lan": req["allow_lan"]}
-            changed_runtime = not fresh and any(rec.get(k) != v for k, v in new.items())
-            rec.update({
-                "version": req["version"], **new, "pinned": False,
-                "time_zone": req["time_zone"], "hub_brand": req["hub_brand"],
-            })
+                       "last_activity": 0, "last_exit": None, "error": "", "status": INSTALLING,
+                       **REBUILD_DEFAULTS}
+            version_changed = rec.get("installed_version") != req["version"]
+            changed_runtime = self._apply_settings(rec, req) and not fresh
+            rec["version"] = req["version"]
+            if version_changed:
+                # A rollback pin and a failed build belong to the version they were for.
+                rec.update({"pinned": False, "rebuild_failed": None, "rebuild_target": None,
+                            "failed_version": None})
             self.apps[app_id] = rec
             if fresh:
                 # A new install claims whatever data the app left: a delete
                 # confirmed against the old claim no longer matches.
                 self._claim(app_id)
-            if rec.get("installed_version") != req["version"] or rec["status"] == FAILED:
+            if version_changed or rec["status"] == FAILED:
                 rec["status"], rec["error"] = INSTALLING, ""
             self.save()
-        # Always sync: the same version may have been rebuilt (new digest).
         self._spawn(self._sync(app_id, restart=changed_runtime))
         return self.view(rec)
+
+    def _apply_settings(self, rec, req):
+        """Store the request's runtime settings; True if the containers must be recreated."""
+        new = {"token": req["token"], "slot": req["slot"], "approved_network": req["network"],
+               "allow_lan": req["allow_lan"]}
+        changed = any(rec.get(k) != v for k, v in new.items())
+        rec.update({**new, "hub_brand": req["hub_brand"]})
+        if req.get("time_zone") is not None:
+            rec["time_zone"] = req["time_zone"]
+        else:
+            # Not said: keep the zone the hub sent before; a new app has none
+            # (never UTC by default: no zone means no nightly rebuilds).
+            rec.setdefault("time_zone", "")
+        if req.get("auto_update") is not None:
+            rec["auto_update"] = bool(req["auto_update"])
+        return changed
+
+    def _installed(self, app_id):
+        rec = self.apps.get(app_id)
+        if rec is None or not rec.get("installed_version") or not rec.get("image"):
+            raise RequestError(409, "not_installed", f"{app_id} is not installed")
+        return rec
+
+    async def _put_settings(self, app_id, req):
+        restart = False
+        async with self.lock(app_id):
+            rec = self._installed(app_id)
+            changed = self._apply_settings(rec, req)
+            if rec["status"] == FAILED and not rec.get("upgrade"):
+                # The hub's recovery after a failed update: the old image is still
+                # there (and running if it was), so point back at it. The desired
+                # version stays as it is, but nothing installs it: remember that
+                # it failed, so an explicit rebuild of the live version may go ahead.
+                if rec.get("version") != rec.get("installed_version"):
+                    rec["failed_version"] = rec.get("version")
+                rec["status"], rec["error"] = INSTALLED, ""
+            restart = changed and rec.get("desired") == RUNNING and not rec.get("upgrade")
+            if restart:
+                self._want_start(rec, save=False)
+            self.save()
+        if restart:
+            self._spawn(self._restart_quietly(app_id))
+        return self.view(rec)
+
+    async def _put_rebuild(self, app_id, req):
+        async with self.lock(app_id):
+            rec = self._installed(app_id)
+            if req["version"] != rec["installed_version"]:
+                raise RequestError(409, "version_mismatch",
+                                   f"{app_id} runs {rec['installed_version']}, not {req['version']}; "
+                                   f"installed_version={rec['installed_version']}")
+            if rec.get("upgrade") or rec.get("status") == INSTALLING:
+                # INSTALLING covers an install PUT whose _sync hasn't staged its upgrade yet.
+                raise RequestError(409, "upgrading", f"{app_id} is being upgraded")
+            wanted = rec.get("version") or rec["installed_version"]
+            if (rec.get("status") != FAILED and rec.get("failed_version") != wanted
+                    and wanted != rec["installed_version"]):
+                # Another version is on its way. A terminal failure releases this:
+                # the admin may rebuild the retained version (D4).
+                raise RequestError(409, "version_pending",
+                                   f"{app_id} is set to move to {rec['version']}; "
+                                   f"installed_version={rec['installed_version']}")
+            try:
+                data = await asyncio.to_thread(self.catalog.load, True)
+            except (CatalogError, OSError) as exc:
+                raise RequestError(503, "catalog_unavailable", f"catalog: {exc}") from exc
+            try:
+                chk = self.catalog.check(data, app_id, rec["installed_version"], self.cfg.hub_api,
+                                         rec.get("manifest") or {})
+            except CatalogError as exc:
+                raise RequestError(409, "not_in_catalog", str(exc)) from exc
+            ref = chk["ref"]
+            if req.get("expect_image") and not same_image(req["expect_image"], ref.image,
+                                                         self.cfg.accepted_prefixes):
+                # The hub approved another build than the catalog names now: never
+                # install one it didn't check (it asks the admin to reload). Checked
+                # before the approval result, which is about that other build.
+                raise RequestError(409, "digest_changed",
+                                   f"{app_id} {ref.version}: the catalog now has {ref.image}, "
+                                   f"not {req['expect_image']}")
+            if chk["blocked"]:
+                raise RequestError(409, "needs_approval",
+                                   f"{app_id}'s new build asks for more: {', '.join(chk['widened'])}")
+            if same_image(rec["image"], ref.image, self.cfg.accepted_prefixes):
+                raise RequestError(409, "current", f"{app_id} already runs the catalog's build")
+            changed_runtime = self._apply_settings(rec, req)
+            rec["version"] = req["version"]
+            self._stage(rec, ref)
+            log.info("rebuild %s %s: %s -> %s (admin)", app_id, ref.version, rec["image"], ref.image)
+        self._spawn(self._sync(app_id, restart=changed_runtime))
+        return self.view(rec)
+
+    def _stage(self, rec, ref):
+        """Admit a same-version rebuild: persist its exact target, so a restart resumes it."""
+        now = self.clock()
+        rec.update({
+            "pinned": False, "rebuild_failed": None, "status": INSTALLING, "error": "",
+            "rebuild_target": {"image": ref.image, "base": ref.base, "build": ref.build, "at": now},
+            "upgrade": {"version": ref.version, "image": ref.image, "base": ref.base, "build": ref.build,
+                        "stage": "pending", "rebuild": True, "admitted_at": now},
+        })
+        self.save()
 
     def _spawn(self, coro):
         task = asyncio.create_task(coro)
@@ -278,7 +445,9 @@ class Manager:
         Upgrades are staged in ``rec["upgrade"]`` and saved after every step
         (``pending`` -> ``verified`` -> ``pulled`` -> ``snapshot``), so a
         supervisor restart in the middle resumes where it stopped. Every step
-        is idempotent.
+        is idempotent. An app that already runs its version keeps its image:
+        a new build of the same version is applied only once admitted (staged)
+        by an admin's rebuild or the nightly window.
         """
         start_after = False
         async with self.lock(app_id):
@@ -287,8 +456,9 @@ class Manager:
                 return
             version = rec["version"]
             up = rec.get("upgrade")
+            staged = bool(up and up.get("version") == version)
             try:
-                if up and up.get("version") == version:
+                if staged:
                     ref = ImageRef(up["version"], up["image"], up["base"], up.get("build", ""))
                 else:
                     ref = await asyncio.to_thread(self.catalog.image, app_id, version, self.cfg.hub_api, force)
@@ -306,15 +476,19 @@ class Manager:
                     self._fail(rec, f"catalog: {exc}")
                     return
             else:
-                if rec.get("installed_version") == version and self._renamed(rec, ref):
+                current = rec.get("installed_version") == version and bool(rec.get("image"))
+                if current and self._renamed(rec, ref):
                     # Same digests under another accepted registry prefix (an org
                     # rename): nothing to pull, verify or restart.
                     log.info("sync %s: %s is now %s", app_id, rec["image"], ref.image)
                     rec.update({"image": ref.image, "base": ref.base})
                     self.save()
-                if rec.get("installed_version") == version and rec.get("image") == ref.image:
+                if current and (not staged or rec.get("image") == ref.image):
+                    if rec.get("image") != ref.image:
+                        log.info("sync %s: a new build of %s is available, not applied (%s)",
+                                 app_id, version, ref.image)
                     if rec.get("upgrade") or rec["status"] != INSTALLED:
-                        rec.update({"upgrade": None, "status": INSTALLED, "error": ""})
+                        rec.update({"upgrade": None, "rebuild_target": None, "status": INSTALLED, "error": ""})
                         self.save()
                     start_after = restart and rec.get("desired") == RUNNING
                     if start_after:
@@ -361,6 +535,13 @@ class Manager:
         except (AttestationError, CatalogError, DriverError, OSError) as exc:
             log.error("install %s %s failed: %s", app_id, ref.version, exc)
             rec["upgrade"] = None
+            if rec.get("image") and ref.version == rec.get("installed_version"):
+                # A failed build of the running version: nightly passes skip
+                # this exact build until the catalog has another one.
+                rec["rebuild_failed"] = {"image": ref.image,
+                                         "kind": "verify" if isinstance(exc, AttestationError) else "download",
+                                         "error": str(exc)[:500], "at": self.clock()}
+            rec["rebuild_target"] = None
             # The old version (if any) is untouched; bring it back if it was up.
             restart = stopped and rec.get("desired") == RUNNING
             if restart:
@@ -378,6 +559,8 @@ class Manager:
             "image": ref.image, "image_id": up.get("image_id", ""), "base": ref.base, "build": ref.build,
             "manifest": up.get("manifest") or {}, "upgrade": None, "status": INSTALLED, "error": "",
             "failures": 0, "next_start": 0,
+            "rebuild_failed": None, "rebuild_target": None, "rebuild_available": False,
+            "rebuild_blocked": "", "catalog_image": ref.image, "failed_version": None,
         })
         restart = rec.get("desired") == RUNNING or rec["manifest"].get("lifecycle") == "always"
         if restart:
@@ -421,7 +604,7 @@ class Manager:
             "build": prev.get("build", ""), "manifest": prev.get("manifest") or {},
             "previous": current, "status": INSTALLED, "error": "", "failures": 0, "next_start": 0,
             # Until the hub PUTs again, catalog polls must not re-upgrade it.
-            "pinned": True,
+            "pinned": True, "rebuild_failed": None, "rebuild_target": None,
         })
         restart = rec.get("desired") == RUNNING or rec["manifest"].get("lifecycle") == "always"
         if restart:
@@ -570,6 +753,10 @@ class Manager:
             log.info("%s: scheduled wake (%s)", app_id, ", ".join(due))
             # Saved with the spent wake, so a start cut short still happens.
             self._want_start(rec)
+            if self.lock(app_id).locked():
+                # Being installed or rebuilt (which can take minutes): don't hold
+                # up the loop; the start runs when that work ends.
+                continue
             await self._restart_quietly(app_id)
 
     async def delete(self, app_id, purge_data=False):
@@ -832,19 +1019,160 @@ class Manager:
                 self._spawn(self._sync(app_id))
         self.resumed = True
 
-    async def poll_catalog(self):
-        """Sync every installed app with the catalog: a new digest for its version
-        (a platform rebuild, e.g. on a new base) is an upgrade."""
-        synced = []
-        for app_id, rec in list(self.apps.items()):
-            if (rec.get("installed_version") and not rec.get("upgrade") and rec.get("status") != FAILED
-                    and not rec.get("pinned")):
-                before = rec.get("image")
-                await self._sync(app_id, force=False)
-                if not same_image(rec.get("image"), before, self.cfg.accepted_prefixes):
-                    synced.append(app_id)
+    async def poll_catalog(self, apply=True):
+        """Record which apps have a new build of their installed version, then
+        (``apply``) rebuild the ones whose maintenance window is open.
+
+        Detection never pulls; it's what ``/catalog/refresh`` runs. The apply
+        pass admits one app at a time, rechecking everything under its lock.
+        """
+        try:
+            data = await asyncio.to_thread(self.catalog.load, True)
+        except (CatalogError, OSError) as exc:
+            # Leave what the last poll found (stale, not cleared).
+            log.warning("catalog poll: catalog unavailable: %s", exc)
+            self.last_poll = self.clock()
+            return {"rebuild_available": self._available(), "error": str(exc)}
+        fetched_at = self.clock()
+        available = self._detect(data)
         self.last_poll = self.clock()
-        return {"upgraded": synced}
+        if apply and available:
+            await self._apply_pass(data, fetched_at)
+        return {"rebuild_available": self._available()}
+
+    def _available(self):
+        return sorted(a for a, rec in self.apps.items() if rec.get("rebuild_available"))
+
+    def _detect(self, data):
+        now = self.clock()
+        for app_id, rec in sorted(self.apps.items()):
+            if not rec.get("installed_version") or not rec.get("image"):
+                continue
+            try:
+                chk = self.catalog.check(data, app_id, rec["installed_version"], self.cfg.hub_api,
+                                         rec.get("manifest") or {})
+            except CatalogError as exc:
+                log.info("catalog poll: %s %s: %s", app_id, rec["installed_version"], exc)
+                rec.update({"rebuild_available": None, "rebuild_blocked": "unknown", "catalog_image": ""})
+            else:
+                image = chk["ref"].image
+                differs = not same_image(rec["image"], image, self.cfg.accepted_prefixes)
+                rec.update({"rebuild_available": differs and not chk["blocked"],
+                            "rebuild_blocked": chk["blocked"] if differs else "", "catalog_image": image})
+            rec["last_catalog_poll"] = now
+        self.save()
+        available = self._available()
+        log.info("catalog poll: %s", f"new builds available: {', '.join(available)}" if available
+                 else "nothing new")
+        return available
+
+    def window_label(self):
+        start, hours = self.cfg.rebuild_window_start, self.cfg.rebuild_window_hours
+        return f"{start:02d}:00-{(start + hours) % 24:02d}:00"
+
+    def in_window(self, rec, now):
+        """True/False: is ``now`` inside the app's maintenance window; None: no usable time zone."""
+        tz = zone(rec.get("time_zone") or "")
+        if tz is None:
+            return None
+        hour = datetime.fromtimestamp(now, tz).hour
+        return (hour - self.cfg.rebuild_window_start) % 24 < self.cfg.rebuild_window_hours
+
+    def _gate(self, rec, now):
+        """Why ``rec`` can't be rebuilt by the nightly pass now (cheap checks), or ''."""
+        if rec is None:
+            return "uninstalled"
+        window = self.in_window(rec, now)
+        if window is None:
+            return f"no usable time zone ({rec.get('time_zone')!r})"
+        if not window:
+            return "outside its window"
+        if rec.get("auto_update") is False:
+            return "auto-update is off"
+        if rec.get("pinned"):
+            return "held after a rollback"
+        if rec.get("upgrade") or rec.get("status") == INSTALLING:
+            return "an install is in progress"
+        if not rec.get("installed_version") or not rec.get("image"):
+            return "not installed"
+        if rec.get("version") != rec.get("installed_version"):
+            return "the hub wants another version"
+        return ""
+
+    def _admit(self, rec, data, now):
+        """``(reason, ref)``: why the nightly pass skips ``rec``, or the build to stage."""
+        reason = self._gate(rec, now)
+        if reason:
+            return reason, None
+        try:
+            chk = self.catalog.check(data, rec["app_id"], rec["installed_version"], self.cfg.hub_api,
+                                     rec.get("manifest") or {})
+        except CatalogError as exc:
+            return f"catalog: {exc}", None
+        ref = chk["ref"]
+        if chk["blocked"]:
+            return f"the new build asks for more ({', '.join(chk['widened'])})", None
+        if chk["newer"]:
+            return "a newer version is available", None
+        if same_image(rec["image"], ref.image, self.cfg.accepted_prefixes):
+            return "already current", None
+        failed = (rec.get("rebuild_failed") or {}).get("image")
+        if failed and same_image(failed, ref.image, self.cfg.accepted_prefixes):
+            return "this build failed before", None
+        return "", ref
+
+    async def _fresh(self, data, fetched_at, app_id):
+        """``(data, fetched_at)`` no older than CATALOG_FRESH_S, or None if the
+        re-read failed (the pass stops: stale data never admits a build)."""
+        if self.clock() - fetched_at <= CATALOG_FRESH_S:
+            return data, fetched_at
+        try:
+            data = await asyncio.to_thread(self.catalog.load, True)
+        except (CatalogError, OSError) as exc:
+            left = [a for a in self._available() if a >= app_id]
+            log.warning("rebuilds stopped: catalog unavailable (%s); %d apps left for the next window",
+                        exc, len(left))
+            return None
+        return data, self.clock()
+
+    async def _apply_pass(self, data, fetched_at):
+        for app_id in self._available():
+            reason = self._gate(self.apps.get(app_id), self.clock())
+            if reason:
+                log.info("rebuild %s skipped: %s", app_id, reason)
+                continue
+            fresh = await self._fresh(data, fetched_at, app_id)
+            if fresh is None:
+                return
+            data, fetched_at = fresh
+            restart = False
+            async with self.lock(app_id):
+                # The lock wait may have aged the catalog read: re-read it here,
+                # under the lock, so what's admitted is what the catalog says now.
+                fresh = await self._fresh(data, fetched_at, app_id)
+                if fresh is None:
+                    return
+                data, fetched_at = fresh
+                rec = self.apps.get(app_id)
+                # Everything again, now: the fetch or the lock wait may have
+                # taken us past the window, and a PUT or rollback may have landed.
+                reason, ref = self._admit(rec, data, self.clock())
+                if reason:
+                    log.info("rebuild %s skipped: %s", app_id, reason)
+                    continue
+                log.info("rebuild %s %s: %s -> %s (nightly)", app_id, ref.version, rec["image"], ref.image)
+                self._stage(rec, ref)
+                restart = await _uncancellable(self._upgrade(rec, ref), self)
+            if self.closing:
+                return  # start_pending is durable: the next boot starts it
+            if restart:
+                await self._restart_quietly(app_id)
+
+    async def _poll(self, apply):
+        try:
+            await self.poll_catalog(apply=apply)
+        except Exception:  # noqa: BLE001 - the next interval retries
+            log.exception("catalog poll failed")
 
     async def tick(self, now):
         """One reconcile pass; ``now`` is a monotonic timestamp."""
@@ -862,10 +1190,14 @@ class Manager:
             await self.resume()
         # Poll on the first prepared pass, not one interval later: Watchtower restarts
         # us on every supervisor release, which would otherwise postpone it indefinitely.
-        if self.prepared and (self._polled_at is None
-                              or now - self._polled_at > self.cfg.catalog_poll_interval):
+        # That first poll only detects (a restart at 03:10 mustn't start rebuilding
+        # before the hub has had a chance to send settings). The poll runs in the
+        # background: a pass of rebuilds takes minutes and mustn't hold up the loop.
+        if self.prepared and (self._poll_task is None or self._poll_task.done()) and (
+                self._polled_at is None or now - self._polled_at > self.cfg.catalog_poll_interval):
+            first = self._polled_at is None
             self._polled_at = now
-            await self.poll_catalog()
+            self._poll_task = self._spawn(self._poll(apply=not first))
         if self.prepared:
             await self.run_wakes()
         for app_id in list(self.apps):

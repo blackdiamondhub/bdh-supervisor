@@ -5,3 +5,8 @@ uvicorn>=0.30
 docker>=7.1
 # Verifies the build provenance attestation of every app image it pulls.
 sigstore>=4.0
+# Version order for the nightly rebuild check (a newer version wins).
+packaging>=24
+# The nightly rebuild window runs in each app's local time; pinned zone rules
+# (e.g. BC's permanent UTC-7) rather than the base image's.
+tzdata>=2025.2

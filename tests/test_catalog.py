@@ -112,7 +112,12 @@ def test_same_image_ignores_only_the_accepted_prefix():
     assert not same_image(IMG, f"{N}bdh-app-hello@{D2}", BOTH)       # another digest
     assert not same_image(IMG, f"{N}bdh-app-other@{D1}", BOTH)       # another repo
     assert not same_image(IMG, f"ghcr.io/evil/bdh-app-hello@{D1}", BOTH)
-    assert not same_image(IMG, f"{N}bdh-app-hello@{D1}", P)          # new prefix not accepted
+    # The org rename is known: the same name and digest under either org is the
+    # same image, whichever prefixes are accepted for pulls (#505).
+    assert same_image(IMG, f"{N}bdh-app-hello@{D1}", P)
+    assert same_image(IMG, f"{N}bdh-app-hello@{D1}", N)
+    assert not same_image(IMG, f"{N}bdh-app-hello@{D2}", N)
+    assert not same_image(IMG, f"ghcr.io/evil/bdh-app-hello@{D1}", N)
 
 
 class Resp(io.BytesIO):

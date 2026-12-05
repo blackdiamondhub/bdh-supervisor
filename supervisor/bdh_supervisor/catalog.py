@@ -28,6 +28,9 @@ import time
 import urllib.parse
 import urllib.request
 
+from packaging.version import InvalidVersion, Version
+
+from .config import NEW_ORG, OLD_ORG
 from .models import DIGEST_RE, ImageRef
 
 MAX_CATALOG_BYTES = 4 * 1024 * 1024
@@ -78,12 +81,29 @@ def unprefixed(ref, prefixes):
     return None
 
 
+# Known registry moves, for comparison only: an image recorded under the old
+# org is the same image as the new org's ref with the same name and digest,
+# whether or not the old prefix is still accepted for pulls.
+RENAMED = {f"ghcr.io/{OLD_ORG}/": f"ghcr.io/{NEW_ORG}/"}
+
+
+def _renamed(ref):
+    if isinstance(ref, str):
+        for old, new in RENAMED.items():
+            if ref.startswith(old):
+                return new + ref[len(old):]
+    return ref
+
+
 def same_image(a, b, prefixes):
-    """True if ``a`` and ``b`` are the same name and digest under accepted prefixes."""
+    """True if ``a`` and ``b`` are the same name and digest under accepted
+    prefixes (an image recorded before the org rename counts under the new one)."""
     if a == b:
         return True
-    rest = unprefixed(a, prefixes)
-    return rest is not None and "@" in rest and rest == unprefixed(b, prefixes)
+    prefixes = _prefixes(prefixes)
+    prefixes = (*prefixes, *(RENAMED.get(p, p) for p in prefixes))
+    rest = unprefixed(_renamed(a), prefixes)
+    return rest is not None and "@" in rest and rest == unprefixed(_renamed(b), prefixes)
 
 
 def image_ref(entry, app_id, prefix):
@@ -122,6 +142,80 @@ def find_version(catalog, app_id, version, hub_api, prefix):
     raise CatalogError(f"{app_id} {version} is not in the catalog")
 
 
+NETWORK_RANK = {"none": 0, "outbound": 1, "lan": 2}
+# A newer version on a channel at least this stable blocks a nightly rebuild
+# of the installed one (it wins; the hub offers it as a version update).
+CHANNEL_RANK = {"beta": 0, "stable": 1}
+
+
+def _entries(catalog, app_id):
+    if not isinstance(catalog, dict) or catalog.get("schema") != SCHEMA:
+        raise CatalogError(f"unknown catalog schema {catalog.get('schema') if isinstance(catalog, dict) else None!r}")
+    apps = catalog.get("apps")
+    app = apps.get(app_id) if isinstance(apps, dict) else None
+    if not isinstance(app, dict):
+        raise CatalogError(f"{app_id} is not in the catalog")
+    return [e for e in app.get("versions") or [] if isinstance(e, dict)]
+
+
+def _parse(version):
+    try:
+        return Version(str(version))
+    except InvalidVersion:
+        return None
+
+
+def widened(manifest, entry):
+    """What ``entry`` asks for beyond the installed ``manifest`` (empty: nothing).
+
+    Only fields the installed manifest states are compared, so an old record
+    without them can't block a rebuild by itself.
+    """
+    out = []
+    if "permissions" in manifest and set(entry.get("permissions") or []) - set(manifest.get("permissions") or []):
+        out.append("permissions")
+    if "network" in manifest and (NETWORK_RANK.get(entry.get("network") or "none", 3)
+                                  > NETWORK_RANK.get(manifest.get("network") or "none", 0)):
+        out.append("network")
+    if "companions" in manifest and set(entry.get("companions") or []) - set(manifest.get("companions") or []):
+        out.append("companions")
+    if "memory_mb" in manifest:
+        try:
+            if int(entry.get("memory_mb") or 0) > int(manifest.get("memory_mb") or 0):
+                out.append("memory")
+        except (TypeError, ValueError):
+            out.append("memory")
+    return out
+
+
+def rebuild_check(catalog, app_id, version, hub_api, prefix, manifest):
+    """What the catalog has for the installed ``version``, for a same-version rebuild.
+
+    Returns ``{"ref", "newer", "blocked", "widened"}``: ``newer`` is True when a
+    newer, non-yanked image of this hub API is on a channel at least as stable
+    as the installed entry's; ``blocked`` is ``"needs_approval"`` when the
+    entry asks for more than the installed manifest. Raises CatalogError when
+    the version can't be run (missing, yanked, another hub API, bad pin).
+    """
+    ref = find_version(catalog, app_id, version, hub_api, prefix)
+    entries = _entries(catalog, app_id)
+    entry = next(e for e in entries if e.get("version") == version)
+    rank = CHANNEL_RANK.get(entry.get("channel") or "stable", 1)
+    current = _parse(version)
+    newer = False
+    for e in entries:
+        if e.get("yanked") or e.get("kind") != "image" or e.get("hub_api") != hub_api:
+            continue
+        v = _parse(e.get("version"))
+        if current is None or v is None or v <= current:
+            continue
+        if CHANNEL_RANK.get(e.get("channel") or "stable", 1) >= rank:
+            newer = True
+            break
+    wider = widened(manifest or {}, entry)
+    return {"ref": ref, "newer": newer, "blocked": "needs_approval" if wider else "", "widened": wider}
+
+
 class Catalog:
     def __init__(self, url, prefix=("ghcr.io/blackdiamondhub/",), allow_http=False,
                  opener=None):
@@ -154,3 +248,7 @@ class Catalog:
 
     def image(self, app_id, version, hub_api, force=True):
         return find_version(self.load(force=force), app_id, version, hub_api, self.prefix)
+
+    def check(self, data, app_id, version, hub_api, manifest):
+        """:func:`rebuild_check` on ``data`` from :meth:`load` (no fetch)."""
+        return rebuild_check(data, app_id, version, hub_api, self.prefix, manifest)

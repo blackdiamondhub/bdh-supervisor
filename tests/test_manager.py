@@ -21,7 +21,7 @@ from bdh_supervisor.manager import (
 )
 from bdh_supervisor.models import ImageRef
 
-from .conftest import PREFIX, TOKEN, image_for
+from .conftest import PREFIX, TOKEN, image_for, local_ts
 
 
 def request(**kw):
@@ -104,12 +104,13 @@ async def test_same_version_put_does_not_reinstall(manager, driver, catalog):
     assert len(catalog.calls) == 2
 
 
-async def test_same_version_new_digest_is_an_upgrade(manager, driver, catalog):
+async def test_same_version_new_digest_is_not_applied_by_a_put(manager, driver, catalog):
+    """A new build of the installed version waits for its window or an admin's rebuild (#505)."""
     await installed(manager)
     catalog.builds["hello"] = "rebuild-2"
     rec = await installed(manager)
-    assert rec["image"] == image_for("hello", "1.0.0", "rebuild-2") and rec["build"] == "rebuild-2"
-    assert rec["previous"]["image"] == image_for("hello", "1.0.0")
+    assert rec["image"] == image_for("hello", "1.0.0") and rec["status"] == INSTALLED
+    assert len(driver.named("pull")) == 1 and rec["previous"] is None
 
 
 async def test_slot_conflict(manager):
@@ -463,7 +464,7 @@ async def test_interrupted_upgrade_resumes(manager, cfg, driver, catalog, verifi
     assert rec["previous"]["version"] == "1.0.0"
 
 
-async def test_rollback_restores_snapshot_and_previous_image(manager, driver, catalog):
+async def test_rollback_restores_snapshot_and_previous_image(manager, driver, catalog, clock):
     await installed(manager)
     await manager.start("hello")
     with pytest.raises(ConflictError):
@@ -479,7 +480,9 @@ async def test_rollback_restores_snapshot_and_previous_image(manager, driver, ca
     # Catalog polls leave a rolled-back app alone; the next hub PUT upgrades it again.
     assert view["pinned"] is True
     catalog.builds["hello"] = "rebuilt"
-    assert (await manager.poll_catalog())["upgraded"] == []
+    clock.now = local_ts("2026-12-05 03:10")
+    assert (await manager.poll_catalog())["rebuild_available"] == ["hello"]
+    assert manager.apps["hello"]["image"] == v1
     assert (await installed(manager, version="1.1.0"))["installed_version"] == "1.1.0"
 
 
@@ -509,30 +512,34 @@ async def test_delete(manager, driver):
         await manager.delete("hello")
 
 
-async def test_catalog_poll_upgrades_rebuilt_apps(manager, driver, catalog):
+async def test_catalog_poll_applies_rebuilds_in_the_window(manager, driver, catalog, clock):
     await installed(manager)
     await manager.start("hello")
-    assert await manager.poll_catalog() == {"upgraded": []}
+    clock.now = local_ts("2026-12-05 03:10")
+    assert await manager.poll_catalog() == {"rebuild_available": []}
     catalog.builds["hello"] = "base-bump"
-    assert await manager.poll_catalog() == {"upgraded": ["hello"]}
+    assert await manager.poll_catalog() == {"rebuild_available": []}  # found and applied
     assert driver.started()[-1].image == image_for("hello", "1.0.0", "base-bump")
+    assert manager.apps["hello"]["previous"]["image"] == image_for("hello", "1.0.0")
 
 
 async def test_first_tick_after_restart_polls_catalog(manager, cfg, driver, catalog, verifier, clock):
-    """A restart (e.g. Watchtower) must not push the next rebuild check a full interval out."""
+    """A restart (e.g. Watchtower) polls at once but only detects; the next poll applies."""
     await installed(manager)
     catalog.builds["hello"] = "base-bump"
+    clock.now = local_ts("2026-12-05 03:05")
     restarted = Manager(cfg, driver, catalog, verifier, clock=clock)
     await restarted.tick(1000.0)
     await settle(restarted)
-    assert restarted.apps["hello"]["image"] == image_for("hello", "1.0.0", "base-bump")
-    catalog.builds["hello"] = "again"
+    rec = restarted.apps["hello"]
+    assert rec["image"] == image_for("hello", "1.0.0") and rec["rebuild_available"] is True
+    assert rec["last_catalog_poll"] == clock.now
     await restarted.tick(1000.0 + cfg.catalog_poll_interval / 2)
     await settle(restarted)
-    assert restarted.apps["hello"]["image"] == image_for("hello", "1.0.0", "base-bump")
+    assert restarted.apps["hello"]["image"] == image_for("hello", "1.0.0")
     await restarted.tick(1001.0 + cfg.catalog_poll_interval)
     await settle(restarted)
-    assert restarted.apps["hello"]["image"] == image_for("hello", "1.0.0", "again")
+    assert restarted.apps["hello"]["image"] == image_for("hello", "1.0.0", "base-bump")
 
 
 async def test_prepare_failure_is_kept(manager, driver):
@@ -585,7 +592,8 @@ def moved(catalog, image=True, base=True, prefix=NEW_PREFIX):
 
 
 @pytest.mark.parametrize(("image", "base"), [(True, True), (True, False), (False, True)])
-async def test_prefix_only_catalog_change_is_not_an_upgrade(manager, cfg, driver, catalog, verifier, image, base):
+async def test_prefix_only_catalog_change_is_not_an_upgrade(manager, cfg, driver, catalog, verifier, clock,
+                                                           image, base):
     await installed(manager, version="1.0.0")
     await installed(manager, version="1.1.0")
     await manager.start("hello")
@@ -593,7 +601,8 @@ async def test_prefix_only_catalog_change_is_not_an_upgrade(manager, cfg, driver
     driver.calls.clear()
     verifier.verified.clear()
     moved(catalog, image=image, base=base)
-    assert await manager.poll_catalog() == {"upgraded": []}
+    assert await manager.poll_catalog() == {"rebuild_available": []}
+    assert manager.apps["hello"]["rebuild_available"] is False
     rec = await installed(manager, version="1.1.0")
     await manager.reconcile_app("hello")
     assert [c[0] for c in driver.calls if c[0] in ("stop", "start", "pull", "snapshot", "restore", "gc")] == []
@@ -609,7 +618,8 @@ async def test_prefix_only_catalog_change_is_not_an_upgrade(manager, cfg, driver
     assert (saved["image"], saved["base"]) == (rec["image"], rec["base"])
     # A real rebuild under the new prefix is still an upgrade.
     catalog.builds["hello"] = "rebuilt"
-    assert await manager.poll_catalog() == {"upgraded": ["hello"]}
+    clock.now = local_ts("2026-12-05 03:10")
+    assert await manager.poll_catalog() == {"rebuild_available": []}  # found and applied
     want = (NEW_PREFIX if image else PREFIX) + image_for("hello", "1.1.0", "rebuilt")[len(PREFIX):]
     assert driver.started()[-1].image == want
 
@@ -619,10 +629,12 @@ async def test_prefix_change_outside_accepted_prefixes_is_refused(manager, drive
     driver.calls.clear()
     moved(catalog, prefix="ghcr.io/evil/")
     rec = await installed(manager)
-    # Not a rename: it goes through the normal upgrade path (where the real
-    # catalog would already have refused the foreign prefix).
-    assert driver.named("pull")
-    assert rec["image"].startswith("ghcr.io/evil/")
+    # Not a rename, so not adopted: to the supervisor it's a new build, which a
+    # PUT never applies (and the real catalog refuses the foreign prefix).
+    assert not driver.named("pull")
+    assert rec["image"].startswith(PREFIX)
+    await manager.poll_catalog(apply=False)
+    assert rec["rebuild_available"] is True
 
 
 async def test_any_prefix_only_catalog_rewrite_is_a_no_op_for_every_installed_app(
@@ -650,7 +662,7 @@ async def test_any_prefix_only_catalog_rewrite_is_a_no_op_for_every_installed_ap
                             ref.build)
 
         catalog.image = image_
-        assert await manager.poll_catalog() == {"upgraded": []}
+        assert await manager.poll_catalog() == {"rebuild_available": []}
         for app_id in apps:
             await manager._sync(app_id)
             await manager.reconcile_app(app_id)
