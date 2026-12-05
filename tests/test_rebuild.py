@@ -577,6 +577,34 @@ async def test_a_failed_version_update_releases_the_retained_version_for_a_rebui
     assert (rec["installed_version"], rec["image"], rec["status"]) == ("1.0.0", NEW, INSTALLED)
 
 
+async def test_a_settings_sync_after_a_failed_version_keeps_the_retained_version_rebuildable(
+        manager, driver, catalog):
+    """Reviewer #505 delta item 1: the hub's settings sync (auto_update) moves the
+    failed record back to INSTALLED but leaves the desired 1.1.0. Nothing installs
+    1.1.0, so the admin's rebuild of the live 1.0.0 still goes ahead; an install
+    actually in flight is still refused."""
+    await rebuilt(manager, catalog)
+    catalog.error = CatalogError("hello 1.1.0 is not in the catalog")
+    await installed(manager, version="1.1.0")
+    catalog.error = None
+    rec = manager.apps["hello"]
+    assert rec["status"] == FAILED
+    await manager.put("hello", request(version="1.1.0", mode="settings", auto_update=False))
+    await settle(manager)
+    assert (rec["status"], rec["version"], rec["installed_version"]) == (INSTALLED, "1.1.0", "1.0.0")
+    assert not rec.get("upgrade")
+    view = await manager.put("hello", request(mode="rebuild", expect_image=NEW))
+    assert view["rebuild_target"]["image"] == NEW and rec["version"] == "1.0.0"
+    await settle(manager)
+    assert (rec["installed_version"], rec["image"], rec["status"]) == ("1.0.0", NEW, INSTALLED)
+    assert not rec.get("failed_version")
+    # A real install of 1.1.0 in flight is never undone.
+    await manager.put("hello", request(version="1.1.0"))
+    with pytest.raises(RequestError) as err:
+        await manager.put("hello", request(mode="rebuild"))
+    assert (err.value.status, err.value.kind) == (409, "upgrading")
+
+
 async def test_a_rebuild_of_a_build_the_hub_did_not_check_is_refused(manager, driver, catalog):
     """Ruling #505 item 3: two catalog snapshots for the same version. The hub
     checked NEW; the catalog now names another build, so nothing is staged."""
@@ -590,6 +618,19 @@ async def test_a_rebuild_of_a_build_the_hub_did_not_check_is_refused(manager, dr
     assert manager.apps["hello"] == before
     await settle(manager)
     assert NEW not in pulls(driver)
+    # Reviewer #505 delta item 2: the newer build also asks for more access. It's
+    # still another build than the hub checked: digest_changed, not needs_approval
+    # (which the hub would record against the build it did check).
+    catalog.widen["hello"] = ["permissions"]
+    with pytest.raises(RequestError) as err:
+        await manager.put("hello", request(mode="rebuild", expect_image=NEW))
+    assert (err.value.status, err.value.kind) == (409, "digest_changed")
+    assert manager.apps["hello"] == before
+    # Without a checked build named, the approval result is what's reported.
+    with pytest.raises(RequestError) as err:
+        await manager.put("hello", request(mode="rebuild"))
+    assert (err.value.status, err.value.kind) == (409, "needs_approval")
+    catalog.widen.pop("hello")
     # The build it did check goes ahead; the old-org name of the same digest counts as the same.
     catalog.builds["hello"] = "rebuilt"
     legacy = NEW.replace("ghcr.io/blackdiamondhub/", "ghcr.io/blackdiamondlodge/")

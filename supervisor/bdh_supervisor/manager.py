@@ -299,7 +299,8 @@ class Manager:
             rec["version"] = req["version"]
             if version_changed:
                 # A rollback pin and a failed build belong to the version they were for.
-                rec.update({"pinned": False, "rebuild_failed": None, "rebuild_target": None})
+                rec.update({"pinned": False, "rebuild_failed": None, "rebuild_target": None,
+                            "failed_version": None})
             self.apps[app_id] = rec
             if fresh:
                 # A new install claims whatever data the app left: a delete
@@ -340,7 +341,11 @@ class Manager:
             changed = self._apply_settings(rec, req)
             if rec["status"] == FAILED and not rec.get("upgrade"):
                 # The hub's recovery after a failed update: the old image is still
-                # there (and running if it was), so point back at it.
+                # there (and running if it was), so point back at it. The desired
+                # version stays as it is, but nothing installs it: remember that
+                # it failed, so an explicit rebuild of the live version may go ahead.
+                if rec.get("version") != rec.get("installed_version"):
+                    rec["failed_version"] = rec.get("version")
                 rec["status"], rec["error"] = INSTALLED, ""
             restart = changed and rec.get("desired") == RUNNING and not rec.get("upgrade")
             if restart:
@@ -360,8 +365,9 @@ class Manager:
             if rec.get("upgrade") or rec.get("status") == INSTALLING:
                 # INSTALLING covers an install PUT whose _sync hasn't staged its upgrade yet.
                 raise RequestError(409, "upgrading", f"{app_id} is being upgraded")
-            if (rec.get("status") != FAILED
-                    and (rec.get("version") or rec["installed_version"]) != rec["installed_version"]):
+            wanted = rec.get("version") or rec["installed_version"]
+            if (rec.get("status") != FAILED and rec.get("failed_version") != wanted
+                    and wanted != rec["installed_version"]):
                 # Another version is on its way. A terminal failure releases this:
                 # the admin may rebuild the retained version (D4).
                 raise RequestError(409, "version_pending",
@@ -376,17 +382,18 @@ class Manager:
                                          rec.get("manifest") or {})
             except CatalogError as exc:
                 raise RequestError(409, "not_in_catalog", str(exc)) from exc
-            if chk["blocked"]:
-                raise RequestError(409, "needs_approval",
-                                   f"{app_id}'s new build asks for more: {', '.join(chk['widened'])}")
             ref = chk["ref"]
             if req.get("expect_image") and not same_image(req["expect_image"], ref.image,
                                                          self.cfg.accepted_prefixes):
                 # The hub approved another build than the catalog names now: never
-                # install one it didn't check (it asks the admin to reload).
+                # install one it didn't check (it asks the admin to reload). Checked
+                # before the approval result, which is about that other build.
                 raise RequestError(409, "digest_changed",
                                    f"{app_id} {ref.version}: the catalog now has {ref.image}, "
                                    f"not {req['expect_image']}")
+            if chk["blocked"]:
+                raise RequestError(409, "needs_approval",
+                                   f"{app_id}'s new build asks for more: {', '.join(chk['widened'])}")
             if same_image(rec["image"], ref.image, self.cfg.accepted_prefixes):
                 raise RequestError(409, "current", f"{app_id} already runs the catalog's build")
             changed_runtime = self._apply_settings(rec, req)
@@ -553,7 +560,7 @@ class Manager:
             "manifest": up.get("manifest") or {}, "upgrade": None, "status": INSTALLED, "error": "",
             "failures": 0, "next_start": 0,
             "rebuild_failed": None, "rebuild_target": None, "rebuild_available": False,
-            "rebuild_blocked": "", "catalog_image": ref.image,
+            "rebuild_blocked": "", "catalog_image": ref.image, "failed_version": None,
         })
         restart = rec.get("desired") == RUNNING or rec["manifest"].get("lifecycle") == "always"
         if restart:
