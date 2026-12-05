@@ -580,3 +580,191 @@ async def test_host_reaches_apps_only_through_their_upstream():
         assert s.connect_ex(("127.0.0.1", 8000)) != 0
     finally:
         s.close()
+
+
+# -- leftover data (#477) ----------------------------------------------------------
+
+def _scratch_cleanup(client, app_ids, containers=()):
+    import docker
+
+    from bdh_supervisor import templates as T
+
+    for c in containers:
+        try:
+            c.remove(force=True)
+        except docker.errors.NotFound:
+            pass  # the test removed it already
+        except docker.errors.APIError as exc:
+            print("cleanup:", exc)
+    for app_id in app_ids:
+        for name in (T.data_volume(app_id), T.snapshot_volume(app_id)):
+            try:
+                client.volumes.get(name).remove(force=True)
+            except docker.errors.NotFound:
+                pass
+
+
+async def _leftover(manager, app_id):
+    return {r["app_id"]: r for r in await manager.leftovers()}.get(app_id)
+
+
+async def _delete_data(manager, app_id, generation):
+    from bdh_supervisor.manager import DataError
+
+    try:
+        return 200, await manager.delete_data(app_id, generation)
+    except DataError as exc:
+        return exc.status, exc.body()
+
+
+def _volume_ids(client, app_id):
+    from bdh_supervisor import templates as T
+
+    out = {}
+    for name in (T.data_volume(app_id), T.snapshot_volume(app_id)):
+        attrs = client.api.inspect_volume(name)
+        out[name] = (attrs["Labels"].get(T.VOLUME_ID_LABEL), attrs["CreatedAt"])
+    return out
+
+
+async def test_leftover_data_reinstall_use_uninstall_refuses_a_stale_delete(env):
+    """A reinstall that reuses (and writes to) the kept volumes is a new generation."""
+    client, manager, images = env["client"], env["manager"], env["images"]
+    upstream = (await manager.start(APP, wait=True))["upstream"]
+    _visit(upstream, 1)
+    first = _visits(upstream)
+    await manager.stop(APP)
+    await manager.delete(APP)  # keeps the data
+    row = await _leftover(manager, APP)
+    assert row and row["state"] == "not_installed", row
+    assert {v["role"] for v in row["volumes"]} == {"data", "snapshot"}
+    g1 = row["generation"]
+    ids = _volume_ids(client, APP)
+    assert all(vid for vid, _ in ids.values()), f"volumes without a nonce: {ids}"
+
+    await manager.put(APP, _put_request(images["version"]))
+    rec = await _settled(manager, APP)
+    assert rec["status"] == "installed", rec["error"]
+    assert (await manager.start(APP, wait=True))["healthy"]
+    assert _visits(upstream) == first, "the reinstall did not reuse the kept data"
+    _visit(upstream, 2)
+    assert _visits(upstream) == first + 2
+    await manager.stop(APP)
+    await manager.delete(APP)
+    assert _volume_ids(client, APP) == ids, "the reinstall replaced a volume; this test needs reuse"
+
+    assert await _delete_data(manager, APP, g1) == (409, {"kind": "changed"})
+    assert _volume_ids(client, APP) == ids, "a stale delete touched the data"
+    g2 = (await _leftover(manager, APP))["generation"]
+    assert g2 != g1
+    status, body = await _delete_data(manager, APP, g2)
+    assert status == 200 and sorted(body["deleted"]) == sorted(ids), body
+    assert await _leftover(manager, APP) is None
+
+
+async def test_leftover_data_same_second_replacement_is_a_new_generation(env):
+    from bdh_supervisor import templates as T
+
+    client, driver, manager = env["client"], env["driver"], env["manager"]
+    app_id = "zz477same"
+    data = T.data_volume(app_id)
+    try:
+        driver._ensure_volume(data, app_id, "data")
+        driver._ensure_volume(T.snapshot_volume(app_id), app_id, "snapshot")
+        g1 = (await _leftover(manager, app_id))["generation"]
+        old = client.api.inspect_volume(data)
+        for _ in range(5):
+            client.api.remove_volume(data)
+            driver._ensure_volume(data, app_id, "data")
+            new = client.api.inspect_volume(data)
+            if new["CreatedAt"] == old["CreatedAt"]:
+                break
+            old = new
+            g1 = (await _leftover(manager, app_id))["generation"]
+        else:
+            pytest.fail("could not recreate the volume within the same second")
+        assert new["Labels"][T.VOLUME_ID_LABEL] != old["Labels"][T.VOLUME_ID_LABEL]
+        assert await _delete_data(manager, app_id, g1) == (409, {"kind": "changed"})
+        assert client.api.inspect_volume(data)["Labels"] == new["Labels"], "the new volume was touched"
+        assert (await _leftover(manager, app_id))["generation"] != g1
+    finally:
+        _scratch_cleanup(client, [app_id])
+        manager.data.pop(app_id, None)
+
+
+async def test_leftover_data_ignores_foreign_volumes(env):
+    from bdh_supervisor import templates as T
+
+    client, manager = env["client"], env["manager"]
+    bare, wrong = "zz477bare", "zz477wrong"
+    try:
+        client.volumes.create(T.data_volume(bare))
+        client.volumes.create(T.data_volume(wrong), labels=T.labels("someone", "data"))
+        assert await _leftover(manager, bare) is None and await _leftover(manager, wrong) is None
+        for app_id in (bare, wrong):
+            assert await _delete_data(manager, app_id, "0" * 32) == (404, {"kind": "no_data"})
+            client.api.inspect_volume(T.data_volume(app_id))  # still there
+    finally:
+        _scratch_cleanup(client, [bare, wrong])
+
+
+async def test_leftover_data_in_use_by_a_stopped_or_running_container(env):
+    from bdh_supervisor import templates as T
+
+    cfg, client, driver, manager = env["cfg"], env["client"], env["driver"], env["manager"]
+    app_id = "zz477busy"
+    data, snap = T.data_volume(app_id), T.snapshot_volume(app_id)
+    containers = []
+    try:
+        driver._ensure_volume(data, app_id, "data")
+        driver._ensure_volume(snap, app_id, "snapshot")
+        g = (await _leftover(manager, app_id))["generation"]
+        stopped = client.containers.create(cfg.supervisor_image, entrypoint=["sleep", "600"],
+                                           volumes={data: {"bind": "/d", "mode": "rw"}})
+        containers.append(stopped)
+        assert await _delete_data(manager, app_id, g) == (409, {"kind": "in_use"})
+        stopped.remove(force=True)
+        running = client.containers.run(cfg.supervisor_image, entrypoint=["sleep", "600"], detach=True,
+                                        volumes={snap: {"bind": "/s", "mode": "ro"}})
+        containers.append(running)
+        assert await _delete_data(manager, app_id, g) == (409, {"kind": "in_use"})
+        client.api.inspect_volume(data)
+        client.api.inspect_volume(snap)
+        running.remove(force=True)
+        assert await _delete_data(manager, app_id, g) == (200, {"deleted": [snap, data]})
+    finally:
+        _scratch_cleanup(client, [app_id], containers)
+        manager.data.pop(app_id, None)
+
+
+async def test_leftover_data_retry_after_a_partial_delete(env):
+    from bdh_supervisor import templates as T
+
+    client, driver, manager = env["client"], env["driver"], env["manager"]
+    app_id = "zz477part"
+    data, snap = T.data_volume(app_id), T.snapshot_volume(app_id)
+    real = driver.remove_volume
+    failed = []
+
+    def fail_data_once(name):
+        if name == data and not failed:
+            failed.append(name)
+            return "driver"
+        return real(name)
+
+    try:
+        driver._ensure_volume(data, app_id, "data")
+        driver._ensure_volume(snap, app_id, "snapshot")
+        g = (await _leftover(manager, app_id))["generation"]
+        driver.remove_volume = fail_data_once
+        status, body = await _delete_data(manager, app_id, g)
+        assert status == 500 and body["kind"] == "partial", body
+        assert body["deleted"] == [snap] and body["kept"] == [{"name": data, "reason_code": "driver"}]
+        row = await _leftover(manager, app_id)
+        assert row["state"] == "partly_deleted" and row["generation"] == body["generation"], row
+        assert await _delete_data(manager, app_id, body["generation"]) == (200, {"deleted": [data]})
+        assert await _leftover(manager, app_id) is None
+    finally:
+        driver.__dict__.pop("remove_volume", None)
+        _scratch_cleanup(client, [app_id])
+        manager.data.pop(app_id, None)

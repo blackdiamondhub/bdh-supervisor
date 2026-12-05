@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field, field_validator
 from . import attest
 from .catalog import Catalog
 from .driver import DriverError
-from .manager import ConflictError, Manager, NotFoundError
+from .manager import ConflictError, DataError, Manager, NotFoundError
 from .models import HOLD_KEY_RE, MAX_REASON, MAX_SLOT, NETWORKS, TOKEN_RE, valid_app_id, valid_version
 
 TZ_RE = re.compile(r"^[A-Za-z0-9_+\-/]{1,64}$")
@@ -78,6 +78,13 @@ class WakeRequest(BaseModel):
 
     at: float = Field(description="Unix time; a past time cancels the wake.")
     reason: str = Field("", max_length=MAX_REASON)
+
+
+class DataDeleteRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    generation: str = Field(pattern=r"^[0-9a-f]{32}$",
+                            description="The generation from GET /data the user confirmed.")
 
 
 def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
@@ -148,6 +155,23 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
     async def delete_app(app_id: str = Depends(app_id_param), purge_data: bool = False):
         await manager.delete(app_id, purge_data)
         return {"deleted": app_id, "purged_data": purge_data}
+
+    @app.exception_handler(DataError)
+    async def _data(_request, exc):
+        return JSONResponse(exc.body(), status_code=exc.status)
+
+    @app.get("/data")
+    async def list_data():
+        """Data volumes that uninstalled apps left behind (never an installed app's)."""
+        try:
+            leftovers = await manager.leftovers()
+        except DriverError as exc:
+            raise DataError(502, "driver") from exc
+        return {"supported": 1, "leftovers": leftovers}
+
+    @app.delete("/data/{app_id}")
+    async def delete_data(body: DataDeleteRequest, app_id: str = Depends(app_id_param)):
+        return await manager.delete_data(app_id, body.generation)
 
     @app.post("/apps/{app_id}/start")
     async def start(app_id: str = Depends(app_id_param), wait: bool = True):

@@ -150,6 +150,8 @@ The API is served over HTTP on the unix socket `BDH_SUPERVISOR_SOCKET` (default 
 | `GET /apps/{id}/logs` | `?lines=200` (max 1000) | text/plain, the last N lines of the app and its companions |
 | `GET /apps/{id}/stats` | | `{memory_bytes, memory_limit_bytes, working_set_bytes, anon_bytes, pids, …}` |
 | `POST /catalog/refresh` | | Re-reads the catalog now and upgrades apps whose image changed. Returns `{upgraded: [ids]}`. |
+| `GET /data` | | `{supported: 1, leftovers: [{app_id, generation, state, volumes: [{name, role}]}]}`. Data that uninstalled apps left behind (see below). |
+| `DELETE /data/{id}` | `{generation}` from `GET /data` | `{deleted: [names]}`. Deletes an uninstalled app's data and snapshot volumes (snapshot first). Errors below. |
 
 Request fields:
 * `token` is the app's broker token, 64 hex characters. The hub computes it as `app_token(SECRET_KEY, id, gen)`.
@@ -168,6 +170,29 @@ View fields:
 * Keys are `[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}`; reasons are at most 120 characters.
 
 Apps are identified by catalog id (`[a-z0-9][a-z0-9_-]{0,63}`).
+
+### Leftover data
+
+`DELETE /apps/{id}` keeps the app's data volume and snapshot unless `purge_data` is set. `GET /data` lists them while the app has no record; `DELETE /data/{id}` deletes them later.
+
+* **Ownership.** A volume is an app's data only if its name is exactly `bdh-app-<id>-data` or `bdh-app-<id>-data-snap` *and* it is labelled `bdh.managed=1`, `bdh.app=<id>` and `bdh.role` `data` or `snapshot` to match. Anything else is never listed or deleted.
+* **Generation.** An opaque 32-hex token. It covers a *claim*, minted (and saved in `apps.json` under `data`) by every install that creates a record, even one that reuses the volumes, and each volume's creation nonce (the `bdh.volume_id` label the supervisor stamps on every volume it creates). So a delete confirmed before a reinstall, or before a volume was replaced, matches nothing. Volumes from before this label use their `CreatedAt` instead, and are adopted with a new claim the first time they are listed.
+* **`state`** is `partly_deleted` only right after a delete that removed one volume and kept the other, while what's left is unchanged; otherwise `not_installed`.
+
+`DELETE /data/{id}` errors are JSON with a `kind` and never carry Docker's text:
+
+| Status | `kind` | Meaning |
+|---|---|---|
+| 422 | | No or malformed `generation`, or a bad id |
+| 409 | `installed` | The app has a record (installed, installing or failed) |
+| 404 | `no_data` | Nothing left to delete |
+| 409 | `changed` | The generation doesn't match; nothing was touched |
+| 409 | `in_use` | A container (running or stopped) mounts one of the volumes; nothing was touched |
+| 500 | `partial` | `{deleted, kept: [{name, reason_code}], generation}`: one went, one stayed (`reason_code` is `in_use`, `driver` or `not_found`); retry with the new `generation` |
+| 502 | `driver` | Docker failed before anything was removed; `kept` lists the volumes |
+| 502 | `unknown` | Docker failed and then couldn't say what is left; list again |
+
+An older supervisor answers `GET /data` with a 404 that has no `kind`. Known limit: replacing a pre-nonce volume by hand with the Docker CLI, copying its labels, within the same second as its creation time isn't detected.
 
 ## Environment contract
 

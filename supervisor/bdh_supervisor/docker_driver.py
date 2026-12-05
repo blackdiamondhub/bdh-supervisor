@@ -8,6 +8,7 @@ import json
 import logging
 import tarfile
 import urllib.request
+import uuid
 
 import docker
 from docker.errors import APIError, ImageNotFound, NotFound
@@ -180,7 +181,61 @@ class DockerDriver(RuntimeDriver):
         try:
             self.client.volumes.get(name)
         except NotFound:
-            self.client.volumes.create(name, labels=T.labels(app_id, role))
+            labels = T.labels(app_id, role, {T.VOLUME_ID_LABEL: uuid.uuid4().hex})
+            self.client.volumes.create(name, labels=labels)
+
+    # -- leftover data -----------------------------------------------------
+
+    def data_volumes(self, app_id=None):
+        filters = [f"{T.MANAGED}=1"] + ([f"bdh.app={app_id}"] if app_id else [])
+        try:
+            listed = self.api.volumes(filters={"label": filters}).get("Volumes") or []
+        except (APIError, OSError) as exc:
+            raise DriverError(f"cannot list volumes: {exc}") from exc
+        out = []
+        for v in listed:
+            owner = T.owned_volume(v.get("Name"), v.get("Labels"))
+            if owner is None or (app_id and owner[0] != app_id):
+                continue
+            out.append({"app_id": owner[0], "name": v["Name"], "role": owner[1],
+                        "labels": dict(v.get("Labels") or {}), "created": v.get("CreatedAt") or ""})
+        return out
+
+    def volumes_in_use(self, names):
+        busy = []
+        try:
+            for name in names:
+                if self.api.containers(all=True, filters={"volume": name}):
+                    busy.append(name)
+        except (APIError, OSError) as exc:
+            raise DriverError(f"cannot list containers: {exc}") from exc
+        return busy
+
+    def remove_volume(self, name):
+        try:
+            self.api.remove_volume(name)
+        except NotFound:
+            return "not_found"
+        except APIError as exc:
+            log.warning("cannot remove volume %s: %s", name, exc)
+            return "in_use" if exc.status_code == 409 else "driver"
+        except OSError as exc:
+            log.warning("cannot remove volume %s: %s", name, exc)
+            return "driver"
+        return "removed"
+
+    def volumes_present(self, names):
+        present = []
+        try:
+            for name in names:
+                try:
+                    self.api.inspect_volume(name)
+                    present.append(name)
+                except NotFound:
+                    pass
+        except (APIError, OSError) as exc:
+            raise DriverError(f"cannot inspect volumes: {exc}") from exc
+        return present
 
     # -- images ----------------------------------------------------------
 

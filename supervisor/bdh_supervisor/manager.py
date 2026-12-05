@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from pathlib import Path
 
 from . import templates as T
@@ -42,6 +43,19 @@ class ConflictError(Exception):
     pass
 
 
+class DataError(Exception):
+    """A leftover-data delete that didn't fully happen: an HTTP status, a ``kind`` and details."""
+
+    def __init__(self, status, kind, **details):
+        super().__init__(kind)
+        self.status = status
+        self.kind = kind
+        self.details = details
+
+    def body(self):
+        return {"kind": self.kind, **self.details}
+
+
 class Manager:
     def __init__(self, cfg, driver, catalog, verifier=None, clock=time.time):
         self.cfg = cfg
@@ -50,7 +64,7 @@ class Manager:
         self.verifier = verifier or NoVerification()
         self.clock = clock
         self.path = Path(cfg.state_dir) / "apps.json"
-        self.apps = self._load()
+        self.apps, self.data = self._load()
         # Activity isn't persisted, so give each app a full idle window after a
         # restart instead of stopping every on-demand app on the first pass.
         for rec in self.apps.values():
@@ -72,18 +86,23 @@ class Manager:
         try:
             data = json.loads(self.path.read_text())
         except FileNotFoundError:
-            return {}
+            return {}, {}
         except ValueError:
             log.error("%s is corrupt; starting empty", self.path)
-            return {}
-        return data.get("apps", {}) if isinstance(data, dict) else {}
+            return {}, {}
+        if not isinstance(data, dict):
+            return {}, {}
+        claims = data.get("data")
+        claims = {k: v for k, v in claims.items() if isinstance(v, dict) and v.get("claim")} \
+            if isinstance(claims, dict) else {}
+        return data.get("apps", {}), claims
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as fh:
-            json.dump({"apps": self.apps}, fh, indent=1, sort_keys=True)
+            json.dump({"apps": self.apps, "data": self.data}, fh, indent=1, sort_keys=True)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, self.path)
@@ -156,6 +175,10 @@ class Manager:
                 "time_zone": req["time_zone"], "hub_brand": req["hub_brand"],
             })
             self.apps[app_id] = rec
+            if fresh:
+                # A new install claims whatever data the app left: a delete
+                # confirmed against the old claim no longer matches.
+                self._claim(app_id)
             if rec.get("installed_version") != req["version"] or rec["status"] == FAILED:
                 rec["status"], rec["error"] = INSTALLING, ""
             self.save()
@@ -440,13 +463,130 @@ class Manager:
             await self._restart_quietly(app_id)
 
     async def delete(self, app_id, purge_data=False):
+        # The lock stays in ``self.locks``: a waiter on it (delete_data, a
+        # reinstall) must serialise against the same object as later callers.
         async with self.lock(app_id):
             self.get(app_id)
             await asyncio.to_thread(self.driver.remove, app_id, purge_data)
             del self.apps[app_id]
+            if purge_data:
+                self.data.pop(app_id, None)
             self.save()
             await self._gc(app_id)
-        self.locks.pop(app_id, None)
+
+    # -- leftover data -----------------------------------------------------
+
+    def _claim(self, app_id, adopted=False):
+        entry = {"claim": uuid.uuid4().hex, "claimed_at": self.clock(), "partial": None}
+        if adopted:
+            entry["adopted"] = True
+        self.data[app_id] = entry
+        return entry
+
+    def _generation(self, app_id, volumes):
+        return T.data_generation(self.data[app_id]["claim"], volumes)
+
+    async def _owned(self, app_id=None):
+        """Owned data volumes, by app id (one Docker listing)."""
+        by_app = {}
+        for v in await asyncio.to_thread(self.driver.data_volumes, app_id):
+            by_app.setdefault(v["app_id"], []).append(v)
+        return by_app
+
+    async def leftovers(self):
+        """Apps with data volumes and no record, each with its current generation."""
+        by_app = await self._owned()
+        out, dirty = [], False
+        for app_id in sorted(by_app):
+            if app_id in self.apps:
+                continue
+            lock = self.lock(app_id)
+            if lock.locked():
+                continue  # being installed or cleaned up right now
+            volumes = by_app[app_id]
+            entry = self.data.get(app_id)
+            if entry is None:
+                entry, dirty = self._claim(app_id, adopted=True), True
+            generation = self._generation(app_id, volumes)
+            partial = entry.get("partial")
+            state = "not_installed"
+            if partial:
+                if partial.get("generation") == generation:
+                    state = "partly_deleted"
+                else:
+                    entry["partial"], dirty = None, True
+            out.append({"app_id": app_id, "generation": generation, "state": state,
+                        "volumes": [{"name": v["name"], "role": v["role"]}
+                                    for v in sorted(volumes, key=lambda v: v["role"])]})
+        if dirty:
+            self.save()
+        return out
+
+    async def delete_data(self, app_id, generation):
+        """Delete an uninstalled app's data volumes, if they are still what the caller saw.
+
+        Raises :class:`DataError` with the outcome for anything but a full delete.
+        """
+        async with self.lock(app_id):
+            if app_id in self.apps:
+                raise DataError(409, "installed")
+            try:
+                volumes = (await self._owned(app_id)).get(app_id, [])
+            except DriverError as exc:
+                log.warning("delete_data %s: cannot list volumes: %s", app_id, exc)
+                raise DataError(502, "driver") from exc
+            if not volumes:
+                if self.data.pop(app_id, None) is not None:
+                    self.save()
+                raise DataError(404, "no_data")
+            if app_id not in self.data or self._generation(app_id, volumes) != generation:
+                raise DataError(409, "changed")
+            names = [v["name"] for v in sorted(volumes, key=lambda v: v["role"] != "snapshot")]
+            try:
+                busy = await asyncio.to_thread(self.driver.volumes_in_use, names)
+            except DriverError as exc:
+                log.warning("delete_data %s: cannot check mounts: %s", app_id, exc)
+                raise DataError(502, "driver") from exc
+            if busy:
+                raise DataError(409, "in_use")
+            deleted, reasons = [], {}
+            for name in names:  # snapshot first, then data
+                result = await asyncio.to_thread(self.driver.remove_volume, name)
+                if result == "removed":
+                    deleted.append(name)
+                    continue
+                reasons[name] = result
+                if result != "not_found":
+                    break  # keep the data volume if the snapshot couldn't go
+            for name in names:
+                if name not in deleted and name not in reasons:
+                    reasons[name] = "driver"  # not tried after an earlier failure
+            if not reasons:
+                self.data.pop(app_id, None)
+                self.save()
+                log.info("delete_data %s: removed %s", app_id, ", ".join(deleted))
+                return {"deleted": deleted}
+            # Something didn't go as asked: what Docker now has decides the outcome.
+            try:
+                left = (await self._owned(app_id)).get(app_id, [])
+                present = await asyncio.to_thread(self.driver.volumes_present, names)
+            except DriverError as exc:
+                log.warning("delete_data %s: cannot confirm what was removed: %s", app_id, exc)
+                raise DataError(502, "unknown") from exc
+            deleted = [n for n in deleted if n not in present]
+            kept = [{"name": n, "reason_code": reasons.get(n, "driver")} for n in names if n in present]
+            log.warning("delete_data %s: deleted %s, kept %s", app_id, deleted, kept)
+            if not kept:
+                self.data.pop(app_id, None)
+                self.save()
+                return {"deleted": deleted}
+            if not deleted:
+                raise DataError(502, "driver", kept=kept)
+            after = self._generation(app_id, left)
+            self.data[app_id]["partial"] = {"generation": after, "at": self.clock(),
+                                            "deleted": deleted, "kept": kept}
+            self.save()
+            raise DataError(500, "partial", deleted=deleted, kept=kept, generation=after)
 
     async def status(self, app_id):
         rec = self.get(app_id)

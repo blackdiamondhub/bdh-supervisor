@@ -1,5 +1,8 @@
+import uuid
+
 import pytest
 
+from bdh_supervisor import templates as T
 from bdh_supervisor.config import Config
 from bdh_supervisor.driver import ContainerState, DriverError, RuntimeDriver
 from bdh_supervisor.models import ImageRef
@@ -55,6 +58,59 @@ class FakeDriver(RuntimeDriver):
         self.healthy = True
         self.images = {}  # image id -> app id
         self.removed_images = []
+        # Leftover data: volume name -> {"labels", "created"}; tests add foreign
+        # ones directly. ``mounted`` names are in use; ``remove_results`` maps a
+        # name to a list of results ``remove_volume`` returns before it works.
+        self.volumes = {}
+        self.mounted = set()
+        self.remove_results = {}
+        self.list_error = None
+        self.present_error = None
+        self.created_at = "2026-12-05T10:00:00Z"
+
+    def make_volume(self, app_id, role, nonce=True, created=None, name=None):
+        labels = T.labels(app_id, role, {T.VOLUME_ID_LABEL: uuid.uuid4().hex} if nonce else None)
+        name = name or T.DATA_ROLES[role](app_id)
+        self.volumes[name] = {"labels": labels, "created": created or self.created_at}
+        return name
+
+    def _ensure_volume(self, app_id, role):
+        if T.DATA_ROLES[role](app_id) not in self.volumes:
+            self.make_volume(app_id, role)
+
+    def data_volumes(self, app_id=None):
+        self.calls.append(("data_volumes", app_id))
+        if self.list_error:
+            raise DriverError(self.list_error)
+        out = []
+        for name, v in self.volumes.items():
+            owner = T.owned_volume(name, v["labels"])
+            if owner and (app_id is None or owner[0] == app_id):
+                out.append({"app_id": owner[0], "name": name, "role": owner[1],
+                            "labels": dict(v["labels"]), "created": v["created"]})
+        return out
+
+    def volumes_in_use(self, names):
+        self.calls.append(("volumes_in_use", tuple(names)))
+        return [n for n in names if n in self.mounted]
+
+    def remove_volume(self, name):
+        self.calls.append(("remove_volume", name))
+        pending = self.remove_results.get(name)
+        if pending:
+            return pending.pop(0)
+        if name not in self.volumes:
+            return "not_found"
+        if name in self.mounted:
+            return "in_use"
+        del self.volumes[name]
+        return "removed"
+
+    def volumes_present(self, names):
+        self.calls.append(("volumes_present", tuple(names)))
+        if self.present_error:
+            raise DriverError(self.present_error)
+        return [n for n in names if n in self.volumes]
 
     def manifest_for(self, app_id, **extra):
         manifest = {"id": app_id, "api_version": 2, "network": "none", "lifecycle": "on_demand",
@@ -88,9 +144,13 @@ class FakeDriver(RuntimeDriver):
         self.calls.append(("snapshot", app_id, image))
         if self.snapshot_error:
             raise DriverError(self.snapshot_error)
+        self.volumes.pop(T.snapshot_volume(app_id), None)
+        self._ensure_volume(app_id, "data")
+        self._ensure_volume(app_id, "snapshot")
 
     def restore(self, app_id, image):
         self.calls.append(("restore", app_id, image))
+        self._ensure_volume(app_id, "data")
 
     def gc(self, app_id, keep):
         self.calls.append(("gc", app_id, frozenset(keep)))
@@ -104,6 +164,7 @@ class FakeDriver(RuntimeDriver):
         self.calls.append(("start", plan))
         if self.start_error:
             raise DriverError(self.start_error)
+        self._ensure_volume(plan.app_id, "data")
         self.containers[plan.app_id] = {"running": True, "plan": plan, "exit": None, "oom": False,
                                         "image": self.image_id(plan.image),
                                         "companions": {n: True for n in plan.companions}, "stale": [],
@@ -118,6 +179,9 @@ class FakeDriver(RuntimeDriver):
     def remove(self, app_id, purge_data=False):
         self.calls.append(("remove", app_id, purge_data))
         self.containers.pop(app_id, None)
+        if purge_data:
+            for role in T.DATA_ROLES.values():
+                self.volumes.pop(role(app_id), None)
 
     def crash(self, app_id, code=1, oom=False):
         self.containers[app_id].update(running=False, exit=code, oom=oom)
