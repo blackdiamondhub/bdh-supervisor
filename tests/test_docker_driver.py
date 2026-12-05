@@ -288,11 +288,6 @@ def test_volume_helpers_map_docker_errors(cfg):
     assert d.volumes_in_use(["a", "b"]) == ["b"]
     assert all(c.kwargs["all"] for c in d.api.containers.call_args_list)
 
-    d.api.inspect_volume.side_effect = lambda name: (_ for _ in ()).throw(NotFound(name)) if name == "a" else {}
-    assert d.volumes_present(["a", "b"]) == ["b"]
-    d.api.inspect_volume.side_effect = APIError("daemon gone")
-    with pytest.raises(DriverError):
-        d.volumes_present(["a"])
     d.api.volumes.side_effect = APIError("daemon gone")
     with pytest.raises(DriverError):
         d.data_volumes()

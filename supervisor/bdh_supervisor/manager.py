@@ -1,5 +1,6 @@
 """App state and lifecycle: installs/upgrades, rollback, starts, idle stops, crash backoff."""
 import asyncio
+import contextvars
 import json
 import logging
 import os
@@ -56,14 +57,31 @@ class DataError(Exception):
         return {"kind": self.kind, **self.details}
 
 
-async def _uncancellable(coro):
+# True inside a unit started by ``_uncancellable`` (and in the tasks it starts).
+_IN_UNIT = contextvars.ContextVar("bdh_supervisor_in_unit", default=False)
+
+
+async def _as_unit(coro):
+    _IN_UNIT.set(True)  # this task's own context copy
+    return await coro
+
+
+async def _uncancellable(coro, manager):
     """Run ``coro`` to the end even if the caller is cancelled meanwhile.
 
     The caller's ``async with lock`` therefore only releases once the work
     is done; a cancel is re-raised afterwards (the work's own outcome is
-    then dropped: nobody is waiting for it).
+    then dropped: nobody is waiting for it). The work is tracked in
+    ``manager.inflight`` so ``Manager.shutdown`` can wait for it before the
+    event loop cancels every task; once shutdown has begun, a new top-level
+    unit is refused (cancelled) before it touches anything.
     """
-    task = asyncio.ensure_future(coro)
+    if manager.closing and not _IN_UNIT.get():
+        coro.close()
+        raise asyncio.CancelledError()
+    task = asyncio.ensure_future(_as_unit(coro))
+    manager.inflight.add(task)
+    task.add_done_callback(manager.inflight.discard)
     cancelled = False
     while not task.done():
         try:
@@ -75,6 +93,11 @@ async def _uncancellable(coro):
             task.exception()  # mark it retrieved
         raise asyncio.CancelledError()
     return task.result()
+
+
+def _identity(volume):
+    """What makes a listed volume the same volume: a same-name replacement differs."""
+    return (volume["name"], volume["role"], tuple(sorted(volume["labels"].items())), volume["created"])
 
 
 # Driver calls that change an app's containers, images or volumes. They all
@@ -99,6 +122,8 @@ class Manager:
             rec["last_activity"] = clock()
         self.locks = {}
         self.tasks = set()
+        self.inflight = set()  # units of Docker work (see _uncancellable)
+        self.closing = False
         self.prepared = False
         self.prepare_info = {}
         self.prepare_error = ""
@@ -140,7 +165,7 @@ class Manager:
 
     async def _docker(self, name, *args):
         """Run a mutating driver call in a thread; a cancel waits for Docker to finish."""
-        return await _uncancellable(asyncio.to_thread(getattr(self.driver, name), *args))
+        return await _uncancellable(asyncio.to_thread(getattr(self.driver, name), *args), self)
 
     def get(self, app_id):
         rec = self.apps.get(app_id)
@@ -271,6 +296,8 @@ class Manager:
                         rec["status"], rec["error"] = INSTALLED, ""
                         self.save()
                     start_after = restart and rec.get("desired") == RUNNING
+                    if start_after:
+                        self._want_start(rec)
                 else:
                     self._fail(rec, f"catalog: {exc}")
                     return
@@ -286,9 +313,11 @@ class Manager:
                         rec.update({"upgrade": None, "status": INSTALLED, "error": ""})
                         self.save()
                     start_after = restart and rec.get("desired") == RUNNING
+                    if start_after:
+                        self._want_start(rec)
                 else:
                     # Stop, snapshot and the stage saves finish together.
-                    start_after = await _uncancellable(self._upgrade(rec, ref))
+                    start_after = await _uncancellable(self._upgrade(rec, ref), self)
         if start_after:
             await self._restart_quietly(app_id)
 
@@ -328,9 +357,12 @@ class Manager:
         except (AttestationError, CatalogError, DriverError, OSError) as exc:
             log.error("install %s %s failed: %s", app_id, ref.version, exc)
             rec["upgrade"] = None
-            self._fail(rec, str(exc))
             # The old version (if any) is untouched; bring it back if it was up.
-            return stopped and rec.get("desired") == RUNNING
+            restart = stopped and rec.get("desired") == RUNNING
+            if restart:
+                self._want_start(rec, save=False)
+            self._fail(rec, str(exc))
+            return restart
         previous = None
         if rec.get("image"):
             previous = {"version": rec.get("installed_version"), "image": rec["image"],
@@ -343,10 +375,13 @@ class Manager:
             "manifest": up.get("manifest") or {}, "upgrade": None, "status": INSTALLED, "error": "",
             "failures": 0, "next_start": 0,
         })
+        restart = rec.get("desired") == RUNNING or rec["manifest"].get("lifecycle") == "always"
+        if restart:
+            self._want_start(rec, save=False)
         self.save()
         log.info("installed %s %s (%s)", app_id, ref.version, ref.image)
         await self._gc(app_id)
-        return rec.get("desired") == RUNNING or rec["manifest"].get("lifecycle") == "always"
+        return restart
 
     def _fail(self, rec, reason):
         if self.apps.get(rec["app_id"]) is rec:
@@ -363,7 +398,7 @@ class Manager:
             if not prev or not prev.get("snapshot"):
                 raise ConflictError(f"{app_id} has no previous version with a data snapshot")
             # The restore and the record that says so finish together.
-            restart = await _uncancellable(self._roll_back(rec, prev))
+            restart = await _uncancellable(self._roll_back(rec, prev), self)
         if restart:
             await self._restart_quietly(app_id)
         return self.view(rec)
@@ -384,9 +419,42 @@ class Manager:
             # Until the hub PUTs again, catalog polls must not re-upgrade it.
             "pinned": True,
         })
+        restart = rec.get("desired") == RUNNING or rec["manifest"].get("lifecycle") == "always"
+        if restart:
+            self._want_start(rec, save=False)
         self.save()
         log.warning("rolled %s back to %s", app_id, prev["version"])
-        return rec.get("desired") == RUNNING or rec["manifest"].get("lifecycle") == "always"
+        return restart
+
+    def _want_start(self, rec, save=True):
+        """Record, durably, that the app must be (re)started.
+
+        `start()` and the reconcile loop clear it once they've tried, so a
+        restart that a cancel or a supervisor restart cut off still happens.
+        """
+        rec["desired"], rec["start_pending"] = RUNNING, True
+        if save:
+            self.save()
+
+    async def _start(self, rec, plan):
+        """Start (or recreate) the app's containers; the outcome is saved with it.
+
+        The intent is saved first, so a supervisor killed mid-start finishes it
+        on the next reconcile. Returns the error text, or `None`.
+        """
+        now = self.clock()
+        rec.update({"desired": RUNNING, "start_pending": True, "last_start": now, "next_start": 0})
+        self.save()
+        try:
+            await self._docker("start", plan)
+        except (DriverError, OSError) as exc:
+            rec["start_pending"] = False
+            self._record_failure(rec, str(exc))
+            self.save()
+            return str(exc)
+        rec["start_pending"] = False
+        self.save()
+        return None
 
     async def _restart_quietly(self, app_id):
         try:
@@ -403,16 +471,12 @@ class Manager:
                 raise ConflictError(f"{app_id} is not installed ({rec['status']})")
             if rec.get("upgrade"):
                 raise ConflictError(f"{app_id} is being upgraded")
-            now = self.clock()
-            rec.update({"desired": RUNNING, "last_activity": now, "last_start": now, "next_start": 0})
+            rec["last_activity"] = self.clock()
             plan = self.plan(rec)
-            try:
-                await self._docker("start", plan)
-            except (DriverError, OSError) as exc:
-                self._record_failure(rec, str(exc))
-                self.save()
-                raise DriverError(str(exc)) from exc
-            self.save()
+            # The start and the state that records it finish together.
+            error = await _uncancellable(self._start(rec, plan), self)
+            if error is not None:
+                raise DriverError(error)
         healthy = await self.wait_healthy(plan) if wait else None
         return {**self.view(rec), "healthy": healthy}
 
@@ -432,6 +496,7 @@ class Manager:
             rec = self.get(app_id)
             rec["desired"] = desired
             rec["next_start"] = 0
+            rec["start_pending"] = False  # an admin's stop wins
             self.save()
             await self._docker("stop", app_id)
         return self.view(rec)
@@ -491,13 +556,16 @@ class Manager:
                 continue
             for k in due:
                 wakes.pop(k)
-            self.save()
             if rec.get("desired") == STOPPED:
+                self.save()
                 continue
             if rec.get("desired") == RUNNING:
                 rec["last_activity"] = now
+                self.save()
                 continue
             log.info("%s: scheduled wake (%s)", app_id, ", ".join(due))
+            # Saved with the spent wake, so a start cut short still happens.
+            self._want_start(rec)
             await self._restart_quietly(app_id)
 
     async def delete(self, app_id, purge_data=False):
@@ -506,7 +574,7 @@ class Manager:
         async with self.lock(app_id):
             self.get(app_id)
             # Removal, the record and GC finish together, even if the caller is cancelled.
-            await _uncancellable(self._uninstall(app_id, purge_data))
+            await _uncancellable(self._uninstall(app_id, purge_data), self)
 
     async def _uninstall(self, app_id, purge_data):
         await self._docker("remove", app_id, purge_data)
@@ -593,7 +661,8 @@ class Manager:
                 raise DataError(404, "no_data")
             if app_id not in self.data or self._generation(app_id, volumes) != generation:
                 raise DataError(409, "changed")
-            names = [v["name"] for v in sorted(volumes, key=lambda v: v["role"] != "snapshot")]
+            volumes = sorted(volumes, key=lambda v: v["role"] != "snapshot")
+            names = [v["name"] for v in volumes]
             try:
                 busy = await asyncio.to_thread(self.driver.volumes_in_use, names)
             except DriverError as exc:
@@ -604,17 +673,19 @@ class Manager:
             # From the first removal on, the lock is held until Docker and the
             # saved state agree, even if the caller goes away: cancelling an
             # await on a worker thread doesn't stop the thread.
-            return await _uncancellable(self._remove_data(app_id, names))
+            return await _uncancellable(self._remove_data(app_id, volumes), self)
 
-    async def _remove_data(self, app_id, names):
+    async def _remove_data(self, app_id, volumes):
         """Remove ``names`` in order (snapshot first) and map Docker's replies to one outcome.
 
         Per volume, ``remove_volume`` answers ``removed``, ``not_found``,
         ``in_use``, ``driver`` (Docker refused) or ``lost`` (no answer). Only
         ``removed`` counts as ours; the first other answer stops the delete:
 
-        * ``lost``, or a refusal after which the volume is gone anyway, or a
-          re-read that fails: 502 ``unknown`` (what happened can't be attributed);
+        * ``lost``; or a refusal after which a re-read doesn't find exactly the
+          volumes we saw minus the ones we removed (one gone, replaced under the
+          same name, relabelled or added); or a re-read that fails: 502
+          ``unknown`` (what happened can't be attributed);
         * ``not_found``: 409 ``changed`` if nothing was removed yet (the set
           changed under us), else 502 ``unknown``;
         * ``in_use`` with nothing removed yet: 409 ``in_use``;
@@ -622,31 +693,34 @@ class Manager:
         * ``in_use``/``driver`` after a confirmed removal: 500 ``partial``.
         """
         deleted = []
-        for name in names:
+        for name in [v["name"] for v in volumes]:
             reply = await self._docker("remove_volume", name)
             if reply == "removed":
                 deleted.append(name)
                 continue
             log.warning("delete_data %s: %s -> %s (removed so far: %s)", app_id, name, reply, deleted)
-            raise await self._failed(app_id, names, deleted, name, reply)
+            raise await self._failed(app_id, volumes, deleted, name, reply)
         self.data.pop(app_id, None)
         self.save()
         log.info("delete_data %s: removed %s", app_id, ", ".join(deleted))
         return {"deleted": deleted}
 
-    async def _failed(self, app_id, names, deleted, failed, reply):
+    async def _failed(self, app_id, volumes, deleted, failed, reply):
+        names = [v["name"] for v in volumes]
         if reply == "not_found":
             return DataError(409, "changed") if not deleted else DataError(502, "unknown")
         if reply not in ("in_use", "driver"):
             return DataError(502, "unknown")
-        # Docker said no. Make sure the volume really is still there.
+        # Docker said no. What is left must be exactly the volumes we saw (same
+        # name, role, labels including the nonce, and creation time) minus the
+        # ones we removed: a same-name replacement is not the volume we kept.
         try:
-            still_there = failed in await asyncio.to_thread(self.driver.volumes_present, [failed])
-            left = (await self._owned(app_id)).get(app_id, []) if deleted else None
+            left = (await self._owned(app_id)).get(app_id, [])
         except DriverError as exc:
             log.warning("delete_data %s: cannot confirm what is left: %s", app_id, exc)
             return DataError(502, "unknown")
-        if not still_there:
+        if {_identity(v) for v in left} != {_identity(v) for v in volumes if v["name"] not in deleted}:
+            log.warning("delete_data %s: what is left is not what was there", app_id)
             return DataError(502, "unknown")
         untried = [n for n in names if n not in deleted and n != failed]
         kept = [{"name": failed, "reason_code": reply}] + [{"name": n, "reason_code": "not_tried"} for n in untried]
@@ -700,6 +774,12 @@ class Manager:
             plan = self.plan(rec)
             if rec["desired"] != RUNNING:
                 return
+            if rec.get("start_pending"):
+                # A start (after an install, upgrade, rollback, wake or runtime
+                # change) was cut short by a cancel or a restart: finish it.
+                log.info("%s: finishing an interrupted start", app_id)
+                await _uncancellable(self._start(rec, plan), self)
+                return
             state = await asyncio.to_thread(self.driver.state, app_id, plan)
             down = [n for n in plan.companions if not state.companions.get(n)]
             if state.running and down and not rec.get("next_start"):
@@ -718,13 +798,7 @@ class Manager:
                         log.info("%s: newer %s image; restarting", app_id, ", ".join(state.stale_companions))
                     if state.outdated:
                         log.info("%s: %s spec changed; restarting", app_id, ", ".join(state.outdated))
-                    rec["last_start"] = now
-                    rec["next_start"] = 0
-                    try:
-                        await self._docker("start", plan)
-                    except (DriverError, OSError) as exc:
-                        self._record_failure(rec, str(exc))
-                    self.save()
+                    await _uncancellable(self._start(rec, plan), self)
                     return
                 if rec.get("failures") and now - rec.get("last_start", 0) > self.cfg.stable_after:
                     rec["failures"], rec["error"] = 0, ""
@@ -744,13 +818,7 @@ class Manager:
                 return
             if now < rec["next_start"]:
                 return
-            rec["last_start"] = now
-            rec["next_start"] = 0
-            try:
-                await self._docker("start", plan)
-            except (DriverError, OSError) as exc:
-                self._record_failure(rec, str(exc))
-            self.save()
+            await _uncancellable(self._start(rec, plan), self)
 
     async def resume(self):
         """Finish upgrades a restart interrupted (Watchtower may restart us mid-way)."""
@@ -798,6 +866,23 @@ class Manager:
             await self.run_wakes()
         for app_id in list(self.apps):
             await self.reconcile_app(app_id)
+
+    async def shutdown(self):
+        """Wait for every Docker operation in flight, then return.
+
+        Called from the app's lifespan before the event loop cancels every
+        task, which would otherwise cut a unit short and free its lock while
+        Docker is still working. Background syncs are cancelled (their units
+        still finish; durable state resumes the rest on the next start) and no
+        new unit starts. Compose's stop timeout and SIGKILL stay the hard limit.
+        """
+        self.closing = True
+        for task in list(self.tasks):
+            task.cancel()
+        while self.inflight:
+            await asyncio.wait(set(self.inflight))
+        if self.tasks:
+            await asyncio.wait(set(self.tasks))
 
     async def run_forever(self):
         while True:

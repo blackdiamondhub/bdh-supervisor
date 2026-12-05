@@ -114,7 +114,3 @@ class RuntimeDriver(ABC):
         """Remove one volume. Returns ``"removed"``, ``"not_found"``, ``"in_use"``,
         ``"driver"`` (Docker answered with another error) or ``"lost"`` (no answer,
         so it may or may not be gone); never raises."""
-
-    @abstractmethod
-    def volumes_present(self, names):
-        """The ``names`` that exist now, whatever their labels. Raises DriverError."""

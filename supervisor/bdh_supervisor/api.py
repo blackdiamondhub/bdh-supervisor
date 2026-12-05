@@ -115,6 +115,8 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
         finally:
             if task:
                 task.cancel()
+            # Before the loop's cancel-all: let Docker work in flight finish.
+            await manager.shutdown()
 
     app = FastAPI(title="bdh-supervisor", lifespan=lifespan, dependencies=[Depends(auth)],
                   docs_url=None, redoc_url=None, openapi_url=None)

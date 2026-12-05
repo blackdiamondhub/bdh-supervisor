@@ -60,12 +60,13 @@ class FakeDriver(RuntimeDriver):
         self.removed_images = []
         # Leftover data: volume name -> {"labels", "created"}; tests add foreign
         # ones directly. ``mounted`` names are in use; ``remove_results`` maps a
-        # name to scripted ``remove_volume`` replies (a reply, or ``(reply, gone)``).
+        # name to scripted ``remove_volume`` replies: a reply, or ``(reply, after)``
+        # where ``after`` is True/"gone" (the volume went anyway), "replaced" (a
+        # new owned volume under the same name) or "foreign" (an unowned one).
         self.volumes = {}
         self.mounted = set()
         self.remove_results = {}
         self.list_error = None
-        self.present_error = None
         self.created_at = "2026-12-05T10:00:00Z"
 
     def make_volume(self, app_id, role, nonce=True, created=None, name=None):
@@ -100,9 +101,13 @@ class FakeDriver(RuntimeDriver):
         if pending:
             # A scripted reply, optionally with the volume gone anyway
             # (a lost or misleading acknowledgement).
-            reply, gone = pending.pop(0) if isinstance(pending[0], tuple) else (pending.pop(0), False)
-            if gone:
-                self.volumes.pop(name, None)
+            reply, after = pending.pop(0) if isinstance(pending[0], tuple) else (pending.pop(0), False)
+            if after:
+                old = self.volumes.pop(name, None)
+            if after == "replaced":
+                self.make_volume(old["labels"]["bdh.app"], old["labels"]["bdh.role"], name=name)
+            elif after == "foreign":
+                self.volumes[name] = {"labels": {}, "created": old["created"]}
             return reply
         if name not in self.volumes:
             return "not_found"
@@ -110,12 +115,6 @@ class FakeDriver(RuntimeDriver):
             return "in_use"
         del self.volumes[name]
         return "removed"
-
-    def volumes_present(self, names):
-        self.calls.append(("volumes_present", tuple(names)))
-        if self.present_error:
-            raise DriverError(self.present_error)
-        return [n for n in names if n in self.volumes]
 
     def manifest_for(self, app_id, **extra):
         manifest = {"id": app_id, "api_version": 2, "network": "none", "lifecycle": "on_demand",

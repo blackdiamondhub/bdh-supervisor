@@ -1,18 +1,24 @@
-"""A caller cancelled under a per-app lock keeps it until Docker is done.
+"""Cancellation and shutdown never cut Docker work short.
 
-Cancelling an ``asyncio.to_thread`` await doesn't stop the thread, so without
-this a queued install, delete or restart could run against an app whose
-containers or volumes Docker is still changing.
+Cancelling an ``asyncio.to_thread`` await doesn't stop the thread, so a
+cancelled caller (or the event loop's cancel-all at shutdown) could free a
+per-app lock while Docker is still changing that app, and leave saved state
+that disagrees with Docker. For every operation that changes an app, these
+tests cancel it (or shut down) while Docker is busy and check that the lock
+is held until Docker returns, that disk and memory agree, and that a fresh
+manager on the same state finishes what the app needs.
 """
 import ast
 import asyncio
 import inspect
+import json
 import threading
 from pathlib import Path
 
 import pytest
 
 from bdh_supervisor import manager as manager_module
+from bdh_supervisor.api import create_app
 from bdh_supervisor.driver import RuntimeDriver
 from bdh_supervisor.manager import MUTATING_DRIVER_CALLS, Manager
 
@@ -20,7 +26,7 @@ from .test_manager import installed, request, settle
 
 # Driver calls that only read, or that never run under a per-app lock.
 READ_ONLY_DRIVER_CALLS = frozenset({"prepare", "refresh_companions", "state", "logs", "stats", "health",
-                                    "data_volumes", "volumes_in_use", "volumes_present"})
+                                    "data_volumes", "volumes_in_use"})
 
 
 @pytest.fixture
@@ -58,7 +64,9 @@ def test_no_mutating_driver_call_bypasses_the_guard():
     assert guarded == MUTATING_DRIVER_CALLS
 
 
-# -- and holds at runtime, for every operation that takes the lock -----------
+# -- the operations ---------------------------------------------------------
+# Each setup returns ``op``, a coroutine function doing the operation the way
+# its caller does (a request, a spawned sync, the reconcile loop).
 
 async def _uninstall(manager, driver):
     await installed(manager)
@@ -73,18 +81,28 @@ async def _delete_data(manager, driver):
     return lambda: manager.delete_data("hello", row["generation"])
 
 
-async def _upgrade(manager, driver):
-    await installed(manager)
-
+def _synced(manager, req):
     async def op():
-        await manager.put("hello", request(version="2.0.0"))
+        await manager.put("hello", req)
         (task,) = manager.tasks
         return await task
     return op
 
 
+async def _first_install_always(manager, driver):
+    driver.manifest_for("hello", lifecycle="always")
+    return _synced(manager, request())
+
+
+async def _upgrade(manager, driver):
+    await installed(manager)
+    await manager.start("hello")
+    return _synced(manager, request(version="2.0.0"))
+
+
 async def _rollback(manager, driver):
     await installed(manager)
+    await manager.start("hello")
     await installed(manager, version="2.0.0")
     return lambda: manager.rollback("hello")
 
@@ -98,6 +116,13 @@ async def _stop(manager, driver):
 async def _start(manager, driver):
     await installed(manager)
     return lambda: manager.start("hello", wait=False)
+
+
+async def _wake(manager, driver):
+    await installed(manager)
+    manager.wake_at("hello", "alarm", manager.clock() + 60)
+    manager.clock.advance(120)
+    return manager.run_wakes
 
 
 async def _reconcile_restart(manager, driver):
@@ -114,40 +139,93 @@ async def _reconcile_idle_stop(manager, driver):
     return lambda: manager.reconcile_app("hello")
 
 
+# (name, setup, the Docker call to hold up, what the app must end as)
 CASES = [
-    ("uninstall", _uninstall, "remove"),
-    ("uninstall", _uninstall, "gc"),
-    ("delete_data", _delete_data, "remove_volume"),
-    ("upgrade", _upgrade, "pull"),
-    ("upgrade", _upgrade, "stop"),
-    ("upgrade", _upgrade, "snapshot"),
-    ("upgrade", _upgrade, "gc"),
-    ("rollback", _rollback, "stop"),
-    ("rollback", _rollback, "restore"),
-    ("stop", _stop, "stop"),
-    ("start", _start, "start"),
-    ("reconcile_restart", _reconcile_restart, "start"),
-    ("reconcile_idle_stop", _reconcile_idle_stop, "stop"),
+    ("uninstall", _uninstall, "remove", "absent"),
+    ("uninstall", _uninstall, "gc", "absent"),
+    ("delete_data", _delete_data, "remove_volume", "absent"),
+    ("first_install_always", _first_install_always, "pull", "running"),
+    ("first_install_always", _first_install_always, "start", "running"),
+    ("upgrade", _upgrade, "pull", "running"),
+    ("upgrade", _upgrade, "stop", "running"),
+    ("upgrade", _upgrade, "snapshot", "running"),
+    ("upgrade", _upgrade, "gc", "running"),
+    ("upgrade", _upgrade, "start", "running"),
+    ("rollback", _rollback, "stop", "running"),
+    ("rollback", _rollback, "restore", "running"),
+    ("rollback", _rollback, "start", "running"),
+    ("stop", _stop, "stop", "stopped"),
+    ("start", _start, "start", "running"),
+    ("wake", _wake, "start", "running"),
+    ("reconcile_restart", _reconcile_restart, "start", "running"),
+    ("reconcile_idle_stop", _reconcile_idle_stop, "stop", "stopped"),
 ]
+PARAMS = pytest.mark.parametrize(("setup", "method", "expect"), [(s, m, e) for _, s, m, e in CASES],
+                                 ids=[f"{n}-{m}" for n, _, m, _ in CASES])
 
 
 def test_every_mutating_call_is_exercised():
-    assert {method for _, _, method in CASES} == MUTATING_DRIVER_CALLS
+    assert {method for _, _, method, _ in CASES} == MUTATING_DRIVER_CALLS
 
 
-@pytest.mark.parametrize(("setup", "method"), [(s, m) for _, s, m in CASES],
-                         ids=[f"{n}-{m}" for n, _, m in CASES])
-async def test_a_cancelled_operation_holds_the_lock_until_docker_is_done(manager, driver, setup, method):
-    op = await setup(manager, driver)
-    entered, release = threading.Event(), threading.Event()
+def hold_up(driver, method, entered, release, on_return=None):
+    """Make the next ``method`` call wait for ``release``; returns an undo."""
     orig = getattr(driver, method)
+    held = []
 
-    def blocked(*args):
-        entered.set()
-        assert release.wait(5)
+    def call(*args):
+        if not held:
+            held.append(True)
+            entered.set()
+            assert release.wait(5)
+            if on_return:
+                on_return()
         return orig(*args)
 
-    setattr(driver, method, blocked)
+    setattr(driver, method, call)
+    return lambda: setattr(driver, method, orig)
+
+
+def in_memory(manager):
+    return json.loads(json.dumps({"apps": manager.apps, "data": manager.data}))
+
+
+def on_disk(manager):
+    return json.loads(manager.path.read_text())
+
+
+async def recovered(manager, driver):
+    """A fresh manager on the same state and Docker, after one boot's worth of work."""
+    again = Manager(manager.cfg, driver, manager.catalog, manager.verifier, clock=manager.clock)
+    await again.resume()
+    await settle(again)
+    for app_id in list(again.apps):
+        await again.reconcile_app(app_id)
+    await settle(again)
+    return again
+
+
+def assert_ends(again, driver, expect):
+    rec = again.apps.get("hello")
+    c = driver.containers.get("hello")
+    if expect == "absent":
+        assert rec is None
+        return
+    assert rec is not None and not rec.get("start_pending")
+    if expect == "running":
+        assert rec["desired"] == "running"
+        assert c and c["running"] and c["plan"].image == rec["image"]
+    else:
+        assert rec["desired"] != "running" and not (c and c["running"])
+
+
+# -- a cancelled caller ------------------------------------------------------
+
+@PARAMS
+async def test_a_cancelled_operation_holds_the_lock_and_recovers(manager, driver, setup, method, expect):
+    op = await setup(manager, driver)
+    entered, release = threading.Event(), threading.Event()
+    undo = hold_up(driver, method, entered, release)
     task = asyncio.create_task(op())
     try:
         while not entered.is_set():
@@ -163,5 +241,44 @@ async def test_a_cancelled_operation_holds_the_lock_until_docker_is_done(manager
         release.set()
     with pytest.raises(asyncio.CancelledError):
         await task
+    undo()
     assert not manager.lock("hello").locked()
     await settle(manager)
+    # What was saved is what the manager believes...
+    assert on_disk(manager) == in_memory(manager)
+    # ...and a restart finishes whatever the app still needs.
+    assert_ends(await recovered(manager, driver), driver, expect)
+
+
+# -- a graceful shutdown -----------------------------------------------------
+
+@PARAMS
+def test_shutdown_waits_for_docker_work_in_flight(cfg, driver, catalog, verifier, clock, setup, method, expect):
+    """The lifespan's shutdown runs before asyncio.run cancels every task."""
+    events = []
+
+    async def serve_then_stop():
+        app = create_app(cfg, driver, catalog, verifier, run_background=False)
+        manager = app.state.manager
+        manager.clock = clock
+        entered, release = threading.Event(), threading.Event()
+        async with app.router.lifespan_context(app):
+            op = await setup(manager, driver)
+            hold_up(driver, method, entered, release,
+                    on_return=lambda: events.append(("docker done", manager.lock("hello").locked())))
+            running = asyncio.create_task(op())  # left running, as uvicorn's handler would be
+            while not entered.is_set():
+                await asyncio.sleep(0.01)
+            threading.Timer(0.3, release.set).start()
+        events.append("shutdown done")
+        return manager, running
+
+    manager, _ = asyncio.run(serve_then_stop())  # then cancels whatever is left
+    assert events == [("docker done", True), "shutdown done"]
+    driver.__dict__.pop(method, None)  # the held-up call is the real one again
+
+    async def restart():
+        assert on_disk(manager) == in_memory(manager)
+        assert_ends(await recovered(manager, driver), driver, expect)
+
+    asyncio.run(restart())

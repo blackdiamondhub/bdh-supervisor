@@ -226,19 +226,6 @@ class DockerDriver(RuntimeDriver):
             return "lost"
         return "removed"
 
-    def volumes_present(self, names):
-        present = []
-        try:
-            for name in names:
-                try:
-                    self.api.inspect_volume(name)
-                    present.append(name)
-                except NotFound:
-                    pass
-        except (APIError, OSError) as exc:
-            raise DriverError(f"cannot inspect volumes: {exc}") from exc
-        return present
-
     # -- images ----------------------------------------------------------
 
     def _pull(self, ref):

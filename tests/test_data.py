@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from bdh_supervisor import templates as T
 from bdh_supervisor.api import create_app
+from bdh_supervisor.driver import DriverError
 from bdh_supervisor.manager import FAILED, INSTALLED, INSTALLING, DataError, Manager
 
 from .conftest import SUP_TOKEN
@@ -275,7 +276,8 @@ async def test_a_reinstall_clears_partial(manager, driver):
 # -- the delete state machine: every Docker reply at every position ------------------
 
 UNKNOWN = (502, {"kind": "unknown"})
-# (position, scripted reply, volume gone afterwards?) -> (status, body)
+# (position, scripted reply, the volume afterwards: False there, True gone,
+#  "replaced" a new owned one by the same name, "foreign" an unowned one) -> (status, body)
 OUTCOMES = [
     ("first", "removed", True, (200, {"deleted": [SNAP, DATA]})),
     ("first", "not_found", True, (409, {"kind": "changed"})),
@@ -296,11 +298,18 @@ OUTCOMES = [
     ("second", "driver", True, UNKNOWN),
     ("second", "lost", False, UNKNOWN),
     ("second", "lost", True, UNKNOWN),
+    # Refused, and the name now holds another volume: not the one we kept.
+    ("first", "in_use", "replaced", UNKNOWN),
+    ("first", "driver", "replaced", UNKNOWN),
+    ("second", "in_use", "replaced", UNKNOWN),
+    ("second", "driver", "replaced", UNKNOWN),
+    ("second", "in_use", "foreign", UNKNOWN),
+    ("second", "driver", "foreign", UNKNOWN),
 ]
 
 
 @pytest.mark.parametrize("position,reply,gone,expected", OUTCOMES,
-                         ids=[f"{p}-{r}-{'gone' if g else 'there'}" for p, r, g, _ in OUTCOMES])
+                         ids=[f"{p}-{r}-{'gone' if g is True else g or 'there'}" for p, r, g, _ in OUTCOMES])
 async def test_each_docker_reply_maps_to_one_outcome(manager, driver, position, reply, gone, expected):
     await uninstalled_with_data(manager, driver)
     g = (await listed(manager))["generation"]
@@ -342,11 +351,19 @@ async def test_an_unconfirmed_outcome_is_unknown(manager, driver):
     await uninstalled_with_data(manager, driver)
     g = (await listed(manager))["generation"]
     driver.remove_results[DATA] = ["driver"]
-    driver.present_error = "socket closed"
+    listing, reads = driver.data_volumes, []
+
+    def failing_reread(app_id=None):
+        reads.append(app_id)
+        if len(reads) > 1:
+            raise DriverError("socket closed")
+        return listing(app_id)
+
+    driver.data_volumes = failing_reread
     status, body = await outcome(manager, "hello", g)
     assert (status, body) == (502, {"kind": "unknown"})
     assert manager.data["hello"]["partial"] is None
-    driver.present_error = None
+    driver.data_volumes = listing
     assert (await listed(manager))["state"] == "not_installed"
 
 
