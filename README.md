@@ -187,10 +187,12 @@ Apps are identified by catalog id (`[a-z0-9][a-z0-9_-]{0,63}`).
 | 409 | `installed` | The app has a record (installed, installing or failed) |
 | 404 | `no_data` | Nothing left to delete |
 | 409 | `changed` | The generation doesn't match; nothing was touched |
-| 409 | `in_use` | A container (running or stopped) mounts one of the volumes; nothing was touched |
-| 500 | `partial` | `{deleted, kept: [{name, reason_code}], generation}`: one went, one stayed (`reason_code` is `in_use`, `driver` or `not_found`); retry with the new `generation` |
-| 502 | `driver` | Docker failed before anything was removed; `kept` lists the volumes |
-| 502 | `unknown` | Docker failed and then couldn't say what is left; list again |
+| 409 | `in_use` | A container (running or stopped) mounts one of the volumes, found before anything was removed; nothing was touched |
+| 500 | `partial` | `{deleted, kept: [{name, reason_code}], generation}`: the snapshot went (Docker confirmed it), then Docker refused the data volume (`reason_code` `in_use` or `driver`) and it is still there. Retry with the new `generation` |
+| 502 | `driver` | Docker refused the first volume, nothing was removed; `kept` lists the volumes (`reason_code` `driver`, or `not_tried` for one after it) |
+| 502 | `unknown` | What happened can't be attributed to this call: Docker didn't answer, a refused volume is gone anyway, a volume vanished after another was removed, or Docker couldn't be re-read. No names are given; list again |
+
+The volumes are removed one at a time, snapshot first, and the first reply other than "removed" stops the delete. A volume Docker reports as already gone before anything was removed is `changed`. Once the first removal starts, the app's lock is held until Docker and the saved state agree, even if the caller goes away.
 
 An older supervisor answers `GET /data` with a 404 that has no `kind`. Known limit: replacing a pre-nonce volume by hand with the Docker CLI, copying its labels, within the same second as its creation time isn't detected.
 

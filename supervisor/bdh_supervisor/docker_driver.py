@@ -11,7 +11,7 @@ import urllib.request
 import uuid
 
 import docker
-from docker.errors import APIError, ImageNotFound, NotFound
+from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from docker.types import IPAMConfig, IPAMPool, Mount
 
 from . import templates as T
@@ -217,11 +217,13 @@ class DockerDriver(RuntimeDriver):
         except NotFound:
             return "not_found"
         except APIError as exc:
+            # Docker answered: it did not remove the volume.
             log.warning("cannot remove volume %s: %s", name, exc)
             return "in_use" if exc.status_code == 409 else "driver"
-        except OSError as exc:
-            log.warning("cannot remove volume %s: %s", name, exc)
-            return "driver"
+        except (OSError, DockerException) as exc:
+            # No answer (timeout, socket closed): it may or may not be gone.
+            log.warning("no answer removing volume %s: %s", name, exc)
+            return "lost"
         return "removed"
 
     def volumes_present(self, names):

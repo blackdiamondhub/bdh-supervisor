@@ -272,15 +272,70 @@ async def test_a_reinstall_clears_partial(manager, driver):
     assert (await listed(manager))["state"] == "not_installed"
 
 
-async def test_nothing_removed_is_a_driver_error(manager, driver):
+# -- the delete state machine: every Docker reply at every position ------------------
+
+UNKNOWN = (502, {"kind": "unknown"})
+# (position, scripted reply, volume gone afterwards?) -> (status, body)
+OUTCOMES = [
+    ("first", "removed", True, (200, {"deleted": [SNAP, DATA]})),
+    ("first", "not_found", True, (409, {"kind": "changed"})),
+    ("first", "in_use", False, (409, {"kind": "in_use"})),
+    ("first", "in_use", True, UNKNOWN),
+    ("first", "driver", False, (502, {"kind": "driver", "kept": [{"name": SNAP, "reason_code": "driver"},
+                                                               {"name": DATA, "reason_code": "not_tried"}]})),
+    ("first", "driver", True, UNKNOWN),
+    ("first", "lost", False, UNKNOWN),
+    ("first", "lost", True, UNKNOWN),
+    ("second", "removed", True, (200, {"deleted": [SNAP, DATA]})),
+    ("second", "not_found", True, UNKNOWN),
+    ("second", "in_use", False, (500, {"kind": "partial", "deleted": [SNAP],
+                                       "kept": [{"name": DATA, "reason_code": "in_use"}]})),
+    ("second", "in_use", True, UNKNOWN),
+    ("second", "driver", False, (500, {"kind": "partial", "deleted": [SNAP],
+                                       "kept": [{"name": DATA, "reason_code": "driver"}]})),
+    ("second", "driver", True, UNKNOWN),
+    ("second", "lost", False, UNKNOWN),
+    ("second", "lost", True, UNKNOWN),
+]
+
+
+@pytest.mark.parametrize("position,reply,gone,expected", OUTCOMES,
+                         ids=[f"{p}-{r}-{'gone' if g else 'there'}" for p, r, g, _ in OUTCOMES])
+async def test_each_docker_reply_maps_to_one_outcome(manager, driver, position, reply, gone, expected):
     await uninstalled_with_data(manager, driver)
     g = (await listed(manager))["generation"]
-    driver.remove_results[SNAP] = ["driver"]
+    target = SNAP if position == "first" else DATA
+    driver.remove_results[target] = [(reply, gone)]
     status, body = await outcome(manager, "hello", g)
-    assert status == 502 and body["kind"] == "driver"
-    assert body["kept"] == [{"name": SNAP, "reason_code": "driver"}, {"name": DATA, "reason_code": "driver"}]
-    assert removals(driver) == [SNAP]  # the data volume is not tried
-    assert (await listed(manager))["state"] == "not_installed"
+    after = body.pop("generation", None)
+    assert (status, body) == expected
+
+    # The data volume is never tried after the snapshot failed.
+    tried = [SNAP] if position == "first" and reply != "removed" else [SNAP, DATA]
+    assert removals(driver) == tried
+    row = await listed(manager)
+    if status == 200:
+        assert "hello" not in manager.data and row is None
+    elif status == 500:
+        # A confirmed partial, recorded against what is left.
+        assert row["state"] == "partly_deleted" and row["generation"] == after
+        assert reload(manager).data["hello"]["partial"]["generation"] == after
+    else:
+        # Nothing claimed: the listing shows only what Docker has.
+        assert manager.data.get("hello", {}).get("partial") is None
+        assert row is None or row["state"] == "not_installed"
+    if expected == UNKNOWN:
+        assert set(body) == {"kind"}  # no names: none of them can be vouched for
+
+
+async def test_a_lost_reply_with_another_volume_left_is_unknown(manager, driver):
+    """Absence after an error doesn't prove our call removed it, even with one volume left."""
+    await uninstalled_with_data(manager, driver)
+    g = (await listed(manager))["generation"]
+    driver.remove_results[SNAP] = [("driver", True)]
+    assert await outcome(manager, "hello", g) == UNKNOWN
+    row = await listed(manager)
+    assert row["state"] == "not_installed" and row["volumes"] == [{"name": DATA, "role": "data"}]
 
 
 async def test_an_unconfirmed_outcome_is_unknown(manager, driver):
@@ -293,23 +348,6 @@ async def test_an_unconfirmed_outcome_is_unknown(manager, driver):
     assert manager.data["hello"]["partial"] is None
     driver.present_error = None
     assert (await listed(manager))["state"] == "not_installed"
-
-
-async def test_a_volume_that_vanished_mid_delete_is_not_claimed_as_deleted(manager, driver):
-    await uninstalled_with_data(manager, driver)
-    g = (await listed(manager))["generation"]
-    orig = driver.remove_volume
-
-    def gone_first(name):
-        if name == SNAP:  # someone else removed it just before us
-            driver.calls.append(("remove_volume", name))
-            del driver.volumes[SNAP]
-            return "not_found"
-        return orig(name)
-
-    driver.remove_volume = gone_first
-    assert await outcome(manager, "hello", g) == (200, {"deleted": [DATA]})
-    assert "hello" not in manager.data
 
 
 # -- locks -------------------------------------------------------------------
@@ -360,6 +398,72 @@ async def test_delete_data_waits_for_an_inflight_snapshot(manager, driver, catal
     release.set()
     assert await task == (409, {"kind": "installed"})
     await settle(manager)
+
+
+async def test_a_listing_racing_a_partial_delete_keeps_the_record(manager, driver):
+    """A listing that read Docker before a partial delete must not drop its record."""
+    await uninstalled_with_data(manager, driver)
+    g = (await listed(manager))["generation"]
+    driver.remove_results[DATA] = ["driver"]
+    entered, release = threading.Event(), threading.Event()
+    orig = driver.data_volumes
+
+    def slow_full_listing(app_id=None):
+        out = orig(app_id)  # read now: both volumes
+        if app_id is None and not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return out
+
+    driver.data_volumes = slow_full_listing
+    listing = asyncio.create_task(manager.leftovers())
+    while not entered.is_set():
+        await asyncio.sleep(0.01)
+    status, body = await outcome(manager, "hello", g)
+    assert status == 500
+    release.set()
+    rows = await listing
+    assert rows[0]["state"] == "partly_deleted" and rows[0]["generation"] == body["generation"]
+    assert manager.data["hello"]["partial"]["generation"] == body["generation"]
+    assert (await listed(manager))["state"] == "partly_deleted"
+    assert (await listed(reload(manager)))["state"] == "partly_deleted"
+
+
+async def test_a_cancelled_delete_holds_the_lock_until_docker_is_done(manager, driver):
+    await uninstalled_with_data(manager, driver)
+    g = (await listed(manager))["generation"]
+    entered, release = threading.Event(), threading.Event()
+    orig = driver.remove_volume
+
+    def slow_remove(name):
+        if name == SNAP:
+            entered.set()
+            assert release.wait(5)
+        return orig(name)
+
+    driver.remove_volume = slow_remove
+    driver.calls.clear()
+    delete = asyncio.create_task(manager.delete_data("hello", g))
+    while not entered.is_set():
+        await asyncio.sleep(0.01)
+    reinstall = asyncio.create_task(manager.put("hello", request()))
+    await asyncio.sleep(0.02)
+    delete.cancel()
+    for _ in range(10):
+        await asyncio.sleep(0.01)
+    # Docker is still deleting: the reinstall must not have started.
+    assert manager.lock("hello").locked()
+    assert "hello" not in manager.apps and not reinstall.done() and not driver.named("pull")
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await delete
+    await reinstall
+    await settle(manager)
+    order = [c[0] if c[0] != "remove_volume" else c[1] for c in driver.calls
+             if c[0] in ("remove_volume", "pull")]
+    assert order == [SNAP, DATA, "pull"]
+    assert DATA not in driver.volumes and SNAP not in driver.volumes
+    assert manager.apps["hello"]["status"] == INSTALLED and manager.data["hello"]["partial"] is None
 
 
 async def test_adoption_skips_an_app_being_installed(manager, driver):

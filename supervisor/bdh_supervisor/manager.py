@@ -56,6 +56,27 @@ class DataError(Exception):
         return {"kind": self.kind, **self.details}
 
 
+async def _uncancellable(coro):
+    """Run ``coro`` to the end even if the caller is cancelled meanwhile.
+
+    The caller's ``async with lock`` therefore only releases once the work
+    is done; a cancel is re-raised afterwards (the work's own outcome is
+    then dropped: nobody is waiting for it).
+    """
+    task = asyncio.ensure_future(coro)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait({task})  # never cancels ``task`` and never raises its error
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled or task.cancelled():
+        if not task.cancelled():
+            task.exception()  # mark it retrieved
+        raise asyncio.CancelledError()
+    return task.result()
+
+
 class Manager:
     def __init__(self, cfg, driver, catalog, verifier=None, clock=time.time):
         self.cfg = cfg
@@ -494,38 +515,48 @@ class Manager:
         return by_app
 
     async def leftovers(self):
-        """Apps with data volumes and no record, each with its current generation."""
-        by_app = await self._owned()
-        out, dirty = [], False
-        for app_id in sorted(by_app):
-            if app_id in self.apps:
-                continue
+        """Apps with data volumes and no record, each with its current generation.
+
+        The first listing only finds candidates. Each app is then re-read under
+        its lock, so saved state (an adoption, dropping a stale partial record)
+        only ever changes against what Docker has while nothing else can act
+        on that app.
+        """
+        candidates = await self._owned()
+        out = []
+        for app_id in sorted(candidates):
             lock = self.lock(app_id)
-            if lock.locked():
-                continue  # being installed or cleaned up right now
-            volumes = by_app[app_id]
-            entry = self.data.get(app_id)
-            if entry is None:
-                entry, dirty = self._claim(app_id, adopted=True), True
-            generation = self._generation(app_id, volumes)
-            partial = entry.get("partial")
-            state = "not_installed"
-            if partial:
-                if partial.get("generation") == generation:
-                    state = "partly_deleted"
-                else:
-                    entry["partial"], dirty = None, True
-            out.append({"app_id": app_id, "generation": generation, "state": state,
-                        "volumes": [{"name": v["name"], "role": v["role"]}
-                                    for v in sorted(volumes, key=lambda v: v["role"])]})
-        if dirty:
-            self.save()
+            if app_id in self.apps or lock.locked():
+                continue  # installed, or being installed or cleaned up right now
+            async with lock:  # free, so this doesn't wait
+                if app_id in self.apps:
+                    continue
+                volumes = (await self._owned(app_id)).get(app_id, [])
+                if not volumes:
+                    continue
+                dirty = False
+                entry = self.data.get(app_id)
+                if entry is None:
+                    entry, dirty = self._claim(app_id, adopted=True), True
+                generation = self._generation(app_id, volumes)
+                partial = entry.get("partial")
+                state = "not_installed"
+                if partial:
+                    if partial.get("generation") == generation:
+                        state = "partly_deleted"
+                    else:
+                        entry["partial"], dirty = None, True
+                if dirty:
+                    self.save()
+                out.append({"app_id": app_id, "generation": generation, "state": state,
+                            "volumes": [{"name": v["name"], "role": v["role"]}
+                                        for v in sorted(volumes, key=lambda v: v["role"])]})
         return out
 
     async def delete_data(self, app_id, generation):
         """Delete an uninstalled app's data volumes, if they are still what the caller saw.
 
-        Raises :class:`DataError` with the outcome for anything but a full delete.
+        Returns ``{"deleted": [...]}`` or raises :class:`DataError` with the outcome.
         """
         async with self.lock(app_id):
             if app_id in self.apps:
@@ -549,44 +580,61 @@ class Manager:
                 raise DataError(502, "driver") from exc
             if busy:
                 raise DataError(409, "in_use")
-            deleted, reasons = [], {}
-            for name in names:  # snapshot first, then data
-                result = await asyncio.to_thread(self.driver.remove_volume, name)
-                if result == "removed":
-                    deleted.append(name)
-                    continue
-                reasons[name] = result
-                if result != "not_found":
-                    break  # keep the data volume if the snapshot couldn't go
-            for name in names:
-                if name not in deleted and name not in reasons:
-                    reasons[name] = "driver"  # not tried after an earlier failure
-            if not reasons:
-                self.data.pop(app_id, None)
-                self.save()
-                log.info("delete_data %s: removed %s", app_id, ", ".join(deleted))
-                return {"deleted": deleted}
-            # Something didn't go as asked: what Docker now has decides the outcome.
-            try:
-                left = (await self._owned(app_id)).get(app_id, [])
-                present = await asyncio.to_thread(self.driver.volumes_present, names)
-            except DriverError as exc:
-                log.warning("delete_data %s: cannot confirm what was removed: %s", app_id, exc)
-                raise DataError(502, "unknown") from exc
-            deleted = [n for n in deleted if n not in present]
-            kept = [{"name": n, "reason_code": reasons.get(n, "driver")} for n in names if n in present]
-            log.warning("delete_data %s: deleted %s, kept %s", app_id, deleted, kept)
-            if not kept:
-                self.data.pop(app_id, None)
-                self.save()
-                return {"deleted": deleted}
-            if not deleted:
-                raise DataError(502, "driver", kept=kept)
-            after = self._generation(app_id, left)
-            self.data[app_id]["partial"] = {"generation": after, "at": self.clock(),
-                                            "deleted": deleted, "kept": kept}
-            self.save()
-            raise DataError(500, "partial", deleted=deleted, kept=kept, generation=after)
+            # From the first removal on, the lock is held until Docker and the
+            # saved state agree, even if the caller goes away: cancelling an
+            # await on a worker thread doesn't stop the thread.
+            return await _uncancellable(self._remove_data(app_id, names))
+
+    async def _remove_data(self, app_id, names):
+        """Remove ``names`` in order (snapshot first) and map Docker's replies to one outcome.
+
+        Per volume, ``remove_volume`` answers ``removed``, ``not_found``,
+        ``in_use``, ``driver`` (Docker refused) or ``lost`` (no answer). Only
+        ``removed`` counts as ours; the first other answer stops the delete:
+
+        * ``lost``, or a refusal after which the volume is gone anyway, or a
+          re-read that fails: 502 ``unknown`` (what happened can't be attributed);
+        * ``not_found``: 409 ``changed`` if nothing was removed yet (the set
+          changed under us), else 502 ``unknown``;
+        * ``in_use`` with nothing removed yet: 409 ``in_use``;
+        * ``driver`` with nothing removed yet: 502 ``driver``;
+        * ``in_use``/``driver`` after a confirmed removal: 500 ``partial``.
+        """
+        deleted = []
+        for name in names:
+            reply = await asyncio.to_thread(self.driver.remove_volume, name)
+            if reply == "removed":
+                deleted.append(name)
+                continue
+            log.warning("delete_data %s: %s -> %s (removed so far: %s)", app_id, name, reply, deleted)
+            raise await self._failed(app_id, names, deleted, name, reply)
+        self.data.pop(app_id, None)
+        self.save()
+        log.info("delete_data %s: removed %s", app_id, ", ".join(deleted))
+        return {"deleted": deleted}
+
+    async def _failed(self, app_id, names, deleted, failed, reply):
+        if reply == "not_found":
+            return DataError(409, "changed") if not deleted else DataError(502, "unknown")
+        if reply not in ("in_use", "driver"):
+            return DataError(502, "unknown")
+        # Docker said no. Make sure the volume really is still there.
+        try:
+            still_there = failed in await asyncio.to_thread(self.driver.volumes_present, [failed])
+            left = (await self._owned(app_id)).get(app_id, []) if deleted else None
+        except DriverError as exc:
+            log.warning("delete_data %s: cannot confirm what is left: %s", app_id, exc)
+            return DataError(502, "unknown")
+        if not still_there:
+            return DataError(502, "unknown")
+        untried = [n for n in names if n not in deleted and n != failed]
+        kept = [{"name": failed, "reason_code": reply}] + [{"name": n, "reason_code": "not_tried"} for n in untried]
+        if not deleted:
+            return DataError(409, "in_use") if reply == "in_use" else DataError(502, "driver", kept=kept)
+        after = self._generation(app_id, left)
+        self.data[app_id]["partial"] = {"generation": after, "at": self.clock(), "deleted": deleted, "kept": kept}
+        self.save()
+        return DataError(500, "partial", deleted=deleted, kept=kept, generation=after)
 
     async def status(self, app_id):
         rec = self.get(app_id)

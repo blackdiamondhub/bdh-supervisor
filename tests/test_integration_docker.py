@@ -768,3 +768,68 @@ async def test_leftover_data_retry_after_a_partial_delete(env):
         driver.__dict__.pop("remove_volume", None)
         _scratch_cleanup(client, [app_id])
         manager.data.pop(app_id, None)
+
+
+async def test_leftover_data_late_in_use_from_docker(env):
+    """A container that mounts a volume after the mount check: Docker's own 409.
+
+    Nothing removed yet -> 409 in_use; the snapshot already removed -> 500 partial."""
+    from bdh_supervisor import templates as T
+
+    cfg, client, driver, manager = env["cfg"], env["client"], env["driver"], env["manager"]
+    app_id = "zz477late"
+    data, snap = T.data_volume(app_id), T.snapshot_volume(app_id)
+    containers = []
+    driver.volumes_in_use = lambda names: []  # the check misses the late mount
+    try:
+        driver._ensure_volume(data, app_id, "data")
+        driver._ensure_volume(snap, app_id, "snapshot")
+        g = (await _leftover(manager, app_id))["generation"]
+        on_snap = client.containers.create(cfg.supervisor_image, entrypoint=["sleep", "600"],
+                                           volumes={snap: {"bind": "/s", "mode": "ro"}})
+        containers.append(on_snap)
+        assert await _delete_data(manager, app_id, g) == (409, {"kind": "in_use"})
+        assert _volume_ids(client, app_id)  # both still there
+        on_snap.remove(force=True)
+
+        on_data = client.containers.create(cfg.supervisor_image, entrypoint=["sleep", "600"],
+                                           volumes={data: {"bind": "/d", "mode": "rw"}})
+        containers.append(on_data)
+        status, body = await _delete_data(manager, app_id, g)
+        assert status == 500 and body["deleted"] == [snap], body
+        assert body["kept"] == [{"name": data, "reason_code": "in_use"}]
+        row = await _leftover(manager, app_id)
+        assert row["state"] == "partly_deleted" and row["generation"] == body["generation"]
+        on_data.remove(force=True)
+        assert await _delete_data(manager, app_id, body["generation"]) == (200, {"deleted": [data]})
+    finally:
+        driver.__dict__.pop("volumes_in_use", None)
+        _scratch_cleanup(client, [app_id], containers)
+        manager.data.pop(app_id, None)
+
+
+async def test_leftover_data_an_error_reply_with_the_volume_gone_is_unknown(env):
+    """Docker removed it but our call reported an error: not attributable, so unknown."""
+    from bdh_supervisor import templates as T
+
+    client, driver, manager = env["client"], env["driver"], env["manager"]
+    app_id = "zz477lost"
+    data, snap = T.data_volume(app_id), T.snapshot_volume(app_id)
+    real = driver.remove_volume
+
+    def removed_but_errored(name):
+        assert real(name) == "removed"
+        return "driver"
+
+    try:
+        driver._ensure_volume(data, app_id, "data")
+        driver._ensure_volume(snap, app_id, "snapshot")
+        g = (await _leftover(manager, app_id))["generation"]
+        driver.remove_volume = removed_but_errored
+        assert await _delete_data(manager, app_id, g) == (502, {"kind": "unknown"})
+        row = await _leftover(manager, app_id)
+        assert row["state"] == "not_installed" and row["volumes"] == [{"name": data, "role": "data"}]
+    finally:
+        driver.__dict__.pop("remove_volume", None)
+        _scratch_cleanup(client, [app_id])
+        manager.data.pop(app_id, None)

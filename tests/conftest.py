@@ -60,7 +60,7 @@ class FakeDriver(RuntimeDriver):
         self.removed_images = []
         # Leftover data: volume name -> {"labels", "created"}; tests add foreign
         # ones directly. ``mounted`` names are in use; ``remove_results`` maps a
-        # name to a list of results ``remove_volume`` returns before it works.
+        # name to scripted ``remove_volume`` replies (a reply, or ``(reply, gone)``).
         self.volumes = {}
         self.mounted = set()
         self.remove_results = {}
@@ -98,7 +98,12 @@ class FakeDriver(RuntimeDriver):
         self.calls.append(("remove_volume", name))
         pending = self.remove_results.get(name)
         if pending:
-            return pending.pop(0)
+            # A scripted reply, optionally with the volume gone anyway
+            # (a lost or misleading acknowledgement).
+            reply, gone = pending.pop(0) if isinstance(pending[0], tuple) else (pending.pop(0), False)
+            if gone:
+                self.volumes.pop(name, None)
+            return reply
         if name not in self.volumes:
             return "not_found"
         if name in self.mounted:

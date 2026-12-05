@@ -263,14 +263,17 @@ def test_data_volumes_lists_only_owned_volumes(cfg):
 
 
 def test_volume_helpers_map_docker_errors(cfg):
-    from docker.errors import APIError, NotFound
+    from docker.errors import APIError, DockerException, NotFound
 
     from bdh_supervisor.driver import DriverError
 
     d = DockerDriver(cfg, client=mock.MagicMock())
     conflict = APIError("volume is in use", response=mock.MagicMock(status_code=409))
     other = APIError("boom", response=mock.MagicMock(status_code=500))
-    results = iter([None, NotFound("gone"), conflict, other, OSError("socket")])
+    import requests
+
+    results = iter([None, NotFound("gone"), conflict, other, OSError("socket"),
+                    requests.exceptions.ReadTimeout("read timed out"), DockerException("no reply")])
 
     def remove(name):
         r = next(results)
@@ -278,7 +281,8 @@ def test_volume_helpers_map_docker_errors(cfg):
             raise r
 
     d.api.remove_volume.side_effect = remove
-    assert [d.remove_volume("v") for _ in range(5)] == ["removed", "not_found", "in_use", "driver", "driver"]
+    assert [d.remove_volume("v") for _ in range(7)] == ["removed", "not_found", "in_use", "driver",
+                                                       "lost", "lost", "lost"]
 
     d.api.containers.side_effect = lambda all, filters: [{"Id": "c"}] if filters["volume"] == "b" else []
     assert d.volumes_in_use(["a", "b"]) == ["b"]
