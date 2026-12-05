@@ -23,6 +23,7 @@ from bdh_supervisor.api import create_app
 from bdh_supervisor.driver import RuntimeDriver
 from bdh_supervisor.manager import MUTATING_DRIVER_CALLS, SHARED_DRIVER_CALLS, Manager
 
+from .conftest import local_ts
 from .test_manager import installed, request, settle
 
 TRACKED = MUTATING_DRIVER_CALLS | SHARED_DRIVER_CALLS
@@ -150,6 +151,21 @@ async def _reconcile_idle_stop(manager, driver):
     return lambda: manager.reconcile_app("hello")
 
 
+async def _nightly_rebuild(manager, driver):
+    await installed(manager)
+    await manager.start("hello")
+    manager.catalog.builds["hello"] = "rebuilt"
+    manager.clock.now = local_ts("2026-12-05 03:10")
+    return manager.poll_catalog
+
+
+async def _admin_rebuild(manager, driver):
+    await installed(manager)
+    await manager.start("hello")
+    manager.catalog.builds["hello"] = "rebuilt"
+    return _synced(manager, request(mode="rebuild"))
+
+
 # (name, setup, the Docker call to hold up, what the app must end as)
 CASES = [
     ("uninstall", _uninstall, "remove", "absent"),
@@ -165,6 +181,11 @@ CASES = [
     ("rollback", _rollback, "stop", "running"),
     ("rollback", _rollback, "restore", "running"),
     ("rollback", _rollback, "start", "running"),
+    ("nightly_rebuild", _nightly_rebuild, "pull", "running"),
+    ("nightly_rebuild", _nightly_rebuild, "snapshot", "running"),
+    ("nightly_rebuild", _nightly_rebuild, "start", "running"),
+    ("admin_rebuild", _admin_rebuild, "pull", "running"),
+    ("admin_rebuild", _admin_rebuild, "snapshot", "running"),
     ("stop", _stop, "stop", "stopped"),
     ("start", _start, "start", "running"),
     ("wake", _wake, "start", "running"),

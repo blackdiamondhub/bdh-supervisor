@@ -98,7 +98,12 @@ The GitHub org moved from `blackdiamondlodge` to `blackdiamondhub`. Only `ghcr.i
 
 ### Installs, upgrades and rollback
 
-* An install or upgrade happens when the hub PUTs a new version, or when the catalog's image for the installed version changes. The supervisor polls the catalog every 6 hours, and on `POST /catalog/refresh`. A new `image` digest for the same `version` (for example after a base rebuild) counts as an upgrade.
+* An install or upgrade to another version happens only when the hub PUTs that version (the hub decides when: its own 03:00 window and each app's auto-update setting).
+* **New builds of the installed version** (a new `image` digest for the same `version`, for example after a base rebuild) are reported, and applied only:
+  * by the **nightly pass**: the catalog poll (every 30 minutes, `BDH_CATALOG_POLL_INTERVAL`) applies a new build to an app when the time in the app's `time_zone` is inside the window (`BDH_REBUILD_WINDOW_START`, default 03:00, for `BDH_REBUILD_WINDOW_HOURS`, default 1), the app's `auto_update` is on, it isn't pinned after a rollback, the hub wants the version that is installed, no newer version is offered on a channel at least as stable, the new build asks for no more access than the installed manifest (`permissions`, `network`, `companions`, `memory_mb`; otherwise `rebuild_blocked: needs_approval`) and it isn't the build that failed last time (`rebuild_failed`). An app without a usable time zone is skipped, never treated as UTC. Every condition is checked again under the app's lock just before the build is staged, and a catalog read older than 60 s is fetched again first; if that fetch fails, the pass stops and the rest waits for the next window. The supervisor's first poll after it starts only detects;
+  * or by an admin: `PUT /apps/{id}` with `mode: rebuild` (below), at any time, whatever `auto_update` says. It may also retry a build that failed, and it clears a rollback pin.
+
+  `POST /catalog/refresh` and every poll record `rebuild_available`, `catalog_image`, `rebuild_blocked` and `last_catalog_poll` in each app's view; refresh never applies anything. A staged build (`rebuild_target`) survives a restart and resumes that exact image.
 * Upgrades are staged and saved after every step, in this order:
   1. `pending`
   2. `verified` (attestation)
@@ -107,7 +112,7 @@ The GitHub org moved from `blackdiamondlodge` to `blackdiamondhub`. Only `ghcr.i
   5. the switch to the new image
 
   Every step is idempotent. If the supervisor restarts mid-upgrade (for example when Watchtower updates it), it resumes from the last saved stage. A failure before the switch leaves the old version untouched and running.
-* The previous image (N-1) is kept, with its manifest, as `previous`. `POST /apps/{id}/rollback` stops the app, restores `/data` from the snapshot, switches back to N-1, and **pins** the app. While an app is pinned, catalog polls don't upgrade it again. The hub's next `PUT /apps/{id}` clears the pin.
+* The previous image (N-1) is kept, with its manifest, as `previous`. `POST /apps/{id}/rollback` stops the app, restores `/data` from the snapshot, switches back to N-1, and **pins** the app. While an app is pinned, the nightly pass doesn't apply new builds to it. A PUT that moves it to another version, or an admin's `mode: rebuild`, clears the pin; a `settings` PUT, or an `install` PUT of the installed version, keeps it.
 * **Image GC** runs after every upgrade and on uninstall. It only looks at images in the app's own repository (`bdh-app-<id>`), and it keeps:
   * the current image;
   * the N-1 image;
@@ -132,9 +137,9 @@ The API is served over HTTP on the unix socket `BDH_SUPERVISOR_SOCKET` (default 
 
 | Method and path | Body / query | Returns |
 |---|---|---|
-| `GET /healthz` | | `{ok, prepared, error, firewall, hub_api, attestation, last_catalog_poll, apps}` |
+| `GET /healthz` | | `{ok, prepared, error, firewall, hub_api, attestation, last_catalog_poll, rebuild_window, rebuild_window_hours, apps}`. `rebuild_window: 1` says this supervisor takes `mode` and `auto_update` and applies new builds only in the window. |
 | `GET /apps` | | `{apps: [view…]}` |
-| `PUT /apps/{id}` | `{version, token, slot, network, allow_lan, time_zone, hub_brand}` | `202` + view. Records the desired state, clears a rollback pin, and installs or upgrades in the background. `409` if another app already has the slot. |
+| `PUT /apps/{id}` | `{version, token, slot, network, allow_lan, time_zone, hub_brand, mode?, auto_update?}` | `202` + view. `mode` is `install` (default): records the desired state and installs or moves to `version` in the background (another version clears a rollback pin). `settings`: runtime settings only, `version` is ignored and the pin kept; `409 not_installed` if the app isn't installed. `rebuild`: stages the catalog's current build of the installed version before replying; refusals carry `{detail, kind}`: `409 version_mismatch` (`version` isn't the installed one), `409 upgrading`, `409 not_in_catalog`, `409 needs_approval`, `409 current`, `503 catalog_unavailable`. `auto_update` left out keeps the stored value. `409` if another app already has the slot. |
 | `GET /apps/{id}` | | view + `running`, `container_status` |
 | `DELETE /apps/{id}` | `?purge_data=true` also deletes the data volume and its snapshot | `{deleted, purged_data}` |
 | `POST /apps/{id}/start` | `?wait=true` (default) waits for `/_bdh/health` | `{running, healthy, upstream, …}` |
@@ -149,7 +154,7 @@ The API is served over HTTP on the unix socket `BDH_SUPERVISOR_SOCKET` (default 
 | `GET /apps/{id}/health` | | `{running, healthy, status, exit_code, oom_killed, failures}` |
 | `GET /apps/{id}/logs` | `?lines=200` (max 1000) | text/plain, the last N lines of the app and its companions |
 | `GET /apps/{id}/stats` | | `{memory_bytes, memory_limit_bytes, working_set_bytes, anon_bytes, pids, …}` |
-| `POST /catalog/refresh` | | Re-reads the catalog now and upgrades apps whose image changed. Returns `{upgraded: [ids]}`. |
+| `POST /catalog/refresh` | | Re-reads the catalog now and records which apps have a new build of their installed version. Applies nothing. Returns `{rebuild_available: [ids]}` (plus `error` if the catalog was unreachable; the last values are kept). |
 | `GET /data` | | `{supported: 1, leftovers: [{app_id, generation, state, volumes: [{name, role}]}]}`. Data that uninstalled apps left behind (see below). |
 | `DELETE /data/{id}` | `{generation}` from `GET /data` | `{deleted: [names]}`. Deletes an uninstalled app's data and snapshot volumes (snapshot first). Errors below. |
 
@@ -157,7 +162,8 @@ Request fields:
 * `token` is the app's broker token, 64 hex characters. The hub computes it as `app_token(SECRET_KEY, id, gen)`.
 * `slot` (0–253) is the app's hub port minus 9100 (`AppInstall.port - APP_PORT_BASE`). It picks the subnet `10.213.<slot>.0/24`.
 * `network` is one of `none`, `outbound` or `lan`.
-* `time_zone` is an IANA name.
+* `time_zone` is an IANA name, or empty. It also places the app's rebuild window; zones come from the pinned `tzdata` package.
+* `auto_update` (bool) lets the nightly pass apply new builds of the installed version. Defaults to on for apps installed by an older hub.
 * `hub_brand` is a JSON object of at most 4 KB.
 
 View fields:
@@ -231,7 +237,9 @@ An older supervisor answers `GET /data` with a 404 that has no `kind`. Known lim
 | `BDH_EGRESS_PORTS` | `80,443` | |
 | `BDH_IDLE_TIMEOUT` | `600` | Seconds. |
 | `BDH_START_TIMEOUT` | `30` | Seconds to wait for health. |
-| `BDH_CATALOG_POLL_INTERVAL` | `21600` | Seconds. |
+| `BDH_CATALOG_POLL_INTERVAL` | `1800` | Seconds. Short enough to land in every app's window. |
+| `BDH_REBUILD_WINDOW_START` | `3` | Hour (0-23, app-local) the nightly rebuild window opens. |
+| `BDH_REBUILD_WINDOW_HOURS` | `1` | Window length in hours (1-24). |
 | `BDH_COMPANION_REFRESH_INTERVAL` | `600` | Seconds between companion image re-pulls. |
 | `BDH_LOG_LEVEL` | `INFO` | |
 

@@ -403,8 +403,7 @@ async def test_delete_data_waits_for_an_inflight_snapshot(manager, driver, catal
         orig(app_id, image)
 
     driver.snapshot = slow_snapshot
-    catalog.builds["hello"] = "rebuild-2"
-    await manager.put("hello", request())
+    await manager.put("hello", request(version="1.1.0"))
     for _ in range(50):  # let the upgrade reach the snapshot
         await asyncio.sleep(0.01)
         if manager.lock("hello").locked():

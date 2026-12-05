@@ -76,7 +76,13 @@ class Config:
     backoff_base: int = 5
     backoff_max: int = 300
     reconcile_interval: int = 15
-    catalog_poll_interval: int = 6 * 3600
+    # Every poll records which apps have a new build of their version; only a
+    # poll inside the app's maintenance window (local hour rebuild_window_start,
+    # for rebuild_window_hours, in the time zone the hub sent) applies them.
+    # 30 min, so every window gets a poll.
+    catalog_poll_interval: int = 1800
+    rebuild_window_start: int = 3
+    rebuild_window_hours: int = 1
     firewall_interval: int = 3600
     companion_refresh_interval: int = 600
     start_timeout: int = 30
@@ -122,6 +128,8 @@ class Config:
             allow_http=os.environ.get("BDH_ALLOW_HTTP") == "1",
             idle_timeout=_int("BDH_IDLE_TIMEOUT", cls.idle_timeout),
             catalog_poll_interval=_int("BDH_CATALOG_POLL_INTERVAL", cls.catalog_poll_interval),
+            rebuild_window_start=_int("BDH_REBUILD_WINDOW_START", cls.rebuild_window_start),
+            rebuild_window_hours=_int("BDH_REBUILD_WINDOW_HOURS", cls.rebuild_window_hours),
             companion_refresh_interval=_int("BDH_COMPANION_REFRESH_INTERVAL", cls.companion_refresh_interval),
             start_timeout=_int("BDH_START_TIMEOUT", cls.start_timeout),
             egress_ports=tuple(
@@ -132,6 +140,8 @@ class Config:
     def validate(self):
         if len(self.token) < 32:
             raise ValueError("BDH_SUPERVISOR_TOKEN must be at least 32 characters")
+        if not (0 <= self.rebuild_window_start <= 23 and 1 <= self.rebuild_window_hours <= 24):
+            raise ValueError("BDH_REBUILD_WINDOW_START must be 0-23 and BDH_REBUILD_WINDOW_HOURS 1-24")
         if self.firewall not in ("required", "off"):
             raise ValueError("BDH_FIREWALL must be 'required' or 'off'")
         if self.attestation not in ("required", "off"):

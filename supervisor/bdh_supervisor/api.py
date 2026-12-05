@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field, field_validator
 from . import attest
 from .catalog import Catalog
 from .driver import DriverError
-from .manager import ConflictError, DataError, Manager, NotFoundError
+from .manager import ConflictError, DataError, Manager, NotFoundError, RequestError
 from .models import HOLD_KEY_RE, MAX_REASON, MAX_SLOT, NETWORKS, TOKEN_RE, valid_app_id, valid_version
 
 TZ_RE = re.compile(r"^[A-Za-z0-9_+\-/]{1,64}$")
@@ -34,8 +34,12 @@ class InstallRequest(BaseModel):
     slot: int = Field(ge=0, le=MAX_SLOT, description="The app's hub port minus APP_PORT_BASE.")
     network: Literal[NETWORKS] = "none"
     allow_lan: bool = False
-    time_zone: str = "UTC"
+    time_zone: str = Field("UTC", description="IANA zone; '' = unknown (no nightly rebuilds).")
     hub_brand: dict = Field(default_factory=dict)
+    mode: Literal["install", "settings", "rebuild"] = Field(
+        "install", description="install: install or move to version; settings: runtime settings only "
+                               "(version ignored); rebuild: the live version's current catalog build.")
+    auto_update: bool | None = Field(None, description="Nightly rebuilds on/off; None keeps the stored value.")
 
     @field_validator("version")
     @classmethod
@@ -54,7 +58,7 @@ class InstallRequest(BaseModel):
     @field_validator("time_zone")
     @classmethod
     def _tz(cls, v):
-        if not TZ_RE.match(v):
+        if v and not TZ_RE.match(v):
             raise ValueError("bad time zone")
         return v
 
@@ -130,6 +134,10 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
     async def _conflict(_request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=409)
 
+    @app.exception_handler(RequestError)
+    async def _request(_request, exc):
+        return JSONResponse(exc.body(), status_code=exc.status)
+
     @app.exception_handler(DriverError)
     async def _driver(_request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=502)
@@ -139,7 +147,9 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
         return {"ok": True, "prepared": manager.prepared, "error": manager.prepare_error,
                 "firewall": manager.prepare_info.get("firewall"), "hub_api": cfg.hub_api,
                 "attestation": cfg.attestation, "last_catalog_poll": manager.last_poll,
-                "apps": len(manager.apps)}
+                "apps": len(manager.apps),
+                # Capability flag (#505): PUT modes, auto_update, nightly rebuild window.
+                "rebuild_window": 1, "rebuild_window_hours": manager.window_label()}
 
     @app.get("/apps")
     async def list_apps():
@@ -227,6 +237,7 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
 
     @app.post("/catalog/refresh")
     async def refresh():
-        return await manager.poll_catalog()
+        """Check the catalog for new builds now; reports only, never applies."""
+        return await manager.poll_catalog(apply=False)
 
     return app

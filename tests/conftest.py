@@ -1,16 +1,24 @@
 import uuid
+from datetime import datetime
 
 import pytest
 
 from bdh_supervisor import templates as T
 from bdh_supervisor.config import Config
 from bdh_supervisor.driver import ContainerState, DriverError, RuntimeDriver
+from bdh_supervisor.manager import zone
 from bdh_supervisor.models import ImageRef
 
 TOKEN = "ab" * 32
 SUP_TOKEN = "s" * 40
 PREFIX = "ghcr.io/blackdiamondhub/"
 BASE = PREFIX + "bdh-app-runtime@sha256:" + "b" * 64
+
+
+def local_ts(text, tz="America/Vancouver"):
+    """Unix time of `text` (`YYYY-MM-DD HH:MM[:SS]`) in `tz`."""
+    fmt = "%Y-%m-%d %H:%M:%S" if text.count(":") == 2 else "%Y-%m-%d %H:%M"
+    return datetime.strptime(text, fmt).replace(tzinfo=zone(tz)).timestamp()
 
 
 def image_for(app_id, version, build=""):
@@ -25,6 +33,13 @@ class FakeCatalog:
         self.calls = []
         self.error = None
         self.builds = {}
+        # The rebuild check (#505): whole-catalog reads and what `check` says.
+        self.loads = 0
+        self.load_error = None
+        self.load_delay = 0  # seconds each read takes on `clock`
+        self.clock = None
+        self.newer = set()  # apps with a newer version that wins over a rebuild
+        self.widen = {}  # app -> what its new build asks for beyond the installed manifest
 
     def image(self, app_id, version, hub_api, force=True):
         self.calls.append((app_id, version, hub_api))
@@ -32,6 +47,21 @@ class FakeCatalog:
             raise self.error
         build = self.builds.get(app_id, "")
         return ImageRef(version, image_for(app_id, version, build), BASE, build)
+
+    def load(self, force=False):
+        self.loads += 1
+        if self.clock is not None and self.load_delay:
+            self.clock.advance(self.load_delay)
+        if self.load_error:
+            raise self.load_error
+        return {"read": self.loads}
+
+    def check(self, data, app_id, version, hub_api, manifest):
+        assert data and "read" in data
+        ref = self.image(app_id, version, hub_api, False)
+        wider = list(self.widen.get(app_id) or [])
+        return {"ref": ref, "newer": app_id in self.newer, "blocked": "needs_approval" if wider else "",
+                "widened": wider}
 
 
 class FakeVerifier:
@@ -68,6 +98,12 @@ class FakeDriver(RuntimeDriver):
         self.remove_results = {}
         self.list_error = None
         self.created_at = "2026-12-05T10:00:00Z"
+        # Pull timing and failures per app (the timed nightly test).
+        self.clock = None
+        self.pull_seconds = 0
+        self.pull_delay = {}
+        self.pull_fail = {}
+        self.snapshot_hook = None
 
     def make_volume(self, app_id, role, nonce=True, created=None, name=None):
         labels = T.labels(app_id, role, {T.VOLUME_ID_LABEL: uuid.uuid4().hex} if nonce else None)
@@ -136,8 +172,12 @@ class FakeDriver(RuntimeDriver):
 
     def pull(self, app_id, ref):
         self.calls.append(("pull", app_id, ref.image))
+        if self.clock is not None:
+            self.clock.advance(self.pull_delay.get(app_id, self.pull_seconds))
         if self.pull_error:
             raise DriverError(self.pull_error)
+        if app_id in self.pull_fail:
+            raise DriverError(self.pull_fail[app_id])
         image_id = self.image_id(ref.image)
         self.images[image_id] = app_id
         manifest = dict(self.manifests.get(app_id) or self.manifest_for(app_id))
@@ -146,6 +186,8 @@ class FakeDriver(RuntimeDriver):
 
     def snapshot(self, app_id, image):
         self.calls.append(("snapshot", app_id, image))
+        if self.snapshot_hook:
+            self.snapshot_hook(app_id)
         if self.snapshot_error:
             raise DriverError(self.snapshot_error)
         self.volumes.pop(T.snapshot_volume(app_id), None)

@@ -109,7 +109,7 @@ def test_rollback_and_catalog_refresh(client, driver, catalog):
     wait_status(client, "installed")
     r = client.post("/apps/hello/rollback")
     assert r.status_code == 200 and r.json()["installed_version"] == "1.0.0"
-    assert client.post("/catalog/refresh").json() == {"upgraded": []}
+    assert client.post("/catalog/refresh").json() == {"rebuild_available": []}
     assert client.post("/runtime/refresh").status_code == 404
 
 

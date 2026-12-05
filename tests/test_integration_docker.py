@@ -74,6 +74,12 @@ class RegistryCatalog:
         assert app_id == APP and version == self.images["version"] and hub_api == 2
         return ImageRef(version, self.images["hello"][self.build], self.images["base"], f"build{self.build + 1}")
 
+    def load(self, force=False):
+        return {"build": self.build}
+
+    def check(self, data, app_id, version, hub_api, manifest):
+        return {"ref": self.image(app_id, version, hub_api), "newer": False, "blocked": "", "widened": []}
+
 
 @pytest.fixture(scope="module")
 def env(tmp_path_factory):
@@ -505,16 +511,21 @@ async def test_a_malicious_app_stays_in_its_box(env):
 
 async def test_rebuild_upgrade_rollback_and_gc(env):
     """Platform rebuilds (same version, new digest) upgrade the app with its
-    data; the N-1 image and a data snapshot allow a rollback; older images
-    are garbage-collected."""
+    data, by an admin's Update or in the app's nightly window; the N-1 image
+    and a data snapshot allow a rollback; older images are garbage-collected."""
     cfg, client, catalog, manager = env["cfg"], env["client"], env["catalog"], env["manager"]
     builds = env["images"]["hello"]
     digest = [b.split("@", 1)[1] for b in builds]
     upstream = (await manager.start(APP, wait=True))["upstream"]
     before = _visits(upstream)
+    # 03:10 in Vancouver (UTC-7) on 2026-12-05: inside the default window.
+    manager.clock = lambda: 1796465400.0
+    images = env["images"]
 
     catalog.build = 1
-    assert (await manager.poll_catalog())["upgraded"] == [APP]
+    assert (await manager.poll_catalog(apply=False)) == {"rebuild_available": [APP]}
+    assert manager.get(APP)["image"] == builds[0], "a refresh applied a build"
+    await manager.put(APP, {**_put_request(images["version"]), "mode": "rebuild"})  # the admin's Update
     rec = await _settled(manager, APP)
     assert rec["image"] == builds[1] and rec["previous"]["image"] == builds[0], rec
     assert (await manager.start(APP, wait=True))["healthy"]
@@ -523,7 +534,7 @@ async def test_rebuild_upgrade_rollback_and_gc(env):
     at_build2 = _visits(upstream)
 
     catalog.build = 2
-    assert (await manager.poll_catalog())["upgraded"] == [APP]
+    assert (await manager.poll_catalog()) == {"rebuild_available": []}  # applied in the window
     rec = await _settled(manager, APP)
     assert rec["image"] == builds[2] and rec["previous"]["image"] == builds[1], rec
     local = {d.split("@", 1)[1] for d in _local_digests(client, cfg)}
@@ -537,7 +548,9 @@ async def test_rebuild_upgrade_rollback_and_gc(env):
     assert view["image"] == builds[1] and view["pinned"] is True
     assert (await manager.start(APP, wait=True))["healthy"]
     assert _visits(upstream) == at_build2, "the rollback did not restore the snapshot"
-    assert (await manager.poll_catalog())["upgraded"] == [], "a catalog poll undid the rollback"
+    await manager.poll_catalog()
+    assert manager.get(APP)["image"] == builds[1], "a catalog poll in the window undid the rollback"
+    manager.clock = time.time
     await manager.stop(APP)
 
 
