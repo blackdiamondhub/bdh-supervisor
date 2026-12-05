@@ -3,6 +3,9 @@ testpaths = ["tests"]
 pythonpath = ["supervisor", "runtime"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+# A test still running after 300 s dumps every thread's stack (the run goes on),
+# so a hang in CI shows where it is (#72). The slowest test takes a few seconds.
+faulthandler_timeout = 300
 markers = ["docker: needs a Docker host and the built images (BDH_DOCKER_TESTS=1)"]
 filterwarnings = ["ignore::DeprecationWarning:docker.*"]
 

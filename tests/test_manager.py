@@ -37,8 +37,24 @@ def manager(cfg, driver, catalog, verifier, clock):
 
 
 async def settle(manager):
+    """Wait until the manager has no background task left; re-raise the first failure.
+
+    A finished task leaves ``manager.tasks`` only when its done callback runs,
+    on a later pass of the loop. ``await asyncio.gather(...)`` over tasks that
+    are all done returns without yielding to the loop, so a
+    ``while manager.tasks: await gather(...)`` loop could spin forever before
+    that callback ran (#72). ``asyncio.wait`` always yields. Every failure is
+    retrieved (none goes unobserved) and the first is raised.
+    """
     while manager.tasks:
-        await asyncio.gather(*list(manager.tasks))
+        tasks = list(manager.tasks)
+        await asyncio.wait(tasks)
+        first = None
+        for task in tasks:
+            exc = asyncio.CancelledError() if task.cancelled() else task.exception()
+            first = first or exc
+        if first is not None:
+            raise first
 
 
 async def installed(manager, app_id="hello", **kw):
