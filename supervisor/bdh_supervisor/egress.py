@@ -855,10 +855,31 @@ async def _read_to_eof(reader):
 
 
 _HEX = frozenset(b"0123456789abcdefABCDEF")
+MAX_TRAILERS = 4096  # bytes of trailer section after the last chunk
+
+
+async def _read_trailers(reader):
+    """The trailer section and the final CRLF after the last chunk (RFC 9112
+    7.1.2). True when complete; False when a line isn't a field or the section
+    is past MAX_TRAILERS. A truncated section raises IncompleteReadError (the
+    caller's "bad response"); the post timeout bounds the wait."""
+    seen = 0
+    while True:
+        line = await reader.readuntil(b"\r\n")
+        seen += len(line)
+        if seen > MAX_TRAILERS:
+            return False
+        if line == b"\r\n":
+            return True
+        name, colon, _ = line[:-2].partition(b":")
+        if not colon or not name or name != name.strip() or b" " in name or b"\t" in name:
+            return False
 
 
 async def _read_chunked(reader):
-    """A chunked body (RFC 9112 7.1); None when malformed or past MAX_ANSWER."""
+    """A chunked body (RFC 9112 7.1) up to and including its final CRLF; None
+    when malformed or past MAX_ANSWER / MAX_TRAILERS. The body counts only once
+    the whole message has arrived."""
     data = b""
     while True:
         line = await reader.readuntil(b"\r\n")
@@ -867,7 +888,7 @@ async def _read_chunked(reader):
             return None
         size = int(size, 16)
         if size == 0:
-            return data  # trailers, if any, are not read: the connection closes
+            return data if await _read_trailers(reader) else None
         if len(data) + size > MAX_ANSWER:
             return None
         data += await reader.readexactly(size)

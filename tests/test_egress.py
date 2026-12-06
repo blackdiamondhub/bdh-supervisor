@@ -1160,3 +1160,83 @@ def test_a_chunked_ack_is_delivered_and_dequeued():
         return first, rep
     first, rep = run(go())
     assert first == 0 and not rep.outbox and rep.backoff == 0
+
+
+# --- the chunked body ends at its final CRLF, after any trailers -------------------------
+
+_CHUNKED = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+_BODY = f"{len(_ACK):x}\r\n".encode() + _ACK + b"\r\n"
+
+
+@pytest.mark.parametrize("trailers", [
+    b"\r\n",  # none
+    b"X-Checksum: abc\r\n\r\n",
+    b"X-A: 1\r\nX-B:2\r\nX-Empty:\r\n\r\n",
+])
+def test_a_complete_chunked_answer_with_trailers_is_accepted(trailers):
+    assert _post_to(_CHUNKED + _BODY + b"0\r\n" + trailers) == (200, None, {"ack": 3, "pause": 600})
+
+
+@pytest.mark.parametrize("tail", [
+    b"0\r\n",  # the last chunk, but not the final CRLF
+    b"0",  # not even its line
+    b"0\r\nX-A: 1\r\n",  # a trailer, then the connection closes
+    b"0\r\nX-A: 1",  # half a trailer line
+])
+def test_a_truncated_end_is_not_an_answer(tail):
+    with pytest.raises(ValueError):
+        _post_to(_CHUNKED + _BODY + tail)
+
+
+@pytest.mark.parametrize("trailers", [
+    b"not a field\r\n\r\n",
+    b": no name\r\n\r\n",
+    b"Bad Name: x\r\n\r\n",
+    b"X-Pad: " + b"a" * E.MAX_TRAILERS + b"\r\n\r\n",  # past the bound
+    b"".join(b"X-%d: 1\r\n" % i for i in range(1000)) + b"\r\n",  # many small ones, past it too
+])
+def test_malformed_or_oversized_trailers_trust_no_body(trailers):
+    assert _post_to(_CHUNKED + _BODY + b"0\r\n" + trailers) == (200, None, None)
+
+
+def test_a_held_open_end_is_bounded_by_the_timeout():
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        _post_to(_CHUNKED + _BODY + b"0\r\nX-A: 1\r\n", close=False, timeout=0.3)
+    assert time.monotonic() - started < 2
+
+
+def test_negative_control_stopping_at_the_last_chunk_accepts_a_truncated_answer(monkeypatch):
+    async def skip(reader):
+        return True  # the decoder before: return at size 0, read nothing more
+    monkeypatch.setattr(E, "_read_trailers", skip)
+    assert _post_to(_CHUNKED + _BODY + b"0\r\n") == (200, None, {"ack": 3, "pause": 600})
+
+
+def test_a_truncated_chunked_ack_keeps_the_chunk_queued():
+    # Through deliver_once: an answer cut off before its final CRLF isn't an ACK; the chunk stays for a retry.
+    clock = Clock()
+
+    async def go():
+        async def handle(reader, writer):
+            head = await reader.readuntil(b"\r\n\r\n")
+            length = int([h for h in head.decode().split("\r\n") if h.lower().startswith("content-length")][0]
+                         .split(":")[1])
+            seq = json.loads(await reader.readexactly(length))["seq"]
+            body = b'{"ok": true, "result": {"ack": %d}}' % seq
+            writer.write(_CHUNKED + f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n")
+            await writer.drain()
+            writer.close()
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+
+        async def post(body):
+            return await E.http_post("127.0.0.1", port, "/x", "tok", body)
+        rec, rep = _reporter(post, clock)
+        rec.event(IDENT, "connect", "example.com", 443, N.NONE, "unresolved")
+        rep.seal(force=True)
+        async with server:
+            first = await rep.deliver_once()
+        return first, rep
+    first, rep = run(go())
+    assert first > 0 and len(rep.outbox) == 1
