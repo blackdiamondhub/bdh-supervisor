@@ -267,14 +267,101 @@ async def test_a_tunnel_records_the_sni_and_bytes(monkeypatch):
 
 async def test_a_full_gateway_answers_503_without_reading():
     gw = G.Gateway("127.0.0.1:1", "10.213", [443])
-    gw.active = G.MAX_CONNECTIONS
+    gw.active = G.MAX_PROXY
     server, port = await _serve(gw, gw.proxy)
     async with server:
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         data = await asyncio.wait_for(reader.read(), 5)
         writer.close()
-    assert data.startswith(b"HTTP/1.1 503") and gw.rejected == 1 and gw.active == G.MAX_CONNECTIONS
+    assert data.startswith(b"HTTP/1.1 503") and gw.rejected == 1 and gw.active == G.MAX_PROXY
     assert gw.rec.table == {}
+
+
+async def test_a_full_proxy_pool_never_starves_the_broker_relay():
+    """Outbound traffic can fill the proxy pool; every app's hub calls still go through."""
+    async def echo(reader, writer):
+        writer.write(b"broker:" + await reader.read(5))
+        await writer.drain()
+        writer.close()
+    assert G.MAX_PROXY + G.MAX_RELAY == G.MAX_CONNECTIONS
+    broker, bport = await _serve(None, echo)
+    gw = G.Gateway(f"127.0.0.1:{bport}", "10.213", [443])
+    gw.active = G.MAX_PROXY
+    relay, rport = await _serve(gw, gw.relay)
+    async with broker, relay:
+        assert await _request(rport, b"hello") == b"broker:hello"
+        for _ in range(100):  # the first relay's handler has ended
+            if gw.relay_active == 0:
+                break
+            await asyncio.sleep(0.02)
+        assert gw.relay_active == 0
+        gw.relay_active = G.MAX_RELAY
+        try:
+            refused = await _request(rport, b"hello")
+        except ConnectionResetError:
+            refused = b""
+        assert refused == b"", "a full relay pool still reached the broker"
+    assert (gw.rejected, gw.relay_rejected) == (0, 1)
+    assert gw.stats()["relay_rejected"] == 1
+
+
+async def test_server_first_bytes_are_not_delayed_under_load(monkeypatch):
+    """§4.7: a server that speaks first (no ClientHello ever comes) gets its
+    first byte to the app with < 50 ms added, with the proxy pool full of other
+    held tunnels; the SNI wait never holds the remote's bytes."""
+    import resource
+    import time
+
+    # Four descriptors per held tunnel in this one process (app, gateway x2, remote).
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = 4096 if hard == resource.RLIM_INFINITY else min(hard, 4096)
+    if soft < want:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    held_n = min(G.MAX_PROXY - 1, (max(soft, want) - 64) // 4)
+    async def banner(reader, writer):
+        writer.write(b"220 hello\r\n")
+        await writer.drain()
+        await reader.read()
+        writer.close()
+    up, up_port = await _serve(None, banner)
+
+    async def vetted(host, port, allowed):
+        r, w = await asyncio.open_connection("127.0.0.1", up_port)
+        return r, w, "203.0.113.9"
+    monkeypatch.setattr(G, "proxy_allowed_from", lambda local, prefix: True)
+    monkeypatch.setattr(G, "open_vetted", vetted)
+    gw = G.Gateway("127.0.0.1:1", "10.213", [443])
+    server, port = await _serve(gw, gw.proxy)
+    held, added = [], []
+    async with server, up:
+        for _ in range(held_n):
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(b"CONNECT busy.example.com:443 HTTP/1.1\r\n\r\n")
+            held.append((r, w))
+        for r, _w in held:
+            await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 5)
+        assert gw.active == held_n
+        for _ in range(20):
+            t = time.perf_counter()
+            r, w = await asyncio.open_connection("127.0.0.1", up_port)
+            await asyncio.wait_for(r.readline(), 5)
+            direct = time.perf_counter() - t
+            w.close()
+            t = time.perf_counter()
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(b"CONNECT smtp.example.com:443 HTTP/1.1\r\n\r\n")
+            await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 5)
+            first = await asyncio.wait_for(r.readline(), 5)
+            proxied = time.perf_counter() - t
+            w.close()
+            assert first == b"220 hello\r\n"
+            added.append((proxied - direct) * 1000)
+        for _r, w in held:
+            w.close()
+        await asyncio.sleep(0.05)
+    added.sort()
+    print(f"\nserver-first added latency with {held_n} tunnels held: p50 {added[10]:.2f} ms max {added[-1]:.2f} ms")
+    assert added[-1] < 50, added
 
 
 async def _ctl(gw, method, path, body=None, token=TOKEN):
@@ -393,6 +480,28 @@ async def test_rewrite_absolute_refuses_a_bad_host():
         assert info.value.status == 400
 
 
+@pytest.mark.parametrize("line", [b"Host", b"Host example.com", b"host"])
+async def test_a_host_line_with_no_colon_is_a_clean_400_and_close(monkeypatch, line):
+    monkeypatch.setattr(G, "proxy_allowed_from", lambda local, prefix: True)
+
+    async def never(*a):
+        raise AssertionError("a request with a malformed header was forwarded")
+    monkeypatch.setattr(G, "open_vetted", never)
+    gw = G.Gateway("127.0.0.1:1", "10.213", [80, 443])
+    server, port = await _serve(gw, gw.proxy)
+    async with server:
+        # _request reads to EOF: the gateway answers and closes.
+        data = await asyncio.wait_for(
+            _request(port, b"GET http://example.com/ HTTP/1.1\r\n" + line + b"\r\n\r\n"), 5)
+    assert data.startswith(b"HTTP/1.1 400") and len(data) < 256
+    assert b"example.com" not in data
+    assert [r["outcome"] for r in _rows(gw)] == ["bad_request"]
+    with pytest.raises(G.Denied):
+        G.parse_head(b"GET http://example.com/ HTTP/1.1\r\n" + line + b"\r\n\r\n")
+    with pytest.raises(G.Denied):
+        G.host_headers([line.decode()])
+
+
 # -- stopping flushes what the gateway holds -------------------------------------------
 
 async def test_sigterm_with_an_open_tunnel_flushes_the_pending_rows(monkeypatch):
@@ -410,7 +519,8 @@ async def test_sigterm_with_an_open_tunnel_flushes_the_pending_rows(monkeypatch)
         length = int([h for h in head.decode().split("\r\n") if h.lower().startswith("content-length")][0]
                      .split(":")[1])
         got.append(json.loads(await reader.readexactly(length)))
-        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+        reply = json.dumps({"ok": True, "result": {"ack": got[-1]["seq"]}}).encode()
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(reply) + reply)
         await writer.drain()
         writer.close()
 
@@ -418,7 +528,8 @@ async def test_sigterm_with_an_open_tunnel_flushes_the_pending_rows(monkeypatch)
         await reader.read(4096)
         writer.write(b"y" * 100)
         await writer.drain()
-        await asyncio.sleep(30)            # a long-lived tunnel
+        await reader.read()                # a long-lived tunnel, until the gateway ends it
+        writer.close()
     bsrv, bport = await _serve(None, broker)
     usrv, uport = await _serve(None, upstream)
 

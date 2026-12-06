@@ -604,14 +604,23 @@ class Reporter:
         if not self.outbox:
             return None
         chunk = self.outbox[0]
-        pause = None
+        result = None
         try:
             answer = await self.post(chunk.body)
             status, retry_after = answer[0], answer[1]
-            pause = answer[2] if len(answer) > 2 else None
+            result = answer[2] if len(answer) > 2 else None
         except (TimeoutError, OSError, ValueError) as exc:
             status, retry_after = None, None
             log.info("report %s not delivered: %s", chunk.seq, type(exc).__name__)
+        pause = None
+        if status == 200:
+            # Accepted only when the hub names this chunk: {"result": {"ack": <seq>}}.
+            ack = result.get("ack") if isinstance(result, dict) else None
+            if isinstance(ack, int) and not isinstance(ack, bool) and ack == chunk.seq:
+                pause = result.get("pause")
+            else:
+                log.info("report %s: the answer did not acknowledge it", chunk.seq)
+                status = None  # a failed delivery: back off, resend the same bytes
         if status in (200, 409):
             self.outbox.popleft()
             self.last_ack = self.clock()
@@ -703,7 +712,7 @@ class Reporter:
 
 async def http_post(host, port, path, token, body, timeout=10.0):
     """POST ``body`` (JSON) with a bearer token; (status, Retry-After seconds,
-    the ``pause`` the hub asked for or None)."""
+    the broker envelope's ``result`` object on a 200, else None)."""
     async def go():
         reader, writer = await asyncio.open_connection(host, port)
         try:
@@ -722,14 +731,16 @@ async def http_post(host, port, path, token, body, timeout=10.0):
                     retry_after = int(value) if value.isascii() and value.isdigit() else None
                 elif name == "content-length":
                     length = int(value) if value.isascii() and value.isdigit() else None
-            pause = None
+            result = None
             if status == 200 and length and length <= MAX_ANSWER:
                 try:
                     answer = json.loads(await reader.readexactly(length))
                 except ValueError:
-                    answer = {}
-                pause = answer.get("pause") if isinstance(answer, dict) else None
-            return status, retry_after, pause
+                    answer = None
+                # The hub's broker envelope: {"ok": true, "result": {"ack": <seq>, "pause": <s>}}.
+                if isinstance(answer, dict) and isinstance(answer.get("result"), dict):
+                    result = answer["result"]
+            return status, retry_after, result
         finally:
             writer.close()
     try:

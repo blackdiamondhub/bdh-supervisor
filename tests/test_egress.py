@@ -419,13 +419,16 @@ def test_nothing_but_names_is_recorded():
 # -- sealing and delivery ------------------------------------------------------------
 
 class Hub:
-    """A fake gateway.egress_report: answers from a script, keeps what it acked."""
+    """A fake gateway.egress_report: answers from a script, keeps what it acked.
+    A 200 carries the broker's result ``{"ack": <seq>}`` (``ack`` overrides it:
+    "missing", "malformed" or a wrong int)."""
 
     def __init__(self, *script):
         self.script = list(script)
         self.seen = []
         self.acked = []
         self.pause = None
+        self.ack = None
 
     async def __call__(self, body):
         self.seen.append(body)
@@ -435,11 +438,23 @@ class Hub:
             status, retry = status
         if status == "boom":
             raise OSError("down")
-        if status in (200, 409):
-            self.acked.append(json.loads(body))
-        if status == 200 and self.pause is not None:
-            return status, retry, self.pause
-        return status, retry
+        sent = json.loads(body)
+        result = {"ack": sent["seq"]}
+        if self.ack == "missing":
+            result = {}
+        elif self.ack == "malformed":
+            result = {"ack": str(sent["seq"])}
+        elif self.ack == "none":
+            result = None
+        elif self.ack is not None:
+            result = {"ack": self.ack}
+        ack = (result or {}).get("ack")
+        real = isinstance(ack, int) and not isinstance(ack, bool) and ack == sent["seq"]
+        if status == 409 or (status == 200 and real):
+            self.acked.append(sent)
+        if status == 200 and self.pause is not None and result is not None:
+            result["pause"] = self.pause
+        return status, retry, (result if status == 200 else None)
 
 
 def _reporter(hub, clock, **kw):
@@ -656,7 +671,7 @@ def test_a_slow_hub_does_not_stop_recording_or_sealing():
         async def slow(body):
             posts.append(body)
             await release.wait()
-            return 200, None
+            return 200, None, {"ack": json.loads(body)["seq"]}
         clock = Clock()
         rec = E.Recorder(clock)
         rep = E.Reporter(rec, slow, rev="r1", clock=clock, boot="b" * 32)
@@ -731,6 +746,36 @@ def test_bad_pause_values_do_not_pause(pause):
     assert not rep.paused
 
 
+@pytest.mark.parametrize("ack", ["missing", "malformed", "none", 99, True])
+def test_a_200_without_the_right_ack_is_not_a_delivery(ack):
+    """Missing, malformed or wrong ack: the chunk stays, the same bytes are
+    resent after a backoff, and a pause in that answer is not applied."""
+    clock, hub = Clock(), Hub()
+    hub.ack, hub.pause = ack, 3600
+    rec, rep = _reporter(hub, clock)
+    rec.event(IDENT, "connect", "a.example.com", 443, N.NONE, "unresolved")
+    rep.seal()
+    body = rep.outbox[0].body
+    assert run(rep.deliver_once()) == E.BACKOFF[0]
+    assert len(rep.outbox) == 1 and rep.outbox[0].body == body
+    assert not rep.paused and rep.dropped == 0 and hub.acked == []
+    hub.ack, hub.pause = None, None
+    assert run(rep.deliver_once()) == 0
+    assert not rep.outbox and hub.seen[-1] == body and len(hub.acked) == 1
+
+
+def test_an_ack_for_an_earlier_seq_does_not_dequeue_the_next_chunk():
+    clock, hub = Clock(), Hub()
+    rec, rep = _reporter(hub, clock)
+    for name in ("a", "b"):
+        rec.event(IDENT, "connect", f"{name}.example.com", 443, N.NONE, "unresolved")
+        rep.seal()
+    assert run(rep.deliver_once()) == 0
+    hub.ack = 1  # a stale answer for seq 1 while seq 2 is in flight
+    assert run(rep.deliver_once()) != 0
+    assert [c.seq for c in rep.outbox] == [2]
+
+
 def test_conservation_through_an_outage():
     """Every connection counted reaches the hub exactly once across an outage."""
     clock, hub = Clock(), Hub(*(["boom"] * 50))
@@ -780,9 +825,13 @@ def _answer(status, body=b"", extra=b""):
 
 
 @pytest.mark.parametrize(("answer", "want"), [
-    (_answer("200 OK", b'{"ack": true, "pause": 600}'), (200, None, 600)),
-    (_answer("200 OK", b'{"ack": 1}'), (200, None, None)),
+    (_answer("200 OK", b'{"ok": true, "result": {"ack": 3, "pause": 600}}'), (200, None, {"ack": 3, "pause": 600})),
+    (_answer("200 OK", b'{"ok": true, "result": {"ack": 1}}'), (200, None, {"ack": 1})),
+    (_answer("200 OK", b'{"ack": 1, "pause": 600}'), (200, None, None)),   # not the broker envelope
+    (_answer("200 OK", b'{"ok": true, "result": [1]}'), (200, None, None)),
+    (_answer("200 OK", b'{"ok": true}'), (200, None, None)),
     (_answer("200 OK", b"not json"), (200, None, None)),
+    (_answer("200 OK", b"[1]"), (200, None, None)),
     (_answer("429 Slow", extra="Retry-After: \u0661\u0662\r\n".encode()), (429, None, None)),
 ])
 def test_http_post_reads_the_answer(answer, want):

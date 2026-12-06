@@ -15,7 +15,7 @@ import pytest
 from docker.errors import APIError, NotFound
 
 from bdh_supervisor import templates as T
-from bdh_supervisor.docker_driver import GATEWAY_BACKOFF, DockerDriver, gateway_mac
+from bdh_supervisor.docker_driver import GATEWAY_ATTACH_TRIES, GATEWAY_BACKOFF, DockerDriver, gateway_mac
 from bdh_supervisor.driver import DriverError
 
 GW_REF = "ghcr.io/blackdiamondhub/bdh-gateway@sha256:" + "a" * 64
@@ -45,6 +45,8 @@ class Docker:
         self.attach_fails = 0       # _connect_gateway_everywhere calls that leave it unattached
         self.attach_raises = 0      # ... that raise a Docker error instead
         self.holds = True           # the gateway at .254 answers its own token
+        self.app_nets_missing = set()   # app networks the gateway isn't on yet
+        self.app_repair_fails = False   # connect() can't put it on them
         d._ensure_image = self.ensure_image
         d._image_id = lambda ref: IDS.get(ref, ref if ref.startswith("sha256:") else "")
         d._gateway_attrs = lambda name=T.GATEWAY_NAME: self.containers.get(name)
@@ -119,10 +121,12 @@ class Docker:
             return
         c["ip"] = T.host_ip(self.d.cfg, 255, T.GATEWAY_HOST)
         c["attached"] = True
+        if not self.app_repair_fails:
+            self.app_nets_missing.clear()
 
     def missing(self):
         c = self.containers.get(T.GATEWAY_NAME)
-        return [] if c and c["attached"] else ["bdh-egress"]
+        return ([] if c and c["attached"] else ["bdh-egress"]) + sorted(self.app_nets_missing)
 
     def ready(self, ip, timeout):
         self.events.append(("ready", ip))
@@ -494,6 +498,52 @@ def test_an_interrupted_rotation_is_finished_only_on_proof(cfg):
     assert _cred(d.cfg) == {"token": nxt, "epoch": 1}
     assert not _state(d.cfg, "gateway.token.next").exists()
     assert again.gateway_info()["epoch"] == 1
+
+
+def _killed_after_egress_attach(cfg):
+    """Killed mid-rotation: the gateway runs the new token and answers at .254
+    (bdh-egress attached), but it isn't on the app networks yet."""
+    d, dk, _ = _running(cfg)
+    old = _cred(d.cfg)["token"]
+    nxt = "bdhgw1_" + "n" * 43
+    _put_cred(d.cfg, "gateway.token.next", nxt, 1)
+    gw = dk.gateway()
+    gw["Config"]["Labels"][T.TOKEN_VERIFIER_LABEL] = T.token_verifier(nxt)
+    gw["Config"]["Env"][T.GATEWAY_TOKEN_ENV] = nxt
+    again, dk2, _ = _driver(cfg)
+    dk2.containers = dk.containers
+    dk2.app_nets_missing = {"bdh-app-hello", "bdh-app-weather"}
+    return d, again, dk2, old, nxt
+
+
+def test_an_interrupted_rotation_whose_app_networks_cannot_be_repaired_is_not_committed(cfg):
+    d, again, dk2, old, _ = _killed_after_egress_attach(cfg)
+    dk2.app_repair_fails = True
+    again._recover_token()
+    assert _cred(d.cfg) == {"token": old, "epoch": 0}
+    assert not _state(d.cfg, "gateway.token.next").exists()
+    assert dk2.kinds().count("connect") == GATEWAY_ATTACH_TRIES   # repair was tried
+    assert "prove" not in dk2.kinds()                              # never reached the token proof
+    assert again.gateway_info()["epoch"] == 0
+
+
+def test_an_interrupted_rotation_is_committed_once_the_app_networks_are_repaired(cfg):
+    d, again, dk2, _, nxt = _killed_after_egress_attach(cfg)
+    again._recover_token()
+    assert _cred(d.cfg) == {"token": nxt, "epoch": 1}
+    k = dk2.kinds()
+    assert "connect" in k and k.index("connect") < k.index("prove")
+
+
+def test_a_live_rotation_does_not_commit_while_an_app_network_is_missing(cfg):
+    d, dk, _ = _running(cfg)
+    old = _cred(d.cfg)["token"]
+    dk.app_nets_missing = {"bdh-app-hello"}
+    dk.app_repair_fails = True
+    with pytest.raises(DriverError):
+        d.rotate_gateway_token()
+    assert _cred(d.cfg) == {"token": old, "epoch": 0}
+    assert not _state(d.cfg, "gateway.token.next").exists()
 
 
 def test_a_label_alone_does_not_finish_an_interrupted_rotation(cfg):

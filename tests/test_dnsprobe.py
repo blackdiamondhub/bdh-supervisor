@@ -1,5 +1,6 @@
 """The DNS isolation check's wire helpers and verdict (dnsprobe.py)."""
 import errno
+import socket
 
 import pytest
 
@@ -48,6 +49,40 @@ def test_rcodes(code, result):
 ])
 def test_os_errors(exc, result):
     assert D.classify_oserror(exc)["result"] == result
+
+
+@pytest.mark.parametrize(("code", "result"), [
+    (socket.EAI_AGAIN, "refused"),
+    (socket.EAI_FAIL, "error"), (socket.EAI_NONAME, "error"), (getattr(socket, "EAI_SYSTEM", -11), "error"),
+    (None, "error"),
+])
+def test_only_a_resolver_refusal_counts_as_refused(code, result):
+    assert D.classify_gaierror(socket.gaierror(code, "x"))["result"] == result
+
+
+def test_a_getaddrinfo_failure_that_is_not_a_refusal_is_unknown(monkeypatch):
+    def fail(*a, **k):
+        raise socket.gaierror(socket.EAI_FAIL, "Non-recoverable failure in name resolution")
+    monkeypatch.setattr(D.socket, "getaddrinfo", fail)
+    got = D.ask_system("x." + NONCE + "." + D.SUFFIX)
+    assert got["result"] == "error"
+    subjects = _subjects()
+    subjects["sn"]["system"] = got
+    assert D.verdict(subjects, {"gw": 1}, [], _control(), True, NONCE)[0] == "unknown"
+
+
+def test_the_effective_verdict_ignores_layers_apps_do_not_use():
+    layers = {"internal": {"state": "leak", "detail": {"answered": ["so/system"]}},
+              "hardened": {"state": "ok", "detail": {}}}
+    assert D.effective(layers, ["hardened"]) == ("ok", {})
+    assert D.effective(layers, ["internal", "hardened"])[0] == "leak"
+    assert D.effective(layers, ["internal"])[0] == "leak"
+
+
+def test_the_effective_verdict_is_unknown_without_a_result_or_a_layer():
+    layers = {"internal": {"state": "ok", "detail": {}}}
+    assert D.effective(layers, ["hardened"])[0] == "unknown"
+    assert D.effective(layers, [])[0] == "unknown"
 
 
 def test_tag_of_finds_a_probe_name_in_a_packet():

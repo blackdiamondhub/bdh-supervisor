@@ -51,7 +51,11 @@ MAX_HEAD = 16 * 1024
 MAX_CONTROL_BODY = 256 * 1024
 HEAD_TIMEOUT = 15
 CONNECT_TIMEOUT = 15
-MAX_CONNECTIONS = 512
+# Admission: 512 connections in all, in two pools, so outbound traffic that
+# fills the proxy can never starve any app's broker relay (its hub calls).
+MAX_RELAY = 64
+MAX_PROXY = 448
+MAX_CONNECTIONS = MAX_RELAY + MAX_PROXY
 WRITE_HWM = 64 * 1024
 HOP_HEADERS = {"proxy-connection", "proxy-authorization", "connection", "keep-alive"}
 REPORT_PATH = "/_broker/rpc/gateway.egress_report"
@@ -187,11 +191,22 @@ def parse_head(head):
     except ValueError as exc:
         raise Denied(400, "bad request line") from exc
     headers = [line for line in lines[1:] if line]
+    # A header line has a name and a colon; anything else (a bare "Host") is
+    # malformed and gets a clean 400, never an exception in the proxy.
+    if any(":" not in line for line in headers):
+        raise Denied(400, "malformed header")
     return method, target, version, headers
 
 
 def host_headers(headers):
-    return [h.split(":", 1)[1].strip() for h in headers if h.split(":", 1)[0].strip().lower() == "host"]
+    out = []
+    for h in headers:
+        name, colon, value = h.partition(":")
+        if not colon:
+            raise Denied(400, "malformed header")
+        if name.strip().lower() == "host":
+            out.append(value.strip())
+    return out
 
 
 def absolute_target(target):
@@ -241,8 +256,10 @@ class Gateway:
         self.control_net = control_net or f"{prefix}.255.0/24"
         self.rev = rev
         self.token = token
-        self.active = 0
+        self.active = 0  # proxy connections
+        self.relay_active = 0
         self.rejected = 0
+        self.relay_rejected = 0
         self.map = slotmap or E.SlotMap()
         self.rec = E.Recorder(clock=clock)
         self.reporter = E.Reporter(self.rec, self._post, rev=rev, clock=clock, stats=self.stats) if token else None
@@ -251,14 +268,22 @@ class Gateway:
     # -- admission ---------------------------------------------------------
 
     def _admit(self):
-        if self.active >= MAX_CONNECTIONS:
+        if self.active >= MAX_PROXY:
             self.rejected += 1
             return False
         self.active += 1
         return True
 
+    def _admit_relay(self):
+        if self.relay_active >= MAX_RELAY:
+            self.relay_rejected += 1
+            return False
+        self.relay_active += 1
+        return True
+
     def stats(self):
-        return {"active": self.active, "rejected": self.rejected, "keys": len(self.rec.table),
+        return {"active": self.active, "rejected": self.rejected, "relay_active": self.relay_active,
+                "relay_rejected": self.relay_rejected, "keys": len(self.rec.table),
                 "pending_bytes": self.reporter.pending_bytes() if self.reporter else 0,
                 "dropped": self.reporter.dropped if self.reporter else 0,
                 "lost": self.reporter.lost_total if self.reporter else 0, "map_gen": self.map.gen,
@@ -344,7 +369,7 @@ class Gateway:
     # -- relay ---------------------------------------------------------------
 
     async def relay(self, reader, writer):
-        if not self._admit():
+        if not self._admit_relay():
             writer.close()
             return
         try:
@@ -358,7 +383,7 @@ class Gateway:
             _hwm(uw)
             await splice(reader, writer, ur, uw)
         finally:
-            self.active -= 1
+            self.relay_active -= 1
 
     # -- proxy ---------------------------------------------------------------
 

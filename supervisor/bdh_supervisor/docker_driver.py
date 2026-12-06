@@ -529,6 +529,21 @@ class DockerDriver(RuntimeDriver):
         except FileNotFoundError:
             pass
 
+    def _cutover_proven(self, token, timeout):
+        """The checks a rotation commits on, whether it runs now or is being
+        finished after a crash: the gateway sits on bdh-egress AND every app
+        network (repaired if not), answers /ready at .254, and proves it holds
+        ``token`` with an authenticated control call."""
+        for attempt in range(GATEWAY_ATTACH_TRIES + 1):
+            if not self._missing_attachments():
+                break
+            if attempt == GATEWAY_ATTACH_TRIES:
+                log.warning("gateway: still not attached everywhere; the new token is not committed")
+                return False
+            self._attach(f"cutover repair {attempt + 1}")
+        return (self._ready(T.host_ip(self.cfg, 255, T.GATEWAY_HOST), timeout)
+                and self._gateway_holds(token))
+
     def _recover_token(self):
         path = self._state_path(TOKEN_FILE + ".next")
         if not path.exists():
@@ -536,8 +551,7 @@ class DockerDriver(RuntimeDriver):
         nxt = self._read_cred(TOKEN_FILE + ".next")
         try:
             if (nxt and self._running_verifier() == T.token_verifier(nxt["token"])
-                    and self._ready(T.host_ip(self.cfg, 255, T.GATEWAY_HOST), RECOVER_READY_TIMEOUT)
-                    and self._gateway_holds(nxt["token"])):
+                    and self._cutover_proven(nxt["token"], RECOVER_READY_TIMEOUT)):
                 log.info("gateway: finishing an interrupted token rotation (epoch %s)", nxt["epoch"])
                 self._commit_token()
             else:
@@ -567,7 +581,7 @@ class DockerDriver(RuntimeDriver):
                 verified = False
             finally:
                 self._token_override = None
-            if verified and self._gateway_holds(new):
+            if verified and self._cutover_proven(new, GATEWAY_READY_TIMEOUT):
                 epoch = self._commit_token()
                 log.info("gateway: token rotated (epoch %s)", epoch)
                 return {"epoch": epoch}
@@ -742,9 +756,14 @@ class DockerDriver(RuntimeDriver):
         return out
 
     def _run_json(self, spec, timeout):
+        """The helper's last JSON line, or {} (counted as missing, so the
+        verdict is ``unknown``) when it couldn't run or exited nonzero."""
         try:
-            _code, output = self._run_once(spec, timeout)
+            code, output = self._run_once(spec, timeout)
         except DriverError:
+            return {}
+        if code != 0:
+            log.info("dns check: helper %s exited %s", spec.get("name", "?"), code)
             return {}
         lines = self._json_lines(output)
         return lines[-1] if lines else {}
@@ -753,7 +772,10 @@ class DockerDriver(RuntimeDriver):
         try:
             ex = self.api.exec_create(container, cmd, stdout=True, stderr=True)
             output = self.api.exec_start(ex["Id"]).decode("utf-8", "replace")
+            code = self.api.exec_inspect(ex["Id"]).get("ExitCode")
         except (APIError, NotFound):
+            return {}
+        if code != 0:
             return {}
         lines = self._json_lines(output)
         return lines[-1] if lines else {}
@@ -778,6 +800,7 @@ class DockerDriver(RuntimeDriver):
         helpers = []
         sniffed, asked, control, results = None, [], {}, {}
         started = time.monotonic()
+        in_use = {"internal", "hardened"} if leaky else self._dns_layers_in_use()
         try:
             self._ensure_image(image)
             for spec in nets:
@@ -797,12 +820,15 @@ class DockerDriver(RuntimeDriver):
             self._sleep(1.0)  # let a forwarded query reach the wire
             if sniffing:
                 self.api.kill(sniffer, signal="SIGTERM")
+                code = None
                 try:
-                    self.api.wait(sniffer, timeout=10)
+                    code = (self.api.wait(sniffer, timeout=10) or {}).get("StatusCode")
                 except Exception as exc:  # noqa: BLE001 - requests timeout
                     log.info("dns check: sniffer did not stop: %s", type(exc).__name__)
                 lines = self._json_lines(self.api.logs(sniffer, stdout=True).decode("utf-8", "replace"))
-                sniffed = next((line["hits"] for line in lines if "hits" in line), None)
+                # A sniffer that failed (or never said how it ended) saw nothing we can trust.
+                if code == 0:
+                    sniffed = next((line["hits"] for line in lines if "hits" in line), None)
             asked = [line["asked"] for line in
                      self._json_lines(self.api.logs(resolver, stdout=True).decode("utf-8", "replace"))
                      if "asked" in line]
@@ -816,13 +842,34 @@ class DockerDriver(RuntimeDriver):
                     pass
         gateway_seen = bool((sniffed or {}).get("gw"))
         groups = {"internal": [s[0] for s in subjects if not s[2]], "hardened": [s[0] for s in subjects if s[2]]}
-        state, why, layers = dnsprobe.layered(groups, results, sniffed, asked, control, gateway_seen, nonce)
-        return {"state": state, "detail": why,
+        _overall, _why, layers = dnsprobe.layered(groups, results, sniffed, asked, control, gateway_seen, nonce)
+        # The verdict that drives the hub's note and notice is the one for the
+        # layers apps actually run with (§2.3); every layer is still reported,
+        # as a diagnostic only.
+        effective = sorted(set(in_use) & set(layers)) or sorted(layers)
+        state, why = dnsprobe.effective(layers, effective)
+        return {"state": state, "detail": why, "effective": effective,
                 "layers": {k: {"state": v["state"], "subjects": v["subjects"]} for k, v in layers.items()},
                 "subjects": {t: sorted({r.get("result", "?") for r in a.values() if isinstance(r, dict)})
                              for t, a in results.items()},
                 "checked": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
                 "seconds": round(time.monotonic() - started, 1)}
+
+    def _dns_layers_in_use(self):
+        """Which DNS layer each running isolated app container has: "hardened"
+        (dns=127.0.0.1) or "internal" (the app network alone). ``lan`` apps
+        (host network) use the host's resolver and are not part of the check."""
+        used = set()
+        try:
+            found = self.client.containers.list(filters={"label": [f"{T.MANAGED}=1", "bdh.app"]})
+        except (APIError, DockerException, OSError):
+            return used
+        for c in found:
+            host = (c.attrs.get("HostConfig") or {})
+            if host.get("NetworkMode") == "host":
+                continue
+            used.add("hardened" if list(host.get("Dns") or []) == list(T.DNS_ISOLATED_SERVERS) else "internal")
+        return used
     # -- containers ----------------------------------------------------
 
     def _create(self, spec, start=False, stamp=None):

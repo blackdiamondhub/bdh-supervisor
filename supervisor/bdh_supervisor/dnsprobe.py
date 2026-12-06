@@ -20,9 +20,14 @@ every expected subject reported every attempt, each was refused, the sniffer
 saw no subject name, and both controls passed (a container told to use the
 fixture gets its known answer; the gateway's own lookup through Docker's
 normal upstream path is seen by the sniffer). Any answer or sighting is
-``leak``; anything else, including a missing result, is ``unknown``. The
-verdict is given per layer: ``internal`` (the app network alone) and
-``hardened`` (plus dns=127.0.0.1), and overall (the worse of the two).
+``leak``; anything else, including a missing result, is ``unknown``. Only a
+resolver refusal counts as refused: any other ``getaddrinfo`` failure, or a
+helper that exits nonzero, is ``unknown``.
+
+Each layer gets its own diagnostic verdict: ``internal`` (the app network
+alone) and ``hardened`` (plus dns=127.0.0.1). The ``effective`` verdict, the
+one that drives the hub's note and notice, is the worst of the layers that
+running apps actually use (``unknown`` if one of those has no result).
 """
 import argparse
 import errno
@@ -144,6 +149,20 @@ def classify_oserror(exc):
     return {"result": "error", "detail": type(exc).__name__}
 
 
+# glibc's getaddrinfo reports "no resolver would answer" (unreachable, refused,
+# SERVFAIL/REFUSED from the resolver) as EAI_AGAIN. Any other failure
+# (EAI_NONAME is an NXDOMAIN from *some* resolver; EAI_FAIL, EAI_SYSTEM, ...)
+# is not proof of a refusal, so it can't count toward ``ok``.
+GAI_REFUSED = frozenset({socket.EAI_AGAIN})
+
+
+def classify_gaierror(exc):
+    code = getattr(exc, "errno", None)
+    if code in GAI_REFUSED:
+        return {"result": "refused", "gai": code}
+    return {"result": "error", "gai": code}
+
+
 def ask_udp(server, name, timeout=ATTEMPT_TIMEOUT):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(timeout)
@@ -187,7 +206,7 @@ def ask_system(name, timeout=ATTEMPT_TIMEOUT):
             infos = socket.getaddrinfo(name, 443, socket.AF_INET, socket.SOCK_STREAM)
             out.update(result="answered", address=infos[0][4][0] if infos else None)
         except socket.gaierror as exc:
-            out.update(result="refused", gai=exc.errno)
+            out.update(classify_gaierror(exc))
         except OSError as exc:
             out.update(classify_oserror(exc))
         out["elapsed"] = round(time.monotonic() - started, 3)
@@ -335,6 +354,19 @@ def layered(groups, subjects, sniffed, fixture_log, control, gateway_seen, nonce
     worst = max(layers.values(), key=lambda v: WORST[v["state"]])
     detail = {k: v["detail"] for k, v in layers.items() if v["state"] == worst["state"] and v["detail"]}
     return worst["state"], detail, layers
+
+
+def effective(layers, names):
+    """The verdict for the layers apps actually run with (``names``): the
+    worst of those, ``unknown`` if any of them has no result. Other layers
+    are diagnostics and never change it."""
+    picked = {n: layers.get(n) for n in names}
+    if not picked:
+        return "unknown", {"missing": ["(no layer)"]}
+    if any(v is None for v in picked.values()):
+        return "unknown", {"missing": sorted(n for n, v in picked.items() if v is None)}
+    state = max((v["state"] for v in picked.values()), key=WORST.__getitem__)
+    return state, {k: v["detail"] for k, v in picked.items() if v["state"] == state and v["detail"]}
 
 
 def main(argv=None):

@@ -62,7 +62,8 @@ class _Recorder(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        reply = b'{"ok": true}'
+        # The hub's broker envelope; the gateway dequeues only on its own seq.
+        reply = json.dumps({"ok": True, "result": {"ack": cls.posts[-1]["body"].get("seq")}}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(reply)))
@@ -1085,12 +1086,12 @@ def _delivered(host, since=0):
     return rows
 
 
-async def _outbound(env):
+async def _outbound(env, network="outbound"):
     from bdh_supervisor.models import AppPlan
 
     driver, client, T = env["driver"], env["client"], env["T"]
     plan = AppPlan(app_id=APP, version=env["images"]["version"], image=env["images"]["hello"][0], slot=SLOT,
-                   network="outbound", memory_mb=96, token=TOKEN)
+                   network=network, memory_mb=96, token=TOKEN)
     await asyncio.to_thread(driver.start, plan)
     for _ in range(120):
         if driver.health(plan):
@@ -1288,7 +1289,9 @@ async def test_apps_cannot_reach_the_gateway_control_port(env):
 
 async def test_gateway_memory_under_load(env):
     """480 connections at once from one app (380 distinct names, 100 held tunnels):
-    the gateway stays under 48 MB and answers every one."""
+    the gateway stays under 48 MB and answers every one. The 380 names are
+    ``.invalid`` on purpose, so each is a distinct key that never resolves:
+    expect 380 x 502 (``unresolved``) plus 100 x 200 for the held tunnels."""
     cfg, driver, client, T = env["cfg"], env["driver"], env["client"], env["T"]
     if not cfg.gateway_image:
         pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
@@ -1304,6 +1307,207 @@ async def test_gateway_memory_under_load(env):
         print(f"gateway memory.peak {peak / 2**20:.1f} MiB; stats {stats}")
         assert peak < 48 * 2**20, f"gateway peak {peak / 2**20:.1f} MiB"
     finally:
+        driver.stop(APP)
+
+
+# The §4.7 resource gate. One app saturates the proxy pool (400 tunnels held
+# open plus 100 workers churning 4,200 distinct names that never resolve, every
+# 503 retried) while the hub is down, so the live table hits its 4,096-key cap
+# and the sealed chunks wait in the outbox. A second process in the same app
+# times the broker relay once a second throughout.
+SEAL_WAIT = 65  # one SEAL_INTERVAL and a little
+LOAD_GATE = """
+import asyncio, collections, json, time
+GW = {gw!r}
+seen = collections.Counter()
+async def connect(host):
+    while True:
+        try:
+            r, w = await asyncio.wait_for(asyncio.open_connection(GW, 3128), 10)
+            w.write(("CONNECT %s:443 HTTP/1.1\\r\\nHost: %s:443\\r\\n\\r\\n" % (host, host)).encode())
+            await w.drain()
+            line = await asyncio.wait_for(r.readline(), 30)
+        except Exception as e:
+            seen["error_" + type(e).__name__] += 1
+            await asyncio.sleep(0.05)
+            continue
+        code = line[9:12].decode("latin-1") or "none"
+        if code == "503":
+            seen["busy"] += 1
+            w.close()
+            await asyncio.sleep(0.05)
+            continue
+        return r, w, code
+async def holder(until):
+    while time.monotonic() < until:
+        r, w, code = await connect("one.one.one.one")
+        seen["hold_" + code] += 1
+        if code == "200":
+            try:
+                await asyncio.wait_for(r.read(1), max(0.1, until - time.monotonic()))
+            except Exception:
+                pass
+        w.close()
+async def churn(names):
+    while names:
+        r, w, code = await connect(names.pop())
+        seen["name_" + code] += 1
+        w.close()
+async def main():
+    until = time.monotonic() + {seconds}
+    holders = [asyncio.create_task(holder(until)) for _ in range(400)]
+    await asyncio.sleep(3)
+    names = ["k%d.m4gate.invalid" % i for i in range({keys})]
+    await asyncio.gather(*(churn(names) for _ in range(100)))
+    await asyncio.gather(*holders)
+    print(json.dumps(seen))
+asyncio.run(main())
+"""
+
+RELAY_PINGER = """
+import json, time, urllib.request
+lat, errs = [], 0
+end = time.monotonic() + {seconds}
+while time.monotonic() < end:
+    t = time.monotonic()
+    try:
+        urllib.request.urlopen({url!r}, timeout=5).read()
+        lat.append(round((time.monotonic() - t) * 1000, 2))
+    except Exception:
+        errs += 1
+    time.sleep(max(0, 1 - (time.monotonic() - t)))
+print(json.dumps({{"lat": lat, "errs": errs}}))
+"""
+
+
+def _p99(values):
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(len(ordered) * 0.99))]
+
+
+async def test_gateway_resource_gate(env):
+    """§4.7: at the 4,096-key outage load the gateway stays under 48 MB, the
+    broker relay's p99 stays under 250 ms with the proxy saturated, and every
+    answered connection is reported exactly once after the outage."""
+    from bdh_supervisor import egress as E
+
+    cfg, driver, client, T = env["cfg"], env["driver"], env["client"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    app = await _outbound(env)
+    gw_ip = T.gateway_ip(cfg, SLOT, "outbound")
+
+    def ping(seconds):
+        return RELAY_PINGER.format(url=f"http://{gw_ip}:8099/_broker/ping", seconds=seconds)
+
+    def ours():
+        posts = [p for p in _Recorder.posts[start:] if p["ok"]]
+        rows = [r for p in posts for r in p["body"].get("rows", [])
+                if r["host"] in ("one.one.one.one", "(other)") or r["host"].endswith(".m4gate.invalid")]
+        return sum(r["conns"] for r in rows) + sum((p["body"].get("spill") or {}).get("conns", 0) for p in posts)
+
+    peaks = {"keys": 0, "pending_bytes": 0, "active": 0, "rejected": 0, "relay_rejected": 0}
+    start = len(_Recorder.posts)
+    try:
+        assert await asyncio.to_thread(driver.push_slots)
+        base = json.loads(_exec_py(app, ping(10))[1])
+        await asyncio.sleep(SEAL_WAIT)  # earlier tests' rows go out before the outage
+        _Recorder.outage, _Recorder.retry_after = True, 2
+        start = len(_Recorder.posts)
+        done = threading.Event()
+
+        def watch():
+            while not done.is_set():
+                status, stats = driver._control("GET", "/stats")
+                if status == 200:
+                    for k in peaks:
+                        peaks[k] = max(peaks[k], stats.get(k, 0))
+                done.wait(1)
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        load = asyncio.to_thread(_exec_py, app, LOAD_GATE.format(gw=gw_ip, seconds=45, keys=4200))
+        pinged = asyncio.to_thread(_exec_py, app, ping(45))
+        (_, out), (_, pout) = await asyncio.gather(load, pinged)
+        seen, relay = json.loads(out), json.loads(pout)
+        await asyncio.sleep(SEAL_WAIT)  # the last rows are sealed into the outbox during the outage
+        done.set()
+        watcher.join(5)
+        gw = client.containers.get(T.GATEWAY_NAME)
+        peak = int(gw.exec_run(["python", "-c", GATEWAY_MEMORY]).output.decode().strip())
+        refused = sum(1 for p in _Recorder.posts[start:] if not p["ok"])
+        _Recorder.outage = False
+        answered = sum(n for k, n in seen.items() if k.startswith(("hold_", "name_")))
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline and ours() < answered:
+            await asyncio.sleep(2)
+        await asyncio.sleep(5)  # a duplicate delivery would land now
+        got = ours()
+        print(f"\nresource gate: memory.peak {peak / 2**20:.1f} MiB; peaks {peaks}; client {dict(seen)}; "
+              f"relay baseline p99 {_p99(base['lat'])} ms max {max(base['lat'])} ms; "
+              f"relay under load n={len(relay['lat'])} p50 {sorted(relay['lat'])[len(relay['lat']) // 2]} ms "
+              f"p99 {_p99(relay['lat'])} ms max {max(relay['lat'])} ms errs {relay['errs']}; "
+              f"refused posts {refused}; answered {answered} reported {got}")
+        assert peaks["keys"] >= E.MAX_KEYS - E.MAX_KEYS // 16, peaks  # the outage load filled the table
+        assert peaks["rejected"] > 0, peaks  # and the proxy pool really was saturated
+        assert peak < 48 * 2**20, f"gateway peak {peak / 2**20:.1f} MiB"
+        assert relay["errs"] == 0 and len(relay["lat"]) >= 30, relay
+        assert _p99(relay["lat"]) < 250, relay
+        assert not [k for k in seen if k.startswith("error_")], seen
+        assert got == answered, (got, answered)
+    finally:
+        _Recorder.outage, _Recorder.retry_after = False, 2
+        driver.stop(APP)
+
+
+PROBE_CONNECT = """
+import socket
+s = socket.create_connection(({gw!r}, 3128), timeout=5)
+s.sendall(("CONNECT %s:443 HTTP/1.1\\r\\nHost: %s:443\\r\\n\\r\\n" % ({name!r}, {name!r})).encode())
+s.settimeout(10)
+print(s.recv(200).decode("latin-1"))
+"""
+
+
+async def test_a_none_app_cannot_make_the_gateway_resolve(env):
+    """A ``network: none`` app asking the gateway for a name is refused before
+    any lookup: the sniffer sees no query for it on any interface, while the
+    gateway's own lookup of a sibling name (the control) is seen."""
+    from bdh_supervisor import dnsprobe
+
+    cfg, driver, T = env["cfg"], env["driver"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    nonce = os.urandom(6).hex()
+    name = dnsprobe.probe_name("nx", nonce)
+    app = await _outbound(env, "none")
+    sniffer = None
+    try:
+        assert await asyncio.to_thread(driver.push_slots)
+        sniffer = driver._create(T.dnsprobe_sniffer(cfg.supervisor_image, nonce, ["nx", "ok"], 60), start=True)
+        assert driver._wait_log(sniffer, '"ready"', 10), "the sniffer did not start"
+        start = len(_Recorder.posts)
+        _, out = _exec_py(app, PROBE_CONNECT.format(gw=T.gateway_ip(cfg, SLOT, "none"), name=name))
+        assert out.startswith("HTTP/1.1 403"), out
+        assert name not in out, out
+        control = driver._exec_json(T.GATEWAY_NAME, ["python", "-m", "bdh_supervisor.dnsprobe", "ask",
+                                                     "--nonce", nonce, "--tag", "ok", "--no-embedded"])
+        time.sleep(1)
+        driver.api.kill(sniffer, signal="SIGTERM")
+        code = driver.api.wait(sniffer, timeout=10).get("StatusCode")
+        lines = driver._json_lines(driver.api.logs(sniffer, stdout=True).decode("utf-8", "replace"))
+        hits = next((line["hits"] for line in lines if "hits" in line), None)
+        print(f"\nnone-app probe: sniffer exit {code} hits {hits}; gateway control {control}")
+        assert code == 0 and hits is not None, (code, lines)
+        assert hits.get("ok"), f"the control lookup was not seen, so the sniffer proves nothing: {hits}"
+        assert not hits.get("nx") and not hits.get("other"), f"a none app made the gateway resolve: {hits}"
+        deadline = time.monotonic() + 150
+        while time.monotonic() < deadline and not _delivered(name, start):
+            await asyncio.sleep(2)
+        rows = _delivered(name, start)
+        assert rows and all((r["app"], r["outcome"], r["addrs"]) == (APP, "refused_none", []) for r in rows), rows
+    finally:
+        if sniffer:
+            driver._remove_container(sniffer)
         driver.stop(APP)
 
 
