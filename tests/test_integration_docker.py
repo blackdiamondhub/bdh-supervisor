@@ -144,6 +144,11 @@ def env(tmp_path_factory):
         broker.shutdown()
         probe.shutdown()
         _teardown(cfg, driver, client)
+        # Every report this gateway sent, as sent: the hub's contract test
+        # (BlackDiamondHub egress/tests) replays them against its ingest.
+        dump = os.environ.get("BDH_TEST_POSTS_DUMP", "dist/egress_posts.json")
+        if dump:
+            Path(dump).write_text(json.dumps([p["body"] for p in _Recorder.posts]))
 
 
 def _teardown(cfg, driver, client):
@@ -1708,10 +1713,16 @@ async def stall(until):
         await w.drain()
         await asyncio.wait_for(r.read(1), 20)
         seen["stalled"] += 1
-        await asyncio.sleep(max(0, until - time.monotonic()))  # never read again
+        held[0] += 1
+        seen["stalled_at_once"] = max(seen["stalled_at_once"], held[0])
+        try:
+            await asyncio.sleep(max(0, until - time.monotonic()))  # never read again
+        finally:
+            held[0] -= 1
     except Exception as e:
         seen["tls_" + type(e).__name__] += 1
     w.close()
+held = [0]
 async def main():
     until = time.monotonic() + {seconds}
     await asyncio.gather(*(stall(until) for _ in range({holders})))
@@ -1816,7 +1827,12 @@ async def test_gateway_pool_and_slow_peers(env):
         # Slow ClientHellos: the SNI wait gives up; the tunnels were counted.
         assert hello["seen"]["dribbled"] > 0 and unknown_sni > 0
         # Stalled readers: backpressure, so far less than was asked for crossed the gateway.
-        assert stalled["seen"]["stalled"] >= 50, stalled["seen"]
+        # The whole pool stalled at once: every app's share held a stalled tunnel
+        # at the same moment, and the gateway saw all MAX_PROXY active together.
+        assert stalled["seen"]["stalled"] == G.MAX_PROXY, stalled["seen"]
+        # (Counter.update sums each app's own maximum: 128 + 128.)
+        assert stalled["seen"]["stalled_at_once"] == 2 * G.APP_MAX_PROXY == G.MAX_PROXY, stalled["seen"]
+        assert stalled["active"] == G.MAX_PROXY, stalled["active"]
         assert sum(stalled_down) < 0.5 * stalled["seen"]["stalled"] * 1_000_000, sum(stalled_down)
         for name, ph in phases.items():
             assert max(ph["mem"]) < 48 * 2**20, (name, max(ph["mem"]))
