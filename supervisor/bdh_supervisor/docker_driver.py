@@ -47,13 +47,18 @@ GATEWAY_ATTACH_TRIES = 3
 # Longer than the gateway's own close grace + flush budget (1 + 3 s).
 GATEWAY_STOP_TIMEOUT = 10
 # Retry a failed gateway pull, or a candidate that never answered, after 1, 2,
-# 5, 15, then every 60 min. Those keep the running gateway untouched. A swap
-# that fell back to the previous image is never retried on a timer (each try
-# stops the running gateway): only when the gateway image or the app networks
-# change, on POST /gateway/retry, or at the next supervisor start.
+# 5, 15, then every 60 min. Those keep the running gateway untouched, and the
+# deadline is checked at the point of retry (under the gateway lock), so the
+# hourly prepare() doesn't retry early either. A swap that fell back to the
+# previous image, once that image is confirmed serving at .254, is held: never
+# retried on a timer (each try stops the running gateway), only when the
+# gateway image or the app networks change, or on POST /gateway/retry. The hold
+# is kept in the state dir, so a supervisor restart doesn't release it. A
+# failed recovery with nothing confirmed serving keeps the timed backoff.
 GATEWAY_BACKOFF = (60, 120, 300, 900, 3600)
 # While a fallback is held, how often gateway_tick() lists the app networks to see a change.
 GATEWAY_HOLD_CHECK = 60
+HOLD_FILE = "gateway.hold"
 # The gateway's own credential for gateway.egress_report (never logged or returned).
 TOKEN_FILE = "gateway.token"  # noqa: S105 - a file name; {"token", "epoch"}
 RECOVER_READY_TIMEOUT = 5
@@ -110,12 +115,16 @@ class DockerDriver(RuntimeDriver):
         self._gw_lock = threading.RLock()
         self._gw_health = {"state": "unknown", "detail": "", "ref": cfg.gateway_ref}
         self._gw_failures, self._gw_retry_at = 0, 0.0
-        self._gw_held = None        # _hold_key() when a swap fell back; None otherwise
-        self._gw_hold_checked = 0.0  # clock() of the last _hold_key() read in gateway_tick()
+        # {"ref", "nets", "detail"} while a confirmed fallback is held (persisted); None otherwise
+        self._gw_held = self._load_hold()
+        self._gw_hold_checked = 0.0  # clock() of the last network read for the hold in gateway_tick()
         self._mac_noted = set()     # (network, MAC) pairs already logged as not the requested MAC
         self._token_override = None
         self._slot_cache = {}
         self._slots_pushed_at = None
+        if self._gw_held is not None:
+            self._gw_health = {"state": "degraded", "detail": self._gw_held.get("detail", ""),
+                               "ref": cfg.gateway_ref, "retry": "on_change"}
         self._dns_health = {"state": "unknown", "checked": None}
         self._dns_due = 0.0
         self._dns_thread = None
@@ -209,22 +218,24 @@ class DockerDriver(RuntimeDriver):
         return dict(self._gw_health)
 
     def gateway_tick(self):
-        """Retry a failed gateway update once its backoff has passed; re-push
-        the slot map every SLOT_HEAL_INTERVAL; start the DNS check when due."""
-        due = bool(self._gw_retry_at) and self.clock() >= self._gw_retry_at
-        if self._gw_held is not None:
-            due = False
-            if self.clock() - self._gw_hold_checked >= GATEWAY_HOLD_CHECK:
-                self._gw_hold_checked = self.clock()
+        """Retry a failed gateway update once its backoff has passed (or a held
+        one once what it waits on changed); re-push the slot map every
+        SLOT_HEAL_INTERVAL; start the DNS check when due. Eligibility is decided
+        under the gateway lock, so a manual retry can't be overtaken by a tick
+        that decided before it."""
+        with self._gw_lock:
+            if self._gw_held is not None:
+                due = False
+                if self.clock() - self._gw_hold_checked >= GATEWAY_HOLD_CHECK:
+                    self._gw_hold_checked = self.clock()
+                    due = self._hold_changed()
+            else:
+                due = bool(self._gw_retry_at) and self.clock() >= self._gw_retry_at
+            if due:
                 try:
-                    due = self._hold_key() != self._gw_held
-                except (APIError, DockerException, OSError):
-                    pass
-        if due:
-            try:
-                self._ensure_gateway()
-            except DriverError as exc:
-                log.warning("gateway retry failed: %s", exc)
+                    self._ensure_gateway()
+                except DriverError as exc:
+                    log.warning("gateway retry failed: %s", exc)
         if self._slots_pushed_at is None or self.clock() - self._slots_pushed_at >= SLOT_HEAL_INTERVAL:
             self.push_slots()
         self._maybe_dns_check()
@@ -234,38 +245,97 @@ class DockerDriver(RuntimeDriver):
         self._gw_health = {"state": state, "detail": detail, "ref": self.cfg.gateway_ref, **extra}
         if state == "ok":
             self._gw_failures, self._gw_retry_at = 0, 0.0
-            self._gw_held = None
+            self._set_hold(None)
 
-    def _hold_key(self):
-        """What a held fallback waits on: the gateway image and the app networks
-        (by name and Docker ID, so a recreated network counts as a change)."""
+    # -- the hold ------------------------------------------------------------------
+
+    def _hold_nets(self):
+        """The app networks by name and Docker ID (a recreated network is a change)."""
         nets = self.client.networks.list(filters={"label": [f"{T.MANAGED}=1", "bdh.role=network"]})
-        return (self.cfg.gateway_ref, tuple(sorted((n.name, n.id) for n in nets)))
+        return sorted([n.name, n.id] for n in nets)
+
+    def _load_hold(self):
+        try:
+            hold = json.loads(self._state_path(HOLD_FILE).read_text())
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
+            # Unreadable: treat as held on the current image with the networks unknown.
+            log.warning("gateway: the hold record is unreadable (%s); keeping the hold", type(exc).__name__)
+            return {"ref": self.cfg.gateway_ref, "nets": None, "detail": "held (record unreadable)"}
+        if not isinstance(hold, dict) or not isinstance(hold.get("ref"), str):
+            return {"ref": self.cfg.gateway_ref, "nets": None, "detail": "held (record unreadable)"}
+        nets = hold.get("nets")
+        if nets is not None and not (isinstance(nets, list)
+                                     and all(isinstance(n, list) and len(n) == 2 for n in nets)):
+            nets = None
+        return {"ref": hold["ref"], "nets": nets, "detail": str(hold.get("detail", ""))}
+
+    def _set_hold(self, hold):
+        if hold is None and self._gw_held is None:
+            return
+        self._gw_held = hold
+        path = self._state_path(HOLD_FILE)
+        try:
+            if hold is None:
+                path.unlink(missing_ok=True)
+            else:
+                _atomic_write(path, json.dumps(hold), 0o644)
+        except OSError as exc:
+            log.warning("gateway: cannot record the hold (%s); it lasts until the next restart",
+                        type(exc).__name__)
+
+    def _hold_changed(self):
+        """Has what a held fallback waits on changed: the gateway image, or the
+        app networks? A network list that can't be read is unknown, not a change;
+        a hold recorded without one takes the first list it can read as its own."""
+        held = self._gw_held
+        if held["ref"] != self.cfg.gateway_ref:
+            return True
+        try:
+            nets = self._hold_nets()
+        except (APIError, DockerException, OSError) as exc:
+            log.info("gateway: cannot list the app networks (%s); the hold stays", type(exc).__name__)
+            return False
+        if held["nets"] is None:
+            self._set_hold({**held, "nets": nets})
+            return False
+        return nets != held["nets"]
+
+    def _serving_on_committed_token(self):
+        """The gateway is running and labelled with the committed token's verifier."""
+        attrs = self._gateway_attrs()
+        if not (attrs and (attrs.get("State") or {}).get("Running")):
+            return False
+        token = self.gateway_token()
+        verifier = ((attrs.get("Config") or {}).get("Labels") or {}).get(T.TOKEN_VERIFIER_LABEL, "")
+        return not token or verifier == T.token_verifier(token)
 
     def _gw_hold(self, state, detail):
-        """A swap fell back to the previous image: no timed retry (each one stops
-        the running gateway). Retried when _hold_key() changes, on retry_gateway()
-        or at the next supervisor start."""
+        """A swap fell back to the previous image, confirmed serving at .254: no
+        timed retry (each one stops the running gateway). Retried when the
+        gateway image or the app networks change, or on retry_gateway()."""
         self._gw_failures += 1
         self._gw_retry_at = 0.0
         self._gw_hold_checked = self.clock()
         try:
-            self._gw_held = self._hold_key()
+            nets = self._hold_nets()
         except (APIError, DockerException, OSError) as exc:
-            # Can't read the networks now: hold on the image alone; any network read later differs.
-            log.warning("gateway: cannot list the app networks (%s)", type(exc).__name__)
-            self._gw_held = (self.cfg.gateway_ref, None)
+            log.warning("gateway: cannot list the app networks (%s); the hold records them later",
+                        type(exc).__name__)
+            nets = None
+        self._set_hold({"ref": self.cfg.gateway_ref, "nets": nets, "detail": detail})
         self._gw_set(state, detail, retry="on_change")
         log.warning("gateway %s: %s (retried when the gateway image or the app networks change, "
-                    "on POST /gateway/retry, or at the next supervisor start)", state, detail)
+                    "or on POST /gateway/retry)", state, detail)
 
     def retry_gateway(self):
         """The manual trigger: retry a held (or backing-off) gateway update now."""
         with self._gw_lock:
-            self._gw_held = None
+            self._set_hold(None)
             self._gw_retry_at = 0.0
             try:
-                self._ensure_gateway()
+                self._ensure_gateway(force=True)
             except DriverError as exc:
                 log.warning("gateway retry failed: %s", exc)
             return self.gateway_health()
@@ -289,23 +359,36 @@ class DockerDriver(RuntimeDriver):
         stamp = ((attrs.get("Config") or {}).get("Labels") or {}).get(T.SPEC_LABEL)
         return bool(image_id) and attrs.get("Image") == image_id and stamp in self._stamps(spec)
 
-    def _ensure_gateway(self):
+    def _ensure_gateway(self, force=False):
         """Bring the gateway to the current image, spec and token. True when
-        the result was verified (answering at .254, attached everywhere)."""
+        the result was verified (answering at .254, attached everywhere).
+
+        Unless ``force`` (the manual retry, a credential restore, an app start
+        with no gateway running) or a rotation, a held fallback or a backoff
+        deadline that hasn't passed only re-attaches the running gateway. Both
+        give way when the gateway isn't running on the committed token: that is
+        a repair, not a retry."""
         with self._gw_lock:
             if self._token_override is None:
                 self._recover_token()
-            if self._gw_held is not None and self._token_override is None:
-                try:
-                    unchanged = self._hold_key() == self._gw_held
-                except (APIError, DockerException, OSError):
-                    unchanged = True
-                if unchanged:
-                    # A held fallback: the hourly prepare() mustn't stop the running gateway again.
-                    self._attach("held")
-                    return False
-                log.info("gateway: the gateway image or the app networks changed; retrying the update")
-                self._gw_held = None
+            if not force and self._token_override is None:
+                serving = self._serving_on_committed_token()
+                if self._gw_held is not None:
+                    if serving and not self._hold_changed():
+                        # A held fallback: the hourly prepare() mustn't stop the running gateway again.
+                        self._attach("held")
+                        return False
+                    log.info("gateway: %s; retrying the update", "the gateway image or the app networks changed"
+                             if serving else "the held gateway isn't running on the committed token")
+                    self._set_hold(None)
+                elif self._gw_retry_at and self.clock() < self._gw_retry_at:
+                    if serving:
+                        self._attach("backing off")
+                        return False
+                    attrs = self._gateway_attrs()
+                    if not (attrs and (attrs.get("State") or {}).get("Running")):
+                        return False   # nothing running: the timed retry (or an app start) brings it up
+                    log.info("gateway: not running on the committed token; repairing before the backoff ends")
             ref = self.cfg.gateway_ref
             current = self._gateway_attrs()
             running = bool(current and (current.get("State") or {}).get("Running"))
@@ -415,16 +498,24 @@ class DockerDriver(RuntimeDriver):
             self.push_slots()
             return True
         prev = self._load_prev()
+        home = spec["ipv4_address"]
         if prev and prev != image_id:
             log.error("gateway: falling back to the previous image %s", prev[:19])
+            created = True
             try:
                 self._create(dict(spec, image=prev), start=True)
             except (APIError, NotFound, DockerException) as exc:
                 log.error("gateway: fallback create failed: %s", exc)
+                created = False
             self._attach("after fallback")
-            self._gw_hold("degraded", "the new gateway could not be attached; running the previous one")
+            if created and self._ready(home, GATEWAY_READY_TIMEOUT):
+                self._gw_hold("degraded", "the new gateway could not be attached; running the previous one")
+                return False
+            self._gw_backoff("down", "neither the new gateway nor the previous one answers")
             return False
-        self._gw_hold("degraded", "the gateway could not be attached")
+        # No previous image to fall back to: nothing is confirmed serving as a
+        # fallback, so keep a timed recovery path rather than a hold.
+        self._gw_backoff("degraded" if self._ready(home, 5) else "down", "the gateway could not be attached")
         return False
 
     def _missing_attachments(self):
@@ -674,7 +765,9 @@ class DockerDriver(RuntimeDriver):
             self._drop_next()
             log.warning("gateway: token rotation did not verify; going back to the current token")
             try:
-                self._ensure_gateway()
+                # Forced: a hold or backoff set by the failed swap must not keep the
+                # gateway (possibly a fallback created with the new token) off the committed one.
+                self._ensure_gateway(force=True)
             except DriverError as exc:
                 log.warning("gateway: restoring the current token failed: %s", exc)
             raise DriverError("the gateway could not be moved to a new token; it keeps the old one")
@@ -719,8 +812,11 @@ class DockerDriver(RuntimeDriver):
                 continue
             mac = macs.get(net.id)
             cached = self._slot_cache.get(ip)
-            if (cached and cached["app"] == app_id and cached["install"] == net.id[:16]
-                    and (mac is None or cached["mac"] == mac)):
+            if cached and cached["app"] == app_id and cached["install"] == net.id[:16]:
+                # Same app on the same network: the build it was made for still holds;
+                # only the interface MAC may have changed (Docker's own, or a reconnect).
+                if mac and cached["mac"] != mac:
+                    cached = self._slot_cache[ip] = {**cached, "mac": mac}
                 slots[ip] = cached
                 continue
             version, image = "", ""
@@ -773,7 +869,7 @@ class DockerDriver(RuntimeDriver):
                         _atomic_write(self._state_path(MAPGEN_FILE), str(reply["gen"]), 0o644)
                         continue
                     break
-            except (APIError, OSError) as exc:
+            except (APIError, DockerException, OSError) as exc:
                 status = None
                 log.warning("gateway: slot map not built: %s", type(exc).__name__)
             self._slots_pushed_at = self.clock()
@@ -1185,17 +1281,22 @@ class DockerDriver(RuntimeDriver):
         net_spec = T.network_spec(self.cfg, plan)
         if net_spec:
             gw_ip = T.gateway_ip(self.cfg, plan.slot, plan.network)
-            # A new revision gets a new network (and so a new gateway interface and
-            # MAC): the previous revision's slot entry can't apply to it, even if
-            # the map push below fails or an older push lands late.
-            net = self._ensure_network(net_spec, {GATEWAY_IP_LABEL: gw_ip, REVISION_LABEL: revision(plan.image)})
-            self._ensure_gateway_running()
-            self._connect_gateway(net, gw_ip, gateway_mac(net.id))
-            # Before the app starts, so its first connection is attributed (best effort:
-            # a failed push never blocks the app; its rows are "(unmapped)" until the heal).
-            self._slot_cache[gw_ip] = self._slot_entry(plan.app_id, net.id, plan.version, plan.image,
-                                                       mac=self._attached_macs().get(net.id))
-            self.push_slots()
+            # Under the gateway lock: an app network never appears or goes while the
+            # gateway is being verified, swapped or held on a recorded network set.
+            with self._gw_lock:
+                # A new revision gets a new network (and so a new gateway interface):
+                # the previous revision's slot entry can't apply to it where Docker
+                # honours the requested MAC, even if the push below fails.
+                net = self._ensure_network(net_spec, {GATEWAY_IP_LABEL: gw_ip,
+                                                      REVISION_LABEL: revision(plan.image)})
+                self._ensure_gateway_running()
+                self._connect_gateway(net, gw_ip, gateway_mac(net.id))
+                # Before the app starts, so its first connection is attributed. The
+                # interface's real MAC is read inside push_slots(), whose failures
+                # only log: a failed lookup or push never blocks the app (its rows
+                # are "(unmapped)" until the heal).
+                self._slot_cache[gw_ip] = self._slot_entry(plan.app_id, net.id, plan.version, plan.image)
+                self.push_slots()
         else:
             self._remove_network(plan.app_id)
         for spec in companions:
@@ -1206,7 +1307,8 @@ class DockerDriver(RuntimeDriver):
         attrs = self._gateway_attrs()
         if attrs and (attrs.get("State") or {}).get("Running"):
             return
-        self._ensure_gateway()
+        # An app is starting and nothing serves its network: not a retry, so no backoff applies.
+        self._ensure_gateway(force=True)
 
     def _app_containers(self, app_id):
         return self.client.containers.list(all=True, filters={"label": [f"{T.MANAGED}=1", f"bdh.app={app_id}"]})
@@ -1225,6 +1327,10 @@ class DockerDriver(RuntimeDriver):
                 pass
 
     def _remove_network(self, app_id):
+        with self._gw_lock:   # never while the gateway is being verified (see start())
+            self._remove_network_locked(app_id)
+
+    def _remove_network_locked(self, app_id):
         try:
             net = self.client.networks.get(T.app_network(app_id))
         except NotFound:

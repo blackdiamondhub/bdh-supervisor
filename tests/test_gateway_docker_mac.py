@@ -50,6 +50,10 @@ class FakeNet:
         self.attrs = {**self.attrs, "Containers": {
             k: v for k, v in self.attrs["Containers"].items() if k != cid}}
 
+    def remove(self):
+        self.dk.events.append(("net_remove", self.name))
+        self.dk.nets.pop(self.name, None)
+
 
 class MacDocker(Docker):
     """Docker's networks too: the driver's own attach/check code runs."""
@@ -222,10 +226,14 @@ def test_a_new_image_swaps_on_docker_that_picks_its_own_mac(cfg):
 def test_the_slot_cache_follows_a_changed_interface_mac(cfg):
     d, dk, _ = _hub(cfg)
     d._ensure_gateway()
+    img = "ghcr.io/blackdiamondhub/bdh-app-weather@sha256:" + "c" * 64
+    d._slot_cache["10.213.3.254"] = d._slot_entry("weather", "a" * 64, "1.2.0", img)
     gw = dk.containers[T.GATEWAY_NAME]["Id"]
     dk.nets["bdh-app-weather"].attrs["Containers"][gw]["MacAddress"] = "02:00:00:00:00:01"
     d.push_slots()
-    assert dk.pushed_slots()["10.213.3.254"]["mac"] == "02:00:00:00:00:01"
+    entry = dk.pushed_slots()["10.213.3.254"]
+    assert entry["mac"] == "02:00:00:00:00:01"
+    assert (entry["version"], entry["digest"]) == ("1.2.0", "sha256:" + "c" * 64)
 
 
 # -- a fallback is held, not retried on a timer ----------------------------------
@@ -280,7 +288,7 @@ def test_a_held_fallback_retries_on_the_manual_trigger(cfg):
 def test_a_held_fallback_retries_for_a_new_gateway_image(cfg):
     new, dk, clock = _held(cfg)
     dk.refuse_nets.clear()
-    new._gw_held = ("ghcr.io/blackdiamondhub/bdh-gateway@sha256:" + "0" * 64, new._gw_held[1])
+    new._set_hold({**new._gw_held, "ref": "ghcr.io/blackdiamondhub/bdh-gateway@sha256:" + "0" * 64})
     clock.t += GATEWAY_HOLD_CHECK
     assert new.gateway_tick()["state"] == "ok"
 
@@ -288,8 +296,8 @@ def test_a_held_fallback_retries_for_a_new_gateway_image(cfg):
 def test_a_held_fallback_lists_the_networks_at_most_once_a_minute(cfg):
     new, dk, clock = _held(cfg)
     calls = []
-    real = new._hold_key
-    new._hold_key = lambda: calls.append(clock.t) or real()
+    real = new._hold_nets
+    new._hold_nets = lambda: calls.append(clock.t) or real()
     for _ in range(120):                    # ten minutes of 5 s ticks
         clock.t += 5
         new.gateway_tick()
