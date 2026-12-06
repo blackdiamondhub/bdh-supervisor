@@ -535,11 +535,15 @@ class Flow:
 # -- sealing and delivery ----------------------------------------------------------
 
 class Chunk:
-    __slots__ = ("seq", "body", "sealed_at", "rows", "conns", "first", "last")
+    """A sealed report. ``carried`` is the ``lost`` list it took from the
+    reporter (the first chunk of a seal only): if this chunk is dropped too,
+    those entries go back, so a second drop never erases the first one."""
+    __slots__ = ("seq", "body", "sealed_at", "rows", "conns", "first", "last", "carried")
 
-    def __init__(self, seq, body, sealed_at, rows, conns, first, last):
+    def __init__(self, seq, body, sealed_at, rows, conns, first, last, carried=()):
         self.seq, self.body, self.sealed_at = seq, body, sealed_at
         self.rows, self.conns, self.first, self.last = rows, conns, first, last
+        self.carried = tuple(carried)
 
 
 def _dumps(obj):
@@ -596,8 +600,14 @@ class Reporter:
         return self.clock() < self.paused_until
 
     def _record_lost(self, chunk):
+        """A dropped chunk: first the entries it carried (they were never
+        delivered either), then its own rows."""
         self.lost_total += 1
-        entry = {"from": chunk.first, "to": chunk.last, "rows": chunk.rows, "conns": chunk.conns}
+        for entry in chunk.carried:
+            self._add_lost(dict(entry))
+        self._add_lost({"from": chunk.first, "to": chunk.last, "rows": chunk.rows, "conns": chunk.conns})
+
+    def _add_lost(self, entry):
         if len(self.lost) >= MAX_LOST:  # merge into the last entry
             last = self.lost[-1]
             entry = {"from": min(last["from"], entry["from"]), "to": max(last["to"], entry["to"]),
@@ -696,12 +706,15 @@ class Reporter:
                 del held[:n]
                 rec.commit([r for _, r in batch])
                 self.seq += 1
+                carried = ()
                 if first:
-                    self.lost = []
+                    carried, self.lost = self.lost, []
                 rows = [r for _, r in batch]
-                self.outbox.append(Chunk(self.seq, body, now, len(rows), sum(r["conns"] for r in rows),
+                # The first chunk also carries the spill: if it is dropped, those connections are lost too.
+                conns = sum(r["conns"] for r in rows) + (spill.get("conns", 0) if first else 0)
+                self.outbox.append(Chunk(self.seq, body, now, len(rows), conns,
                                          min([r["first"] for r in rows] or [int(now)]),
-                                         max([r["last"] for r in rows] or [int(now)])))
+                                         max([r["last"] for r in rows] or [int(now)]), carried))
                 room -= len(body)
                 made += 1
                 self._made = made

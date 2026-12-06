@@ -554,6 +554,60 @@ def test_lost_entries_are_bounded():
     assert len(rep.lost) == E.MAX_LOST and rep.lost[-1]["rows"] == 11 and rep.lost_total == E.MAX_LOST + 10
 
 
+
+def test_a_dropped_chunk_gives_back_the_lost_entries_it_carried():
+    """Two drops in a row (found in the builder rehearsal: the hub answered
+    422 twice). The second chunk carried the first one's ``lost`` entry; when
+    it is dropped too, that entry must come back, not vanish."""
+    clock, hub = Clock(), Hub(422, 422)
+    rec, rep = _reporter(hub, clock)
+    rec.event(IDENT, "connect", "example.com", 443, N.NONE, "unresolved")
+    rep.seal()
+    first = int(clock.t)
+    assert run(rep.deliver_once()) == 0 and rep.dropped == 1
+    clock.t += 60
+    rep.seal(force=True)  # a heartbeat, carrying the first entry
+    assert rep.outbox[0].carried and not rep.lost
+    assert run(rep.deliver_once()) == 0 and rep.dropped == 2
+    clock.t += 60
+    rep.seal(force=True)
+    run(rep.deliver_once())
+    (env,) = hub.acked
+    assert env["lost"] == [{"from": first, "to": first, "rows": 1, "conns": 1},
+                           {"from": first + 60, "to": first + 60, "rows": 0, "conns": 0}]
+    assert rep.lost == [] and rep.lost_total == 2
+
+
+def test_carried_entries_given_back_stay_bounded():
+    clock, hub = Clock(), Hub()
+    rec, rep = _reporter(hub, clock)
+    carried = [{"from": i, "to": i + 1, "rows": 1, "conns": 2} for i in range(E.MAX_LOST)]
+    rep._record_lost(E.Chunk(1, b"", 0, 3, 4, 100, 101, carried))
+    assert len(rep.lost) == E.MAX_LOST
+    assert sum(e["rows"] for e in rep.lost) == E.MAX_LOST + 3
+    assert sum(e["conns"] for e in rep.lost) == 2 * E.MAX_LOST + 4
+    assert rep.lost_total == 1  # one chunk dropped
+
+
+def test_a_dropped_first_chunk_counts_its_spill_as_lost():
+    clock, hub = Clock(), Hub(422)
+    rec = E.Recorder(clock, max_keys=4)
+    rep = E.Reporter(rec, hub, rev="r1", clock=clock, boot="b" * 32)
+    total = 0
+    for app in range(6):
+        ident = (f"app{app}", "0123456789abcdef", "1.0.0", "")
+        for i in range(3):
+            rec.flow(ident, "connect", f"h{i}.example.com", 443, "1.2.3.4", sni=N.NONE).add(up=1, down=1)
+            total += 1
+    assert rec.spill["conns"] > 0
+    rep.seal()
+    assert sum(c.conns for c in rep.outbox) == total  # rows plus spill
+    while rep.outbox:
+        run(rep.deliver_once())
+        hub.script.append(422)
+    assert sum(e["conns"] for e in rep.lost) == total
+
+
 def test_heartbeat_only_every_five_minutes():
     clock, hub = Clock(), Hub()
     rec, rep = _reporter(hub, clock)
