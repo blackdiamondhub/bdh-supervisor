@@ -1,5 +1,6 @@
 """App state and lifecycle: installs/upgrades, rollback, starts, idle stops, crash backoff."""
 import asyncio
+import collections
 import concurrent.futures
 import contextvars
 import functools
@@ -53,9 +54,13 @@ REBUILD_DEFAULTS = {"auto_update": True, "pinned": False, "rebuild_available": N
                     "rebuild_blocked": "", "rebuild_target": None, "rebuild_failed": None,
                     "last_catalog_poll": None, "generation": None, "hub_builds": False}
 # Docker inspections (an app's state, whether it has containers) run on their own small pool, apart
-# from the threads stop, update and uninstall use, so stalled ones can never starve those. A dispatch
-# that finds the pool full fails fast (503 app_state_unknown) instead of queueing behind them.
+# from the threads stop, update and uninstall use, so stalled ones can never starve those. A caller
+# that finds every thread busy waits at most INSPECT_SLOT_WAIT for one to free (healthy inspections take
+# milliseconds, so a burst of concurrent readers and installs just takes turns); if none does, the pool
+# is backed up (stalled Docker) and it fails fast (503 app_state_unknown) instead of queueing behind them.
 INSPECT_WORKERS = 2
+INSPECT_SLOT_WAIT = 1.0
+INSPECT_SLOT_POLL = 0.005
 # The longest the reconcile loop waits for an inspection (it holds the app's lock meanwhile).
 INSPECT_TIMEOUT = 10.0
 # The longest a settled status read (Manager.status) waits for the app's running operation to finish.
@@ -264,6 +269,7 @@ class Manager:
         self._inspect_pool = concurrent.futures.ThreadPoolExecutor(INSPECT_WORKERS, "bdh-inspect")
         self._inspect_guard = threading.Lock()
         self._inspecting = 0  # inspections submitted and not finished (queued or running in a thread)
+        self._inspect_waiters = collections.deque()  # fail-fast callers waiting for a thread, oldest first
 
         # What the nightly windows did (#81), kept across container replacements.
         self.history = H.RebuildLog(cfg.state_dir, self.window_label())
@@ -275,18 +281,56 @@ class Manager:
         with self._inspect_guard:
             return self._inspecting >= INSPECT_WORKERS
 
-    async def _inspect(self, app_id, fn, *args, timeout=INSPECT_TIMEOUT, fail_fast=True):
+    async def _inspect(self, app_id, fn, *args, timeout=INSPECT_TIMEOUT, fail_fast=True, slot_wait=None):
         """Run read-only driver call ``fn(*args)`` on the inspection pool.
 
-        Every caller fails fast by default: :class:`StateUnknown` at once when every inspection thread
-        is busy (nothing queues behind stalled ones; the API answers 503 ``app_state_unknown``).
-        ``timeout``: stop waiting after that long (``TimeoutError``); the thread finishes on its own and
-        its answer is dropped. Counted until the thread is done, not until the waiter gives up, so
-        stalled inspections keep the pool full. (``fail_fast=False`` / ``timeout=None`` exist for tests.)"""
-        with self._inspect_guard:
-            if fail_fast and self._inspecting >= INSPECT_WORKERS:
-                raise StateUnknown(app_id, "Docker inspections are backed up")
-            self._inspecting += 1
+        Every caller fails fast by default: with every inspection thread busy it waits for one to free,
+        at most :data:`INSPECT_SLOT_WAIT` (and never past ``timeout``), then raises :class:`StateUnknown`
+        (the API answers 503 ``app_state_unknown``). Nothing queues behind stalled inspections; busy but
+        healthy ones (concurrent readers, installs) only make it take its turn.
+        ``timeout``: the whole call's bound, the wait for a thread included (``TimeoutError``); the thread
+        finishes on its own and its answer is dropped. Counted until the thread is done, not until the
+        waiter gives up, so stalled inspections keep the pool full. ``slot_wait``: the longest to wait for a
+        thread (default :data:`INSPECT_SLOT_WAIT`; 0 for a caller with nothing to wait for, such as the
+        reconcile loop, which tries again on its next pass). (``fail_fast=False`` / ``timeout=None``
+        exist for tests.)"""
+        start = time.monotonic()
+        if fail_fast:
+            wait = INSPECT_SLOT_WAIT if slot_wait is None else slot_wait
+            until = start + (wait if timeout is None else min(wait, timeout))
+            me = object()
+            queued = False
+            try:
+                while True:
+                    with self._inspect_guard:
+                        # A waiter past its deadline never takes a thread, even one that freed just now:
+                        # the deadline is checked before any queued grant (only a first try, which
+                        # waited for nothing, may take a free thread at its deadline: slot_wait=0).
+                        now = time.monotonic()
+                        if queued and now >= until:
+                            raise StateUnknown(app_id, "Docker inspections are backed up")
+                        # First come, first served: a free thread goes to the longest waiter.
+                        if self._inspecting < INSPECT_WORKERS and (not self._inspect_waiters
+                                                                    or self._inspect_waiters[0] is me):
+                            if queued:
+                                self._inspect_waiters.popleft()
+                                queued = False
+                            self._inspecting += 1
+                            break
+                        if not queued:
+                            self._inspect_waiters.append(me)
+                            queued = True
+                    left = until - time.monotonic()
+                    if left <= 0:
+                        raise StateUnknown(app_id, "Docker inspections are backed up")
+                    await asyncio.sleep(min(INSPECT_SLOT_POLL, left))
+            finally:
+                if queued:
+                    with self._inspect_guard:
+                        self._inspect_waiters.remove(me)
+        else:
+            with self._inspect_guard:
+                self._inspecting += 1
         try:
             fut = self._inspect_pool.submit(fn, *args)
         except RuntimeError:
@@ -302,7 +346,7 @@ class Manager:
         waiter = asyncio.wrap_future(fut)
         if timeout is None:
             return await waiter
-        return await asyncio.wait_for(waiter, timeout)
+        return await asyncio.wait_for(waiter, max(0.0, timeout - (time.monotonic() - start)))
 
     # -- persistence -----------------------------------------------------
 
@@ -1687,10 +1731,11 @@ class Manager:
                 await self._start_gated(rec, plan)
                 return
             try:
-                # Under the app's lock: bounded, and skipped while inspections are backed up, so a
-                # stalled Docker never keeps stop, update and uninstall of this app waiting.
+                # Under the app's lock: bounded, and skipped at once while every inspection thread is
+                # busy (no wait for one: the next pass tries again), so a stalled Docker never keeps
+                # stop, update and uninstall of this app waiting.
                 state = await self._inspect(app_id, self.driver.state, app_id, plan, fail_fast=True,
-                                            timeout=INSPECT_TIMEOUT)
+                                            timeout=INSPECT_TIMEOUT, slot_wait=0)
             except (StateUnknown, TimeoutError):
                 log.info("%s: Docker didn't answer; reconciled on a later pass", app_id)
                 return
