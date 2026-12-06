@@ -114,6 +114,7 @@ class FakeDriver(RuntimeDriver):
         self.pull_delay = {}
         self.pull_fail = {}
         self.snapshot_hook = None
+        self.forward_hook = None
 
     def make_volume(self, app_id, role, nonce=True, created=None, name=None):
         labels = T.labels(app_id, role, {T.VOLUME_ID_LABEL: uuid.uuid4().hex} if nonce else None)
@@ -260,6 +261,16 @@ class FakeDriver(RuntimeDriver):
     def health(self, plan, timeout=2.0):
         c = self.containers.get(plan.app_id)
         return bool(c and c["running"] and self.healthy)
+
+    def forward(self, plan, method, path, headers, body, timeout):
+        """Answers as the container running now; ``forward_hook(plan)`` runs first (tests block in it)."""
+        self.calls.append(("forward", plan.app_id, method, path, dict(headers), body))
+        if self.forward_hook:
+            self.forward_hook(plan)
+        c = self.containers.get(plan.app_id)
+        if not (c and c["running"]):
+            raise DriverError(f"{plan.app_id} unreachable")
+        return 200, "application/json", f'{{"built_from": "{c['image']}"}}'.encode()
 
     def started(self):
         return [c[1] for c in self.calls if c[0] == "start"]

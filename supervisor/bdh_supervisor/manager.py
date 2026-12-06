@@ -48,6 +48,15 @@ REBUILD_DEFAULTS = {"auto_update": True, "pinned": False, "rebuild_available": N
                     "last_catalog_poll": None}
 # A catalog read is reused across a nightly pass while it's at most this old.
 CATALOG_FRESH_S = 60
+# The longest a forwarded hub → app call (Manager.dispatch) may hold an app's lock.
+DISPATCH_MAX_TIMEOUT = 30.0
+
+
+def _digest(image):
+    """The ``sha256:`` digest of an image reference, or "" (the org part of names was renamed once)."""
+    digest = str(image or "").rsplit("@", 1)[-1]
+    return digest if digest.startswith("sha256:") and len(digest) > 7 else ""
+
 _ZONE_RE = re.compile(r"^[A-Za-z0-9_+\-]+(/[A-Za-z0-9_+\-]+)*$")
 
 
@@ -934,6 +943,34 @@ class Manager:
         return {"app_id": app_id, "running": state.running, "healthy": bool(healthy),
                 "status": state.status, "exit_code": state.exit_code, "oom_killed": state.oom_killed,
                 "failures": rec.get("failures", 0)}
+
+    async def dispatch(self, app_id, image, method, path, headers, body, timeout):
+        """Forward one hub → app call, only to the build the hub admitted (hub M2).
+
+        The hub calls an app at a fixed address per slot, so a same-version
+        rebuild (``poll_catalog``) puts a build whose provenance the hub hasn't
+        checked yet behind the same endpoint. Here the call holds the app's
+        lock, which every container change takes, from the check to the answer:
+        the build is ``image`` (by digest) and its container is the one running
+        throughout, or nothing is sent. A cancelled caller keeps the lock until
+        the request is done. ``image`` in the reply is the build that answered.
+        """
+        timeout = max(1.0, min(float(timeout), DISPATCH_MAX_TIMEOUT))
+        async with self.lock(app_id):
+            rec = self.get(app_id)
+            want = _digest(image)
+            if not want or _digest(rec.get("image")) != want or rec.get("upgrade") \
+                    or not rec.get("installed_version") or rec.get("start_pending"):
+                raise RequestError(409, "image_mismatch", f"{app_id} doesn't run the build asked for")
+            state = await asyncio.to_thread(self.driver.state, app_id)
+            if not state.running:
+                raise RequestError(409, "not_running", f"{app_id} isn't running")
+            if not rec.get("image_id") or state.image_id != rec["image_id"]:
+                raise RequestError(409, "image_mismatch", f"{app_id}'s container isn't the build asked for")
+            rec["last_activity"] = self.clock()
+            status, content_type, data = await _uncancellable(asyncio.to_thread(
+                self.driver.forward, self.plan(rec), method, path, headers, body, timeout), self)
+            return {"status": status, "content_type": content_type, "body": data, "image": rec["image"]}
 
     def _record_failure(self, rec, reason):
         rec["failures"] = rec.get("failures", 0) + 1

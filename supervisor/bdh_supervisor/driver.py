@@ -115,6 +115,12 @@ class RuntimeDriver(ABC):
     def health(self, plan, timeout=2.0):
         """True if the app answers its health check."""
 
+    @abstractmethod
+    def forward(self, plan, method, path, headers, body, timeout):
+        """One HTTP request to the app's upstream (no redirects followed):
+        ``(status, content_type, body bytes)``. Raises DriverError when no
+        answer came (unreachable, timeout) or the answer is too big."""
+
     # -- leftover data (see templates.owned_volume) ----------------------
 
     @abstractmethod

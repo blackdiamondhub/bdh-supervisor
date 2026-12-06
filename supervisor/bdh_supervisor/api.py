@@ -5,6 +5,8 @@ names apps by id and version; image, mounts, capabilities and networking come
 from the platform templates, never from the request.
 """
 import asyncio
+import base64
+import binascii
 import hmac
 import json
 import re
@@ -95,6 +97,48 @@ class WakeRequest(BaseModel):
     reason: str = Field("", max_length=MAX_REASON)
 
 
+# A path on the app itself: no scheme, host, "//", "..", whitespace or control characters.
+DISPATCH_PATH_RE = re.compile(r"^/(?!/)[A-Za-z0-9_\-./~%?=&+,:;@]{0,2047}$")
+DISPATCH_HEADER_RE = re.compile(r"^(x-bdh-[a-z0-9-]{1,40}|content-type)$")
+MAX_DISPATCH_BODY = 1 << 20
+
+
+class DispatchRequest(BaseModel):
+    """One hub → app call the supervisor forwards only to the build named (``Manager.dispatch``)."""
+    model_config = {"extra": "forbid"}
+
+    image: str = Field(min_length=8, max_length=300, description="The build (by digest) the hub admitted.")
+    method: Literal["GET", "POST"]
+    path: str
+    headers: dict[str, str] = Field(default_factory=dict, max_length=16)
+    body: str = Field("", max_length=(MAX_DISPATCH_BODY * 4) // 3 + 4, description="Base64.")
+    timeout: float = Field(15.0, ge=1.0, le=30.0)
+
+    @field_validator("path")
+    @classmethod
+    def _path(cls, v):
+        if not DISPATCH_PATH_RE.match(v) or ".." in v:
+            raise ValueError("not a path on the app")
+        return v
+
+    @field_validator("headers")
+    @classmethod
+    def _headers(cls, v):
+        out = {}
+        for name, value in v.items():
+            if not DISPATCH_HEADER_RE.match(name.lower()) or len(value) > 4096 or any(
+                    c in value for c in "\r\n\0"):
+                raise ValueError(f"header {name[:40]!r} isn't forwarded")
+            out[name.lower()] = value
+        return out
+
+    def raw_body(self):
+        try:
+            return base64.b64decode(self.body, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(422, "body isn't base64") from exc
+
+
 class DataDeleteRequest(BaseModel):
     model_config = {"extra": "forbid"}
 
@@ -168,7 +212,9 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
                 "apps": len(manager.apps),
                 # Capability flag (#505): PUT modes, auto_update, nightly rebuild window.
                 "rebuild_window": 1, "rebuild_window_hours": manager.window_label(),
-                "dns_isolation": _dns_summary(await manager.gateway_info())}
+                "dns_isolation": _dns_summary(await manager.gateway_info()),
+                # Capability flag (hub M2): POST /apps/{id}/dispatch.
+                "dispatch": 1}
 
     @app.get("/gateway")
     async def gateway():
@@ -249,6 +295,14 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
     @app.get("/apps/{app_id}/health")
     async def health(app_id: str = Depends(app_id_param)):
         return await manager.health(app_id)
+
+    @app.post("/apps/{app_id}/dispatch")
+    async def dispatch(body: DispatchRequest, app_id: str = Depends(app_id_param)):
+        """A hub → app call, forwarded only while the app runs ``body.image`` (409 otherwise:
+        ``kind`` is ``image_mismatch`` or ``not_running``; 502 when the app didn't answer)."""
+        out = await manager.dispatch(app_id, body.image, body.method, body.path, body.headers,
+                                     body.raw_body(), body.timeout)
+        return {**out, "body": base64.b64encode(out["body"]).decode()}
 
     @app.get("/apps/{app_id}/logs", response_class=PlainTextResponse)
     async def logs(app_id: str = Depends(app_id_param), lines: int = Query(200, ge=1, le=MAX_LOG_LINES)):

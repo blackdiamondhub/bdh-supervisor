@@ -1248,6 +1248,38 @@ class DockerDriver(RuntimeDriver):
         except (OSError, ValueError):
             return False
 
+    def forward(self, plan, method, path, headers, body, timeout):
+        req = urllib.request.Request(T.upstream(self.cfg, plan) + path, data=body or None,
+                                     headers=dict(headers), method=method)
+        try:
+            resp = _NO_REDIRECTS.open(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            resp = exc  # an answer all the same (4xx/5xx, or a redirect not followed)
+        except (OSError, ValueError) as exc:
+            raise DriverError(f"{plan.app_id} unreachable: {exc}") from exc
+        try:
+            data = resp.read(MAX_FORWARD_BODY + 1)
+        except OSError as exc:
+            raise DriverError(f"{plan.app_id}: no answer: {exc}") from exc
+        finally:
+            resp.close()
+        if len(data) > MAX_FORWARD_BODY:
+            raise DriverError(f"{plan.app_id}: answer over {MAX_FORWARD_BODY} bytes")
+        return resp.status, resp.headers.get("Content-Type", ""), data
+
+
+# Hub → app calls the supervisor forwards (Manager.dispatch) go only to the
+# app's own upstream: a redirect is handed back as the answer, never followed.
+MAX_FORWARD_BODY = 1 << 20
+
+
+class _Stay(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_NO_REDIRECTS = urllib.request.build_opener(_Stay)
+
 
 def check_image(app, base, hub_api):
     """Can ``app`` (``docker inspect`` of the app image) run on this supervisor?

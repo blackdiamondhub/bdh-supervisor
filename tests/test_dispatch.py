@@ -1,0 +1,308 @@
+"""Hub → app calls forwarded only to the build the hub admitted (hub M2).
+
+The hub calls an app at a fixed address per slot. A same-version rebuild swaps
+the container behind that address, so only the supervisor, which makes every
+swap under the app's lock, can promise the build that gets a call is the one
+the hub checked. These tests hold a call in flight and try to swap under it.
+"""
+import asyncio
+import base64
+import http.server
+import threading
+
+import pytest
+from fastapi.testclient import TestClient
+
+from bdh_supervisor import docker_driver
+from bdh_supervisor import templates as T
+from bdh_supervisor.api import create_app
+from bdh_supervisor.driver import DriverError
+from bdh_supervisor.manager import Manager, RequestError
+
+from .conftest import SUP_TOKEN, image_for
+from .test_manager import settle
+from .test_rebuild import NEW, OLD, night, rebuilt
+
+SIGNED = {"x-bdh-time": "1", "x-bdh-nonce": "n", "x-bdh-signature-v2": "s", "content-type": "application/json"}
+
+
+@pytest.fixture
+def manager(cfg, driver, catalog, verifier, clock):
+    return Manager(cfg, driver, catalog, verifier, clock=clock)
+
+
+def call(manager, image=OLD, path="/_bdh/appliances/decode", body=b"{}"):
+    return manager.dispatch("hello", image, "POST", path, SIGNED, body, 15)
+
+
+def built(driver, image):
+    """What the fake app answers when ``image``'s container runs."""
+    return f'{{"built_from": "{driver.image_id(image)}"}}'.encode()
+
+
+def forwards(driver):
+    return driver.named("forward")
+
+
+class Gate:
+    """Blocks the forward in its thread until released."""
+
+    def __init__(self):
+        self.entered, self.go = threading.Event(), threading.Event()
+
+    def __call__(self, plan):
+        self.entered.set()
+        assert self.go.wait(5)
+
+
+async def entered(gate):
+    for _ in range(500):
+        if gate.entered.is_set():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("the forward never started")
+
+
+# -- the build named, and only it --------------------------------------------------
+
+async def test_a_call_reaches_the_running_build_it_names(manager, driver, catalog):
+    await rebuilt(manager, catalog)
+    out = await call(manager)
+    assert out["status"] == 200 and out["image"] == OLD
+    assert out["body"] == built(driver, OLD)
+    (_, app_id, method, path, headers, body), = forwards(driver)
+    assert (app_id, method, path, body) == ("hello", "POST", "/_bdh/appliances/decode", b"{}")
+    assert headers == SIGNED
+
+
+@pytest.mark.parametrize("image", [NEW, image_for("other", "1.0.0"), "", "latest", OLD.rsplit("@", 1)[0]])
+async def test_a_call_naming_another_build_is_never_sent(manager, driver, catalog, image):
+    await rebuilt(manager, catalog)
+    with pytest.raises(RequestError) as err:
+        await call(manager, image)
+    assert (err.value.status, err.value.kind) == (409, "image_mismatch")
+    assert forwards(driver) == []
+
+
+async def test_the_same_digest_under_the_old_org_name_is_the_same_build(manager, driver, catalog):
+    await rebuilt(manager, catalog)
+    renamed = OLD.replace("blackdiamondhub/", "blackdiamondlodge/")
+    assert (await call(manager, renamed))["image"] == OLD
+
+
+async def test_a_stopped_app_is_not_woken_by_a_call(manager, driver, catalog):
+    await rebuilt(manager, catalog)
+    await manager.stop("hello")
+    with pytest.raises(RequestError) as err:
+        await call(manager)
+    assert err.value.kind == "not_running" and forwards(driver) == []
+    assert not driver.containers["hello"]["running"]
+
+
+async def test_a_container_that_isnt_the_recorded_build_gets_nothing(manager, driver, catalog):
+    """The record says OLD but the container runs something else (changed outside the supervisor)."""
+    await rebuilt(manager, catalog)
+    driver.containers["hello"]["image"] = driver.image_id(NEW)
+    with pytest.raises(RequestError) as err:
+        await call(manager)
+    assert err.value.kind == "image_mismatch" and forwards(driver) == []
+
+
+async def test_mid_upgrade_or_mid_start_nothing_is_sent(manager, driver, catalog):
+    rec = await rebuilt(manager, catalog)
+    for flag in ("upgrade", "start_pending"):
+        rec[flag] = {"stage": "pulled"} if flag == "upgrade" else True
+        with pytest.raises(RequestError):
+            await call(manager)
+        rec.pop(flag) if flag == "upgrade" else rec.update(start_pending=False)
+    assert forwards(driver) == []
+
+
+# -- a swap can't happen under a call ---------------------------------------------
+
+async def test_a_rebuild_waits_for_the_call_in_flight_and_then_the_old_build_gets_nothing(
+        manager, driver, catalog, clock):
+    """The check → send boundary: the rebuild that would swap the container is
+    held at the app's lock until the answer is in; after it, the old build's
+    name is refused."""
+    await rebuilt(manager, catalog)
+    gate = Gate()
+    driver.forward_hook = gate
+    in_flight = asyncio.create_task(call(manager))
+    await entered(gate)
+    swap = asyncio.create_task(night(manager, clock))
+    await asyncio.sleep(0.2)
+    assert [c for c in driver.named("pull") if c[2] == NEW] == [] and driver.named("stop") == []
+    gate.go.set()
+    out = await in_flight
+    assert out["image"] == OLD and out["body"] == built(driver, OLD)
+    await swap
+    await settle(manager)
+    assert manager.apps["hello"]["image"] == NEW and driver.containers["hello"]["image"] == driver.image_id(NEW)
+    driver.forward_hook = None
+    with pytest.raises(RequestError) as err:
+        await call(manager, OLD)
+    assert err.value.kind == "image_mismatch"
+    assert len(forwards(driver)) == 1
+    assert (await call(manager, NEW))["image"] == NEW
+
+
+async def test_a_stop_and_a_restart_wait_for_the_call_too(manager, driver, catalog):
+    await rebuilt(manager, catalog)
+    gate = Gate()
+    driver.forward_hook = gate
+    in_flight = asyncio.create_task(call(manager))
+    await entered(gate)
+    stop = asyncio.create_task(manager.stop("hello"))
+    restart = asyncio.create_task(manager.start("hello", wait=False))
+    await asyncio.sleep(0.2)
+    assert driver.named("stop") == [] and len(driver.started()) == 1
+    gate.go.set()
+    assert (await in_flight)["status"] == 200
+    await stop
+    await restart
+
+
+async def test_a_cancelled_call_keeps_the_lock_until_its_request_is_done(manager, driver, catalog, clock):
+    """The hub hung up: the request thread may still be sending, so no swap may start yet."""
+    await rebuilt(manager, catalog)
+    gate = Gate()
+    driver.forward_hook = gate
+    in_flight = asyncio.create_task(call(manager))
+    await entered(gate)
+    in_flight.cancel()
+    await asyncio.sleep(0.05)
+    assert manager.lock("hello").locked()
+    swap = asyncio.create_task(night(manager, clock))
+    await asyncio.sleep(0.2)
+    assert [c for c in driver.named("pull") if c[2] == NEW] == []
+    gate.go.set()
+    with pytest.raises(asyncio.CancelledError):
+        await in_flight
+    await swap
+    await settle(manager)
+    assert manager.apps["hello"]["image"] == NEW
+
+
+async def test_an_app_that_doesnt_answer_is_a_driver_error(manager, driver, catalog):
+    await rebuilt(manager, catalog)
+
+    def gone(plan):
+        driver.containers["hello"]["running"] = False
+
+    driver.forward_hook = gone
+    with pytest.raises(DriverError):
+        await call(manager)
+
+
+# -- the API -------------------------------------------------------------------------
+
+@pytest.fixture
+def client(cfg, driver, catalog, verifier):
+    app = create_app(cfg, driver, catalog, verifier, run_background=False)
+    with TestClient(app, headers={"Authorization": f"Bearer {SUP_TOKEN}"}) as c:
+        c.manager = app.state.manager
+        yield c
+
+
+def installed_via_api(client, catalog):
+    client.portal.call(rebuilt, client.manager, catalog)
+
+
+def dispatch_body(**kw):
+    base = {"image": OLD, "method": "POST", "path": "/_bdh/appliances/decode", "headers": SIGNED,
+            "body": base64.b64encode(b'{"a": 1}').decode()}
+    base.update(kw)
+    return base
+
+
+def test_the_capability_flag(client):
+    assert client.get("/healthz").json()["dispatch"] == 1
+
+
+def test_dispatch_over_the_api(client, driver, catalog):
+    installed_via_api(client, catalog)
+    r = client.post("/apps/hello/dispatch", json=dispatch_body())
+    assert r.status_code == 200, r.text
+    assert r.json()["image"] == OLD and r.json()["status"] == 200
+    assert base64.b64decode(r.json()["body"]) == built(driver, OLD)
+    assert forwards(driver)[-1][5] == b'{"a": 1}'
+    r = client.post("/apps/hello/dispatch", json=dispatch_body(image=NEW))
+    assert r.status_code == 409 and r.json()["kind"] == "image_mismatch"
+    assert client.post("/apps/nope/dispatch", json=dispatch_body()).status_code == 404
+
+
+def test_dispatch_needs_the_supervisor_token(client, catalog):
+    installed_via_api(client, catalog)
+    r = client.post("/apps/hello/dispatch", json=dispatch_body(), headers={"Authorization": "Bearer x"})
+    assert r.status_code == 401
+
+
+@pytest.mark.parametrize("bad", [
+    {"path": "//evil.example/x"}, {"path": "http://evil.example/"}, {"path": "/a/../../x"}, {"path": "x"},
+    {"path": "/a b"}, {"path": "/a\r\nHost: x"}, {"method": "DELETE"}, {"timeout": 300},
+    {"headers": {"Host": "evil.example"}}, {"headers": {"Authorization": "Bearer x"}},
+    {"headers": {"x-bdh-time": "1\r\nX: y"}}, {"body": "not base64!"}, {"image": ""}, {"extra": 1},
+])
+def test_dispatch_validation(client, driver, catalog, bad):
+    installed_via_api(client, catalog)
+    assert client.post("/apps/hello/dispatch", json=dispatch_body(**bad)).status_code == 422
+    assert forwards(driver) == []
+
+
+# -- the Docker driver's forward -----------------------------------------------------
+
+class _App(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length") or 0)
+        seen = self.rfile.read(size)
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:1/elsewhere")
+            self.end_headers()
+            return
+        out = b"x" * (docker_driver.MAX_FORWARD_BODY + 1) if self.path == "/big" else \
+            b'{"seen": "' + seen + b'", "sig": "' + self.headers.get("x-bdh-signature-v2", "").encode() + b'"}'
+        self.send_response(404 if self.path == "/missing" else 200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(out)
+
+
+@pytest.fixture
+def app_server(monkeypatch):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _App)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setattr(T, "upstream", lambda cfg, plan: f"http://127.0.0.1:{server.server_port}")
+    yield
+    server.shutdown()
+
+
+class _Plan:
+    app_id = "hello"
+
+
+def real_driver(cfg):
+    drv = object.__new__(docker_driver.DockerDriver)
+    drv.cfg = cfg
+    return drv
+
+
+def test_the_docker_driver_forwards_and_never_follows_a_redirect(cfg, app_server):
+    drv = real_driver(cfg)
+    status, ctype, body = drv.forward(_Plan, "POST", "/x", SIGNED, b"hi", 5)
+    assert (status, ctype, body) == (200, "application/json", b'{"seen": "hi", "sig": "s"}')
+    assert drv.forward(_Plan, "POST", "/redirect", SIGNED, b"", 5)[0] == 302
+    assert drv.forward(_Plan, "POST", "/missing", SIGNED, b"", 5)[0] == 404
+    with pytest.raises(DriverError):
+        drv.forward(_Plan, "POST", "/big", SIGNED, b"", 5)
+
+
+def test_the_docker_driver_reports_no_answer(cfg, monkeypatch):
+    monkeypatch.setattr(T, "upstream", lambda cfg, plan: "http://127.0.0.1:1")
+    with pytest.raises(DriverError):
+        real_driver(cfg).forward(_Plan, "POST", "/x", SIGNED, b"", 2)
