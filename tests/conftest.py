@@ -5,7 +5,7 @@ import pytest
 
 from bdh_supervisor import templates as T
 from bdh_supervisor.config import Config
-from bdh_supervisor.driver import ContainerState, DriverError, RuntimeDriver
+from bdh_supervisor.driver import ContainerState, DriverError, RuntimeDriver, token_fingerprint
 from bdh_supervisor.manager import zone
 from bdh_supervisor.models import ImageRef
 
@@ -114,6 +114,7 @@ class FakeDriver(RuntimeDriver):
         self.pull_delay = {}
         self.pull_fail = {}
         self.snapshot_hook = None
+        self.forward_hook = None
 
     def make_volume(self, app_id, role, nonce=True, created=None, name=None):
         labels = T.labels(app_id, role, {T.VOLUME_ID_LABEL: uuid.uuid4().hex} if nonce else None)
@@ -222,7 +223,7 @@ class FakeDriver(RuntimeDriver):
             raise DriverError(self.start_error)
         self._ensure_volume(plan.app_id, "data")
         self.containers[plan.app_id] = {"running": True, "plan": plan, "exit": None, "oom": False,
-                                        "image": self.image_id(plan.image),
+                                        "image": self.image_id(plan.image), "token": plan.token,
                                         "companions": {n: True for n in plan.companions}, "stale": [],
                                         "outdated": []}
 
@@ -239,6 +240,12 @@ class FakeDriver(RuntimeDriver):
             for role in T.DATA_ROLES.values():
                 self.volumes.pop(role(app_id), None)
 
+    def has_containers(self, app_id):
+        self.calls.append(("has_containers", app_id))
+        if self.list_error:
+            raise DriverError(self.list_error)
+        return app_id in self.containers
+
     def crash(self, app_id, code=1, oom=False):
         self.containers[app_id].update(running=False, exit=code, oom=oom)
 
@@ -248,6 +255,7 @@ class FakeDriver(RuntimeDriver):
             return ContainerState()
         return ContainerState(exists=True, running=c["running"], exit_code=c["exit"], oom_killed=c["oom"],
                               image_id=c["image"], status="running" if c["running"] else "exited",
+                              token_fp=token_fingerprint(c.get("token") or ""),
                               companions=dict(c["companions"]), stale_companions=list(c["stale"]),
                               outdated=list(c["outdated"]) if plan else [])
 
@@ -260,6 +268,16 @@ class FakeDriver(RuntimeDriver):
     def health(self, plan, timeout=2.0):
         c = self.containers.get(plan.app_id)
         return bool(c and c["running"] and self.healthy)
+
+    def forward(self, plan, method, path, headers, body, timeout, deadline=None):
+        """Answers as the container running now; ``forward_hook(plan)`` runs first (tests block in it)."""
+        self.calls.append(("forward", plan.app_id, method, path, dict(headers), body))
+        if self.forward_hook:
+            self.forward_hook(plan)
+        c = self.containers.get(plan.app_id)
+        if not (c and c["running"]):
+            raise DriverError(f"{plan.app_id} unreachable")
+        return 200, "application/json", f'{{"built_from": "{c['image']}"}}'.encode()
 
     def started(self):
         return [c[1] for c in self.calls if c[0] == "start"]

@@ -4,12 +4,22 @@ The manager only talks to a :class:`RuntimeDriver`; :class:`DockerDriver`
 (in :mod:`bdh_supervisor.docker_driver`) is the one real implementation, and
 tests use a fake. Drivers are blocking; the manager calls them from threads.
 """
+import hashlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
 
 class DriverError(Exception):
     pass
+
+
+def token_fingerprint(token):
+    """A one-way fingerprint of an app token (hub M2): the dispatch reply names the token the
+    container that answered runs, without the token. The hub computes the same from its own tokens
+    (``broker.tokens.fingerprint``). "" for no token."""
+    if not token:
+        return ""
+    return hashlib.sha256(b"bdh-token-fp:" + token.encode()).hexdigest()[:32]
 
 
 @dataclass
@@ -21,6 +31,9 @@ class ContainerState:
     started_at: str = ""
     image_id: str = ""
     status: str = "missing"
+    # The fingerprint of the app token the container was started with (token_fingerprint), "" if
+    # unknown.
+    token_fp: str = ""
     # Companion name -> running, for the companions that exist.
     companions: dict = field(default_factory=dict)
     # Companions whose container runs an older image than their tag now points at.
@@ -96,6 +109,12 @@ class RuntimeDriver(ABC):
         """Remove the app's containers and network (and its data and snapshot
         volumes when ``purge_data``)."""
 
+    def has_containers(self, app_id):
+        """Whether Docker has any container of ``app_id`` (by its label), running or stopped. Raises
+        DriverError when Docker can't be asked. A driver that can't tell raises it too: the app's
+        absence is then never confirmed (``Manager.absent``)."""
+        raise DriverError("this driver can't list an app's containers")
+
     @abstractmethod
     def state(self, app_id, plan=None) -> ContainerState:
         """The app container's state (and whether its companions run).
@@ -114,6 +133,14 @@ class RuntimeDriver(ABC):
     @abstractmethod
     def health(self, plan, timeout=2.0):
         """True if the app answers its health check."""
+
+    @abstractmethod
+    def forward(self, plan, method, path, headers, body, timeout, deadline=None):
+        """One HTTP request to the app's upstream (no redirects followed):
+        ``(status, content_type, body bytes)``. Raises DriverError when no
+        answer came (unreachable, timeout) or the answer is too big.
+        ``deadline`` (``time.monotonic()``) bounds the whole call, connect
+        included: nothing is sent once it has passed."""
 
     # -- leftover data (see templates.owned_volume) ----------------------
 

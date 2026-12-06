@@ -5,6 +5,8 @@ names apps by id and version; image, mounts, capabilities and networking come
 from the platform templates, never from the request.
 """
 import asyncio
+import base64
+import binascii
 import hmac
 import json
 import re
@@ -13,18 +15,21 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator
 
 from . import attest
 from .catalog import Catalog
 from .driver import DriverError
-from .manager import ConflictError, DataError, Manager, NotFoundError, RequestError
+from .manager import OP_RE, ConflictError, DataError, Manager, NotFoundError, RequestError, StateUnknown
 from .models import HOLD_KEY_RE, MAX_REASON, MAX_SLOT, NETWORKS, TOKEN_RE, valid_app_id, valid_version
 
 TZ_RE = re.compile(r"^[A-Za-z0-9_+\-/]{1,64}$")
 MAX_BRAND_BYTES = 4096
 MAX_LOG_LINES = 1000
 
+
+# A digest-pinned image reference; the registry host may carry a port (`localhost:5000/...`).
+IMAGE_PIN = r"^[a-z0-9][a-z0-9.:/_-]*@sha256:[0-9a-f]{64}$"
 
 class InstallRequest(BaseModel):
     model_config = {"extra": "forbid"}
@@ -42,15 +47,19 @@ class InstallRequest(BaseModel):
                                "(version ignored); rebuild: the live version's current catalog build.")
     auto_update: bool | None = Field(None, description="Nightly rebuilds on/off; None keeps the stored value.")
     expect_image: str | None = Field(
-        None, max_length=512, pattern=r"^[a-z0-9][a-z0-9./_-]*@sha256:[0-9a-f]{64}$",
-        description="rebuild only: the catalog build the hub checked. Compared, never pulled: the "
-                    "supervisor refuses with digest_changed when the catalog now names another.")
-
-    @model_validator(mode="after")
-    def _expect_image_only_for_rebuild(self):
-        if self.expect_image is not None and self.mode != "rebuild":
-            raise ValueError("expect_image is only for mode=rebuild")
-        return self
+        None, max_length=512, pattern=IMAGE_PIN,
+        description="The build the hub checked and minted the request's token for (install, rebuild, and "
+                    "settings that change the token or generation). "
+                    "Resolved and compared before anything changes, never pulled by this name: a "
+                    "mismatch is refused with image_mismatch.")
+    generation: int | None = Field(None, ge=1, le=2 ** 31 - 1,
+                                   description="The hub's token generation for the token sent (recorded).")
+    hub_builds: bool | None = Field(
+        None, description="The hub drives this app's builds (an appliance connector): the nightly pass "
+                          "only reports a new build, and every build change must name expect_image. "
+                          "None keeps the stored value.")
+    op: str | None = Field(None, pattern=r"^[A-Za-z0-9_-]{8,64}$",
+                           description="The hub's operation id (hub M2): its outcome is kept, GET /ops/{op}.")
 
     @field_validator("version")
     @classmethod
@@ -95,6 +104,48 @@ class WakeRequest(BaseModel):
     reason: str = Field("", max_length=MAX_REASON)
 
 
+# A path on the app itself: no scheme, host, "//", "..", whitespace or control characters.
+DISPATCH_PATH_RE = re.compile(r"^/(?!/)[A-Za-z0-9_\-./~%?=&+,:;@]{0,2047}$")
+DISPATCH_HEADER_RE = re.compile(r"^(x-bdh-[a-z0-9-]{1,40}|content-type)$")
+MAX_DISPATCH_BODY = 1 << 20
+
+
+class DispatchRequest(BaseModel):
+    """One hub → app call the supervisor forwards only to the build named (``Manager.dispatch``)."""
+    model_config = {"extra": "forbid"}
+
+    image: str = Field(min_length=8, max_length=300, description="The build (by digest) the hub admitted.")
+    method: Literal["GET", "POST"]
+    path: str
+    headers: dict[str, str] = Field(default_factory=dict, max_length=16)
+    body: str = Field("", max_length=(MAX_DISPATCH_BODY * 4) // 3 + 4, description="Base64.")
+    timeout: float = Field(15.0, ge=1.0, le=30.0)
+
+    @field_validator("path")
+    @classmethod
+    def _path(cls, v):
+        if not DISPATCH_PATH_RE.match(v) or ".." in v:
+            raise ValueError("not a path on the app")
+        return v
+
+    @field_validator("headers")
+    @classmethod
+    def _headers(cls, v):
+        out = {}
+        for name, value in v.items():
+            if not DISPATCH_HEADER_RE.match(name.lower()) or len(value) > 4096 or any(
+                    c in value for c in "\r\n\0"):
+                raise ValueError(f"header {name[:40]!r} isn't forwarded")
+            out[name.lower()] = value
+        return out
+
+    def raw_body(self):
+        try:
+            return base64.b64decode(self.body, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(422, "body isn't base64") from exc
+
+
 class DataDeleteRequest(BaseModel):
     model_config = {"extra": "forbid"}
 
@@ -106,6 +157,24 @@ def _dns_summary(info):
     """The DNS isolation check for /healthz: state and when, no detail."""
     dns = (info or {}).get("dns_isolation") or {}
     return {"state": dns.get("state", "unknown"), "checked": dns.get("checked")}
+
+
+class RollbackRequest(BaseModel):
+    """Hub M2: the previous build the hub paired ``token`` with; the token is switched with the image."""
+    model_config = {"extra": "forbid"}
+
+    expect_image: str = Field(max_length=512, pattern=IMAGE_PIN)
+    token: str
+    generation: int | None = Field(None, ge=1, le=2 ** 31 - 1)
+    op: str | None = Field(None, pattern=r"^[A-Za-z0-9_-]{8,64}$",
+                           description="The hub's operation id (hub M2): its outcome is kept, GET /ops/{op}.")
+
+    @field_validator("token")
+    @classmethod
+    def _token(cls, v):
+        if not TOKEN_RE.match(v):
+            raise ValueError("token must be 64 lowercase hex characters")
+        return v
 
 
 def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
@@ -145,7 +214,25 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
 
     @app.exception_handler(NotFoundError)
     async def _not_found(_request, exc):
-        return JSONResponse({"detail": f"unknown app {exc}"}, status_code=404)
+        # The explicit body names the app the supervisor doesn't know (hub M2): only this answer
+        # confirms an app is gone, so it is given only when Docker has no container of it either
+        # (Manager.absent). Any other 404 (a missing route, a proxy) confirms nothing.
+        app_id = str(exc)
+        try:
+            await manager.absent(app_id)
+        except StateUnknown as unknown:
+            return _state_unknown(unknown)
+        return JSONResponse({"error": "app_not_found", "app": app_id, "detail": f"unknown app {app_id}"},
+                            status_code=404)
+
+    def _state_unknown(exc):
+        # Not "gone": a container with no record (a lost or corrupt state file), or Docker unreachable.
+        return JSONResponse({"error": "app_state_unknown", "app": exc.app_id,
+                             "detail": f"{exc.app_id}: {exc.why}"}, status_code=503)
+
+    @app.exception_handler(StateUnknown)
+    async def _unknown(_request, exc):
+        return _state_unknown(exc)
 
     @app.exception_handler(ConflictError)
     async def _conflict(_request, exc):
@@ -168,7 +255,31 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
                 "apps": len(manager.apps),
                 # Capability flag (#505): PUT modes, auto_update, nightly rebuild window.
                 "rebuild_window": 1, "rebuild_window_hours": manager.window_label(),
-                "dns_isolation": _dns_summary(await manager.gateway_info())}
+                "dns_isolation": _dns_summary(await manager.gateway_info()),
+                # Capability flag (hub M2): POST /apps/{id}/dispatch.
+                "dispatch": 1,
+                # Capability flag (hub M2): 1 = expect_image/generation on install and rollback, hub_builds;
+                # 2 = also on settings (a token write names its build), and a connector refuses any
+                # image or token write that doesn't name its build and generation;
+                # 3 = a connector's container starts only with the token paired with its build, a
+                # version change waits for a pending stage (409 stage_pending), and every write
+                # carries an operation id whose outcome GET /ops/{op} tells (POST .../dead gives one up).
+                "paired_builds": 3}
+
+    @app.get("/ops/{op}")
+    async def op_status(op: str):
+        """What became of a hub operation: applied, refused, unknown, pending, dead or not_seen."""
+        if not OP_RE.match(op):
+            raise HTTPException(422, "bad op")
+        return manager.op_status(op)
+
+    @app.post("/ops/{op}/dead")
+    async def op_dead(op: str):
+        """Give up an operation the supervisor never saw: a late arrival of it is refused (op_dead).
+        One it did see keeps its outcome, which is returned."""
+        if not OP_RE.match(op):
+            raise HTTPException(422, "bad op")
+        return manager.op_dead(op)
 
     @app.get("/gateway")
     async def gateway():
@@ -185,8 +296,8 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
         return {"apps": [manager.view(rec) for rec in manager.apps.values()]}
 
     @app.get("/apps/{app_id}")
-    async def get_app(app_id: str = Depends(app_id_param)):
-        return await manager.status(app_id)
+    async def get_app(app_id: str = Depends(app_id_param), settled: bool = False):
+        return await manager.status(app_id, settled)
 
     @app.put("/apps/{app_id}", status_code=202)
     async def put_app(body: InstallRequest, app_id: str = Depends(app_id_param)):
@@ -250,6 +361,14 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
     async def health(app_id: str = Depends(app_id_param)):
         return await manager.health(app_id)
 
+    @app.post("/apps/{app_id}/dispatch")
+    async def dispatch(body: DispatchRequest, app_id: str = Depends(app_id_param)):
+        """A hub → app call, forwarded only while the app runs ``body.image`` (409 otherwise:
+        ``kind`` is ``image_mismatch`` or ``not_running``; 502 when the app didn't answer)."""
+        out = await manager.dispatch(app_id, body.image, body.method, body.path, body.headers,
+                                     body.raw_body(), body.timeout)
+        return {**out, "body": base64.b64encode(out["body"]).decode()}
+
     @app.get("/apps/{app_id}/logs", response_class=PlainTextResponse)
     async def logs(app_id: str = Depends(app_id_param), lines: int = Query(200, ge=1, le=MAX_LOG_LINES)):
         manager.get(app_id)
@@ -261,8 +380,10 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
         return {"app_id": app_id, **await asyncio.to_thread(driver.stats, app_id)}
 
     @app.post("/apps/{app_id}/rollback")
-    async def rollback(app_id: str = Depends(app_id_param)):
-        return await manager.rollback(app_id)
+    async def rollback(body: RollbackRequest | None = None, app_id: str = Depends(app_id_param)):
+        if body is None:
+            return await manager.rollback(app_id)
+        return await manager.rollback(app_id, body.expect_image, body.generation, body.token, body.op)
 
     @app.post("/catalog/refresh")
     async def refresh():

@@ -6,15 +6,18 @@ module only maps those specs onto the Docker API.
 import base64
 import datetime
 import hashlib
+import http.client
 import io
 import json
 import logging
 import os
 import re
+import socket
 import tarfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -25,7 +28,7 @@ from docker.types import IPAMConfig, IPAMPool, Mount
 
 from . import dnsprobe
 from . import templates as T
-from .driver import ContainerState, DriverError, RuntimeDriver
+from .driver import ContainerState, DriverError, RuntimeDriver, token_fingerprint
 from .gateway import control_bearer
 from .models import COMPANIONS, NETWORK_LAN, NETWORK_NONE, NETWORK_OUTBOUND
 
@@ -1118,6 +1121,12 @@ class DockerDriver(RuntimeDriver):
     def _app_containers(self, app_id):
         return self.client.containers.list(all=True, filters={"label": [f"{T.MANAGED}=1", f"bdh.app={app_id}"]})
 
+    def has_containers(self, app_id):
+        try:
+            return bool(self._app_containers(app_id))
+        except DockerException as exc:
+            raise DriverError(f"cannot list {app_id}'s containers: {exc}") from exc
+
     def _remove_app_containers(self, app_id):
         for c in self._app_containers(app_id):
             try:
@@ -1182,6 +1191,7 @@ class DockerDriver(RuntimeDriver):
             exists=True, running=bool(st.get("Running")), exit_code=st.get("ExitCode"),
             oom_killed=bool(st.get("OOMKilled")), started_at=st.get("StartedAt") or "",
             image_id=attrs.get("Image") or "", status=st.get("Status") or "",
+            token_fp=_container_token_fp(attrs),
             companions=companions, stale_companions=stale,
             outdated=self._outdated(plan, live) if plan else [],
         )
@@ -1247,6 +1257,99 @@ class DockerDriver(RuntimeDriver):
                 return resp.status == 200 and json.loads(resp.read(4096)).get("ok") is True
         except (OSError, ValueError):
             return False
+
+    def forward(self, plan, method, path, headers, body, timeout, deadline=None):
+        """One request on a fresh connection (never reused) with a TOTAL wall-clock deadline
+        (``deadline``, ``time.monotonic()``; else ``timeout`` seconds from now): a socket timeout bounds
+        each read, not the whole answer, so an app that drips its answer a byte at a time could
+        otherwise hold the app's lock (``Manager.dispatch``) indefinitely. The connect is bounded by what
+        is left, and the budget is checked again once connected, just before sending: a connect that
+        completes late sends nothing. At the deadline the connection is shut down (the app sees it
+        closed, nothing keeps running against it here) and this raises DriverError."""
+        if deadline is None:
+            deadline = time.monotonic() + float(timeout)
+
+        def left():
+            return deadline - time.monotonic()
+
+        if left() <= 0:
+            raise DriverError(f"{plan.app_id}: no answer within {timeout:g} s (nothing sent)")
+        url = urllib.parse.urlsplit(T.upstream(self.cfg, plan) + path)
+        conn = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=left())
+        expired = threading.Event()
+
+        held = []  # the socket, kept: once the answer says `Connection: close` conn.sock is None
+
+        def cut():
+            sock = held[0] if held else conn.sock
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        def abort():
+            expired.set()
+            cut()
+
+        timer = threading.Timer(max(left(), 0.0), abort)
+        timer.daemon = True
+        timer.start()
+        resp = None
+        try:
+            target = (url.path or "/") + (f"?{url.query}" if url.query else "")
+            sent = {k: v for k, v in dict(headers).items() if k.lower() != "connection"}
+            sent["Connection"] = "close"
+            conn.connect()  # bounded by what was left when the connection was made (its timeout)
+            held.append(conn.sock)
+            if left() <= 0 or expired.is_set():
+                raise TimeoutError("deadline passed while connecting; nothing sent")
+            conn.sock.settimeout(left())
+            conn.request(method, target, body=body or None, headers=sent)
+            resp = conn.getresponse()
+            chunks, size = [], 0
+            while True:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("deadline")
+                chunk = resp.read1(65536)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_FORWARD_BODY:
+                    raise DriverError(f"{plan.app_id}: answer over {MAX_FORWARD_BODY} bytes")
+                chunks.append(chunk)
+            status, content_type = resp.status, resp.getheader("Content-Type", "") or ""
+        except DriverError:
+            raise
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            if expired.is_set() or time.monotonic() >= deadline:
+                raise DriverError(f"{plan.app_id}: no answer within {timeout:g} s") from exc
+            raise DriverError(f"{plan.app_id} unreachable: {exc}") from exc
+        finally:
+            timer.cancel()
+            # Shut the socket down, not just close it: the response's file object (kept alive by a
+            # traceback, say) still holds it, and a plain close leaves the connection open to the app.
+            cut()
+            if resp is not None:
+                resp.close()
+            conn.close()
+        if expired.is_set():
+            raise DriverError(f"{plan.app_id}: no answer within {timeout:g} s")
+        return status, content_type, b"".join(chunks)
+
+
+# Hub → app calls the supervisor forwards (Manager.dispatch) go only to the
+# app's own upstream, on a fresh connection each: a redirect is handed back as
+# the answer, never followed (http.client follows none).
+MAX_FORWARD_BODY = 1 << 20
+
+
+def _container_token_fp(attrs):
+    """The fingerprint of the BDH_APP_TOKEN the container was created with ("" if none)."""
+    for item in (attrs.get("Config") or {}).get("Env") or []:
+        if isinstance(item, str) and item.startswith("BDH_APP_TOKEN="):
+            return token_fingerprint(item.split("=", 1)[1])
+    return ""
 
 
 def check_image(app, base, hub_api):

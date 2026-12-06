@@ -28,8 +28,8 @@ from .test_manager import installed, request, settle
 
 TRACKED = MUTATING_DRIVER_CALLS | SHARED_DRIVER_CALLS
 # Driver calls that only read.
-READ_ONLY_DRIVER_CALLS = frozenset({"state", "logs", "stats", "health", "data_volumes", "volumes_in_use",
-                                    "gateway_info"})
+READ_ONLY_DRIVER_CALLS = frozenset({"state", "logs", "stats", "health", "forward", "data_volumes",
+                                    "volumes_in_use", "has_containers", "gateway_info"})
 # Shared calls the API makes (not the loop).
 API_SHARED_CALLS = frozenset({"rotate_gateway_token"})
 PACKAGE = Path(manager_module.__file__).parent

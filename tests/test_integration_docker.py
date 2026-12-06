@@ -91,10 +91,14 @@ class RegistryCatalog:
     def __init__(self, images):
         self.images = images
         self.build = 0
+        self.extra = {}  # another version -> the hello build listed for it (a stage that can't settle)
 
     def image(self, app_id, version, hub_api, force=True):
         from bdh_supervisor.models import ImageRef
 
+        if version in self.extra:
+            build = self.extra[version]
+            return ImageRef(version, self.images["hello"][build], self.images["base"], f"build{build + 1}")
         assert app_id == APP and version == self.images["version"] and hub_api == 2
         return ImageRef(version, self.images["hello"][self.build], self.images["base"], f"build{self.build + 1}")
 
@@ -1981,3 +1985,388 @@ async def test_dns_check_detects_forwarding(env):
     result = await asyncio.to_thread(env["driver"].dns_check, True)
     print("dns check (leaky):", json.dumps(result))
     assert result["state"] == "leak", result
+
+
+# -- hub M2: a build and its token are paired before the container starts ---------------------------
+
+TOKEN_B = "6f" * 32
+TOKEN_C = "7a" * 32
+
+
+def _fp(token):
+    from bdh_supervisor.driver import token_fingerprint
+
+    return token_fingerprint(token)
+
+
+def _identity(env):
+    """(container id, StartedAt, image id, token fingerprint) of the app container Docker runs now."""
+    from bdh_supervisor import templates as T
+
+    try:
+        attrs = env["client"].api.inspect_container(T.container_name(APP))
+    except Exception:  # noqa: BLE001 - no container
+        return None
+    state = env["driver"].state(APP)
+    return attrs["Id"], attrs["State"].get("StartedAt"), state.image_id, state.token_fp
+
+
+def _image_id(env, image):
+    return env["client"].images.get(image).id
+
+
+async def _paired_install(env, build=0, token=TOKEN, generation=1):
+    manager, catalog, images = env["manager"], env["catalog"], env["images"]
+    if APP in manager.apps:
+        await manager.stop(APP)
+        await manager.delete(APP, purge_data=True)
+    catalog.build = build
+    await manager.put(APP, {**_put_request(images["version"]), "token": token, "generation": generation,
+                            "hub_builds": True, "expect_image": images["hello"][build]})
+    rec = await _settled(manager, APP)
+    assert rec["status"] == "installed", rec["error"]
+    assert (await manager.start(APP, wait=True))["healthy"]
+    return rec
+
+
+async def test_paired_a_catalog_change_after_the_mint_starts_nothing(env):
+    """The hub minted TOKEN_B for build 1; the catalog moved to build 2 before the supervisor resolved
+    it: refused with image_mismatch, and the running container (id, start time, image, token) is the
+    same one. A fresh install of a build the catalog no longer names creates nothing at all."""
+    from bdh_supervisor.manager import RequestError
+
+    manager, catalog, images = env["manager"], env["catalog"], env["images"]
+    builds = images["hello"]
+    rec = await _paired_install(env, 0)
+    before, record = _identity(env), json.loads(json.dumps(rec))
+    assert before[2:] == (_image_id(env, builds[0]), _fp(TOKEN))
+    catalog.build = 2
+    for req in ({**_put_request(images["version"]), "mode": "rebuild", "token": TOKEN_B, "generation": 2,
+                 "expect_image": builds[1]},):
+        with pytest.raises(RequestError) as err:
+            await manager.put(APP, req)
+        assert (err.value.status, err.value.kind) == (409, "image_mismatch")
+    await asyncio.sleep(2)
+    assert _identity(env) == before, "a refused build change touched the container"
+    assert manager.get(APP) == record and not manager.tasks
+
+    await manager.stop(APP)
+    await manager.delete(APP, purge_data=True)
+    assert _identity(env) is None
+    with pytest.raises(RequestError) as err:
+        await manager.put(APP, {**_put_request(images["version"]), "token": TOKEN_B, "generation": 2,
+                                "hub_builds": True, "expect_image": builds[1]})
+    assert err.value.kind == "image_mismatch"
+    await asyncio.sleep(2)
+    assert APP not in manager.apps and _identity(env) is None, "a refused install created a container"
+
+
+async def test_paired_no_autonomous_swap_and_the_hub_driven_update_pairs_before_start(env):
+    manager, catalog, images = env["manager"], env["catalog"], env["images"]
+    builds = images["hello"]
+    await _paired_install(env, 0)
+    before = _identity(env)
+    manager.clock = lambda: 1796465400.0  # 03:10 Vancouver: inside the nightly window
+    try:
+        catalog.build = 1
+        assert await manager.poll_catalog() == {"rebuild_available": [APP]}
+        await asyncio.sleep(2)
+        assert not manager.tasks and _identity(env) == before, "the nightly pass swapped a hub-driven build"
+        assert manager.get(APP)["rebuild_available"] is True
+        # The hub's update: minted for build 1 first, then the build named with its token.
+        await manager.put(APP, {**_put_request(images["version"]), "mode": "rebuild", "token": TOKEN_B,
+                                "generation": 2, "expect_image": builds[1]})
+        rec = await _settled(manager, APP)
+        assert (await manager.start(APP, wait=True))["healthy"]
+        after = _identity(env)
+        assert after[2:] == (_image_id(env, builds[1]), _fp(TOKEN_B)), after
+        assert (rec["image"], rec["generation"]) == (builds[1], 2)
+    finally:
+        manager.clock = time.time
+
+
+async def test_paired_requests_in_flight_across_an_update_and_a_rollback(env):
+    """Requests keep going to the app (hub → app dispatch, the token sampled from the container) while
+    the hub updates it to build 1 and rolls it back to build 0. Every answer and every sample pairs a
+    build with the token minted for it; none pairs build 1 with build 0's token or the reverse."""
+    from bdh_sdk.identity import signed_headers
+
+    from bdh_supervisor.driver import DriverError
+    from bdh_supervisor.manager import ConflictError, RequestError
+
+    manager, catalog, images = env["manager"], env["catalog"], env["images"]
+    builds = images["hello"]
+    await _paired_install(env, 0, TOKEN, 1)
+    paired = {(builds[0], _fp(TOKEN)), (builds[1], _fp(TOKEN_C))}
+    tokens = {builds[0]: TOKEN, builds[1]: TOKEN_C}
+    answers, samples, stop = [], [], asyncio.Event()
+
+    async def caller():
+        while not stop.is_set():
+            for image in builds[:2]:
+                path = f"/{APP}/api/visits"
+                headers = signed_headers(tokens[image], "GET", path, identity={"u": "alice", "n": "Alice"})
+                try:
+                    out = await manager.dispatch(APP, image, "GET", path, headers, b"", 5)
+                except (DriverError, RequestError, ConflictError):
+                    continue
+                answers.append((out["image"], out["token_fp"], out["status"]))
+            await asyncio.sleep(0.05)
+
+    def sampler():
+        while not stop.is_set():
+            ident = _identity(env)
+            if ident:
+                samples.append(ident[2:])
+            time.sleep(0.05)
+
+    task = asyncio.create_task(caller())
+    thread = threading.Thread(target=sampler, daemon=True)
+    thread.start()
+    try:
+        catalog.build = 1
+        await manager.put(APP, {**_put_request(images["version"]), "mode": "rebuild", "token": TOKEN_C,
+                                "generation": 3, "expect_image": builds[1]})
+        await _settled(manager, APP)
+        assert (await manager.start(APP, wait=True))["healthy"]
+        await asyncio.sleep(1)
+        await manager.rollback(APP, builds[0], 1, TOKEN)
+        assert (await manager.start(APP, wait=True))["healthy"]
+        await asyncio.sleep(1)
+    finally:
+        stop.set()
+        await task
+        thread.join(5)
+    ids = {_image_id(env, builds[0]): builds[0], _image_id(env, builds[1]): builds[1]}
+    seen = {(ids.get(i, i), fp) for i, fp in samples}
+    assert seen <= paired, f"a container ran a build with another build's token: {seen - paired}"
+    assert {(builds[0], _fp(TOKEN)), (builds[1], _fp(TOKEN_C))} <= seen, seen  # both builds were seen
+    wrong = {(img, fp) for img, fp, _ in answers} - paired
+    assert not wrong, f"an answer was attributed to the wrong build: {wrong}"
+    assert {img for img, _, status in answers if status == 200} == set(builds[:2]), answers
+    assert manager.get(APP)["generation"] == 1 and manager.get(APP)["image"] == builds[0]
+    await manager.stop(APP)
+
+
+async def test_paired_no_unpinned_write_reaches_a_connector(env):
+    """Fail closed (hub M2): an image or token write for a connector that doesn't name its build and
+    generation is refused (400 expect_image_required) before Docker is touched: a fresh install creates
+    nothing, and the running connector (id, start time, image, token) stays exactly as it was."""
+    from bdh_supervisor.manager import RequestError
+
+    manager, images = env["manager"], env["images"]
+    builds = images["hello"]
+    if APP in manager.apps:
+        await manager.stop(APP)
+        await manager.delete(APP, purge_data=True)
+    with pytest.raises(RequestError) as err:
+        await manager.put(APP, {**_put_request(images["version"]), "generation": 1, "hub_builds": True})
+    assert (err.value.status, err.value.kind) == (400, "expect_image_required")
+    await asyncio.sleep(1)
+    assert APP not in manager.apps and _identity(env) is None, "an unpinned install created a container"
+
+    rec = await _paired_install(env, 0, TOKEN, 1)
+    before, record = _identity(env), json.loads(json.dumps(rec))
+    for req in ({**_put_request(images["version"]), "mode": "settings", "token": TOKEN_B, "generation": 2},
+                {**_put_request(images["version"]), "mode": "settings", "token": TOKEN_B,
+                 "expect_image": builds[0]},
+                {**_put_request(images["version"]), "mode": "rebuild", "token": TOKEN_B, "generation": 2}):
+        with pytest.raises(RequestError) as err:
+            await manager.put(APP, req)
+        assert (err.value.status, err.value.kind) == (400, "expect_image_required"), req
+    await asyncio.sleep(2)
+    assert _identity(env) == before and manager.get(APP) == record, "an unpinned write changed the connector"
+    await manager.stop(APP)
+
+
+async def test_paired_a_token_for_a_build_that_never_went_live_is_refused(env):
+    """An interrupted update: the hub minted TOKEN_B for build 1, which never went live; build 0 runs.
+    Its SETTINGS write names build 1: refused (image_mismatch), nothing restarts. The hub re-pairs with
+    what runs (build 0) and sends a token minted for it: applied, and the container runs it."""
+    from bdh_supervisor.manager import RequestError
+
+    manager, images = env["manager"], env["images"]
+    builds = images["hello"]
+    await _paired_install(env, 0, TOKEN, 1)
+    before = _identity(env)
+    with pytest.raises(RequestError) as err:
+        await manager.put(APP, {**_put_request(images["version"]), "mode": "settings", "token": TOKEN_B,
+                                "generation": 2, "expect_image": builds[1]})
+    assert (err.value.status, err.value.kind) == (409, "image_mismatch")
+    await asyncio.sleep(2)
+    assert _identity(env) == before, "a token for another build reached the container"
+    # Re-paired: a generation minted for build 0. Sent twice (a lost reply): the same outcome.
+    for _ in range(2):
+        await manager.put(APP, {**_put_request(images["version"]), "mode": "settings", "token": TOKEN_C,
+                                "generation": 3, "expect_image": builds[0]})
+    await _settled(manager, APP)
+    assert (await manager.start(APP, wait=True))["healthy"]
+    after = _identity(env)
+    assert after[2:] == (_image_id(env, builds[0]), _fp(TOKEN_C)), after
+    assert (manager.get(APP)["generation"], manager.get(APP)["image"]) == (3, builds[0])
+    await manager.stop(APP)
+
+
+async def test_paired_a_settled_read_waits_for_a_real_rollback(env):
+    """A rollback whose reply the hub lost: a settled read answers only once the restore finished, and
+    then names the restored build (what the hub needs before it undoes anything)."""
+    manager, catalog, images = env["manager"], env["catalog"], env["images"]
+    builds = images["hello"]
+    await _paired_install(env, 0, TOKEN, 1)
+    catalog.build = 1
+    await manager.put(APP, {**_put_request(images["version"]), "mode": "rebuild", "token": TOKEN_C,
+                            "generation": 3, "expect_image": builds[1]})
+    await _settled(manager, APP)
+    assert (await manager.start(APP, wait=True))["healthy"]
+    rolling = asyncio.create_task(manager.rollback(APP, builds[0], 1, TOKEN))
+    await asyncio.sleep(0)
+    assert manager.lock(APP).locked()  # the restore is running
+    view = await manager.status(APP, settled=True)  # answers once it is done, never mid-restore
+    await rolling
+    assert (view["settled"], view["image"], view["generation"]) == (True, builds[0], 1)
+    assert (await manager.start(APP, wait=True))["healthy"]
+    assert _identity(env)[2:] == (_image_id(env, builds[0]), _fp(TOKEN))
+    await manager.stop(APP)
+
+
+# -- hub M2 round 25: one start gate, no stage replacement, operation ids -----------------------------
+
+def _manifest_says_connector(monkeypatch):
+    """Only the pulled manifest reveals the connector: the request, the record before the pull and the
+    catalog say nothing (hello's real manifest is read as a connector's), and the early, availability
+    refusals in _upgrade are taken away, so only THE start gate is left."""
+    from bdh_supervisor import manager as M
+
+    monkeypatch.setattr(M, "reports_appliances", lambda m: isinstance(m, dict) and bool(m))
+    monkeypatch.setattr(M.Manager, "_refuse_unpaired", lambda self, rec, ref, up: None)
+
+
+async def test_round25_the_start_gate_reads_the_pulled_manifest(env, monkeypatch):
+    """An install with no build or generation named, of an image only its own manifest shows to be a
+    connector: installed, but never started (409 image_mismatch); no container exists. The hub's
+    re-pairing (a settings write naming the build and the generation) starts it with that token."""
+    from bdh_supervisor.manager import RequestError
+
+    manager, catalog, images = env["manager"], env["catalog"], env["images"]
+    builds = images["hello"]
+    if APP in manager.apps:
+        await manager.stop(APP)
+        await manager.delete(APP, purge_data=True)
+    _manifest_says_connector(monkeypatch)
+    catalog.build = 0
+    await manager.put(APP, _put_request(images["version"]))
+    rec = await _settled(manager, APP)
+    assert rec["status"] == "installed", rec["error"]
+    with pytest.raises(RequestError) as err:
+        await manager.start(APP, wait=True)
+    assert (err.value.status, err.value.kind) == (409, "image_mismatch")
+    await asyncio.sleep(2)
+    assert _identity(env) is None, "an unpaired connector's container was created"
+    assert manager.view(manager.get(APP))["paired"] is False
+    await manager.put(APP, {**_put_request(images["version"]), "mode": "settings", "generation": 1,
+                            "expect_image": builds[0]})
+    await _settled(manager, APP)
+    assert manager.view(manager.get(APP))["paired"] is True
+    assert (await manager.start(APP, wait=True))["healthy"]
+    assert _identity(env)[2:] == (_image_id(env, builds[0]), _fp(TOKEN))
+    await manager.stop(APP)
+
+
+async def test_round25_a_rollback_to_a_build_its_manifest_shows_a_connector_is_gated(env, monkeypatch):
+    """A rollback to the previous build of an app that became a connector only by its pulled manifest:
+    without a generation for that build it never starts it (the rollback is refused before the swap, or
+    the start is), and the running container stays as it was."""
+    from bdh_supervisor.manager import ConflictError, RequestError
+
+    manager, catalog, images = env["manager"], env["catalog"], env["images"]
+    builds = images["hello"]
+    await _paired_install(env, 0, TOKEN, 1)
+    catalog.build = 1
+    await manager.put(APP, {**_put_request(images["version"]), "mode": "rebuild", "token": TOKEN_C,
+                            "generation": 3, "expect_image": builds[1]})
+    await _settled(manager, APP)
+    assert (await manager.start(APP, wait=True))["healthy"]
+    before = _identity(env)
+    _manifest_says_connector(monkeypatch)
+    with pytest.raises((RequestError, ConflictError)):
+        await manager.rollback(APP, builds[0], None, None)
+    await asyncio.sleep(2)
+    assert _identity(env) == before, "an unpaired rollback touched the container"
+    await manager.stop(APP)
+
+
+async def test_round25_no_stage_replacement_while_one_is_pending(env):
+    """A builds 0 runs with TOKEN; B (another version, build 1) is staged with TOKEN_B. A version PUT for
+    C while B is pending is refused (409 stage_pending) and changes nothing: B stays staged with its own
+    pair. However B ends, the container never runs a build with another build's token."""
+    from bdh_supervisor.manager import RequestError
+
+    manager, catalog, images = env["manager"], env["catalog"], env["images"]
+    builds = images["hello"]
+    await _paired_install(env, 0, TOKEN, 1)
+    before = _identity(env)
+    catalog.extra = {"9.0.0": 1, "9.1.0": 2}
+    try:
+        await manager.put(APP, {**_put_request("9.0.0"), "token": TOKEN_B, "generation": 2,
+                                "expect_image": builds[1]})
+        staged = json.loads(json.dumps(manager.get(APP)["upgrade"]))
+        assert staged and staged["version"] == "9.0.0"
+        with pytest.raises(RequestError) as err:  # no await between the two: B is still pending
+            await manager.put(APP, {**_put_request("9.1.0"), "token": TOKEN_C, "generation": 3,
+                                    "expect_image": builds[2]})
+        assert (err.value.status, err.value.kind) == (409, "stage_pending")
+        assert manager.get(APP)["upgrade"] == staged and manager.get(APP)["generation"] == 2
+        rec = await _settled(manager, APP)
+        try:
+            await manager.start(APP, wait=True)
+        except Exception as exc:  # noqa: BLE001 - B may not settle on this fixture; the pair is what counts
+            print("start after B:", exc)
+        await asyncio.sleep(2)
+        ident = _identity(env)
+        assert ident is not None
+        ok = {(_image_id(env, builds[0]), _fp(TOKEN)), (_image_id(env, builds[1]), _fp(TOKEN_B))}
+        assert ident[2:] in ok, f"runs {ident[2:]} after B ({rec['status']}): a build with another's token"
+        assert ident[2:] != (_image_id(env, builds[0]), _fp(TOKEN_C))
+        print("before", before[2:], "after", ident[2:])
+    finally:
+        catalog.extra = {}
+        await manager.stop(APP)
+        await manager.delete(APP, purge_data=True)
+
+
+async def test_round25_operation_ids_answer_for_a_lost_reply(env):
+    """Each hub operation's outcome is on record: a rebuild is ``applied``; a rollback whose op the hub
+    marked dead before it arrived (the GET overtook the POST) is refused (409 op_dead) and the container
+    stays; an op in flight can't be marked dead (``pending``), and ends ``applied``."""
+    from bdh_supervisor.manager import RequestError
+
+    manager, catalog, images = env["manager"], env["catalog"], env["images"]
+    builds = images["hello"]
+    await _paired_install(env, 0, TOKEN, 1)
+    catalog.build = 1
+    await manager.put(APP, {**_put_request(images["version"]), "mode": "rebuild", "token": TOKEN_C,
+                            "generation": 3, "expect_image": builds[1], "op": "rebuild-op-0001"})
+    await _settled(manager, APP)
+    assert manager.op_status("rebuild-op-0001")["outcome"] == "applied"
+    assert (await manager.start(APP, wait=True))["healthy"]
+    before = _identity(env)
+
+    assert manager.op_status("rollback-late-01")["outcome"] == "not_seen"
+    assert manager.op_dead("rollback-late-01")["outcome"] == "dead"
+    with pytest.raises(RequestError) as err:
+        await manager.rollback(APP, builds[0], 1, TOKEN, op="rollback-late-01")
+    assert (err.value.status, err.value.kind) == (409, "op_dead")
+    await asyncio.sleep(2)
+    assert _identity(env) == before, "a dead operation changed the container"
+
+    rolling = asyncio.create_task(manager.rollback(APP, builds[0], 1, TOKEN, op="rollback-live-01"))
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if manager.op_status("rollback-live-01")["outcome"] != "not_seen":
+            break
+    assert manager.op_dead("rollback-live-01")["outcome"] == "pending"  # dead can't overtake it
+    await rolling
+    assert manager.op_status("rollback-live-01")["outcome"] == "applied"
+    assert (await manager.start(APP, wait=True))["healthy"]
+    assert _identity(env)[2:] == (_image_id(env, builds[0]), _fp(TOKEN))
+    await manager.stop(APP)
