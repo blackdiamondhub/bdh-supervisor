@@ -639,6 +639,33 @@ def test_out_of_range_numbers_are_dropped_as_fields(cfg, driver, catalog, verifi
     assert (w["polls_total"], w["apps_dropped"], w["apps"]) == (1, 0, {})
 
 
+def test_a_large_representable_integer_drops_only_its_entry(cfg, driver, catalog, verifier):
+    """Ruling on #84: a big finite integer (more than 15 digits, still a float) in one entry is
+    a bad field for the schema-1 validators, not a corrupt file."""
+    content = _small_file()
+    w = content["windows"][0]
+    good = w["apps"]["hello"]
+    w["apps"]["other"] = {**good, "attempts": [{**good["attempts"][0], "at": 10**20}]}
+    w["polls_total"] = 10**20
+    path = _state(cfg)
+    path.write_text(json.dumps(content))
+    _, body = _health(cfg, driver, catalog, verifier)
+    assert body["state"] == "ok" and not path.with_name(H.FILE + ".corrupt").exists()
+    kept = body["windows"][0]
+    assert set(kept["apps"]) == {"hello"} and kept["polls_total"] == 1
+
+
+@pytest.mark.parametrize("bad", [HUGE, float("nan"), float("inf")], ids=["huge_int", "nan", "inf"])
+def test_a_newer_schema_with_any_number_is_kept_untouched(cfg, driver, catalog, verifier, bad):
+    """Ruling on #84: the schema check comes first; a newer supervisor's file is never moved aside."""
+    content = json.dumps({"version": 2, "windows": [{"start": bad}], "future": HUGE}).encode()
+    path = _state(cfg)
+    path.write_bytes(content)
+    health, body = _health(cfg, driver, catalog, verifier)
+    assert (body["state"], body["reason"]) == ("disabled", "unsupported_schema")
+    assert path.read_bytes() == content and not path.with_name(H.FILE + ".corrupt").exists()
+
+
 def test_deep_nesting_is_corrupt_not_fatal(cfg, driver, catalog, verifier):
     content = b'{"version":1,"windows":' + b"[" * 100_000 + b"]" * 100_000 + b"}"
     path = _state(cfg)

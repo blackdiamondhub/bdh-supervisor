@@ -106,22 +106,25 @@ def _count(v):
     return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= MAX_COUNT else 0
 
 
-# Numbers a float can't hold (or NaN/Infinity) make the whole file corrupt: we never write them.
-def _parse_int(s):
-    if len(s.lstrip("-")) > 15:
-        raise ValueError("number out of range")
-    return int(s)
-
-
-def _parse_float(s):
-    v = float(s)
-    if not math.isfinite(v):
-        raise ValueError("number out of range")
-    return v
-
-
-def _no_constant(s):
-    raise ValueError("number out of range")
+# A schema-1 file holding a number no float can hold (or NaN/Infinity) is corrupt:
+# we never write one. Large finite numbers are left to the field validators.
+def _unrepresentable(data):
+    """Why ``data`` is corrupt ("number out of range"), or "" if every number is a float's."""
+    stack = [data]
+    while stack:  # iterative: nesting depth is whatever the parser allowed
+        v = stack.pop()
+        if isinstance(v, dict):
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+        elif isinstance(v, int) and not isinstance(v, bool):
+            try:
+                float(v)
+            except OverflowError:
+                return "number out of range"
+        elif isinstance(v, float) and not math.isfinite(v):
+            return "number out of range"
+    return ""
 
 
 def _opt_image(v):
@@ -259,7 +262,7 @@ class RebuildLog:
         try:
             if len(raw) > MAX_BYTES:
                 raise ValueError("oversized")
-            data = json.loads(raw, parse_int=_parse_int, parse_float=_parse_float, parse_constant=_no_constant)
+            data = json.loads(raw)
             if not isinstance(data, dict):
                 raise ValueError("not an object")
             version = data.get("version")
@@ -273,6 +276,10 @@ class RebuildLog:
             log.error("%s has schema %d, this supervisor knows %d; rebuild history is off",
                       self.path, version, SCHEMA)
             self.state, self.reason = "disabled", "unsupported_schema"
+            return
+        bad = _unrepresentable(data)
+        if bad:
+            self._quarantine(bad)
             return
         try:
             wins = data.get("windows") if isinstance(data.get("windows"), list) else []

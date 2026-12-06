@@ -211,7 +211,7 @@ The supervisor logs to its container's json-file, which goes with the container 
 * **Only nightly rebuilds** are recorded. An admin's `mode: rebuild` never is, even to the same build.
 * **Polls** are recorded only while an installed app's window is open.
 * **Loss:** events are queued and written by one background thread. Shutdown waits at most 2 s for it, and a write still pending then is abandoned. Nightly outcomes are also kept in `apps.json` (`upgrade.nightly`, `nightly_last`) and recovered into the history at startup. Skips and polls that were still queued are lost.
-* **Bad files:** a corrupt or oversized (over 1 MiB) file, or one holding a number a float can't represent (a huge integer, NaN or Infinity), is kept as `rebuilds.json.corrupt` and the history starts empty. Single invalid entries are dropped.
+* **Bad files:** a corrupt or oversized (over 1 MiB) file, or a schema-1 file holding a number a float can't represent (an integer too large for a float, NaN or Infinity), is kept as `rebuilds.json.corrupt` and the history starts empty. Single invalid entries are dropped.
 
 ### Leftover data
 
