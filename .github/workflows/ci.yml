@@ -70,11 +70,8 @@ jobs:
           path: .sdk
       - name: Audit runtime/requirements.txt
         run: |
-          if [ ! -x .sdk/builder/audit.sh ]; then
-            echo "::notice::bdh-sdk v0 has no builder/audit.sh yet; skipping"
-            exit 0
-          fi
-          bash .sdk/builder/audit.sh runtime/requirements.txt bdh-app-runtime warn build
+          set -euo pipefail
+          bash scripts/audit_gate.sh .sdk runtime/requirements.txt runtime warn build
 
   candidate-images:
     runs-on: ubuntu-latest

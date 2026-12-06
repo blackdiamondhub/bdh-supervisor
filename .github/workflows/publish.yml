@@ -15,6 +15,11 @@ concurrency:
   group: publish
   cancel-in-progress: false
 
+env:
+  # Dependency audit of the runtime base's lock: warn until the exit gate in
+  # bdh-sdk builder/README.md, then fail.
+  RUNTIME_AUDIT_MODE: warn
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -48,6 +53,19 @@ jobs:
             [ "$prerelease" = true ] || echo "$img:hub-api-$api"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: blackdiamondhub/bdh-sdk
+          ref: v0
+          path: .sdk
+      - name: Audit the runtime lock
+        # runtime/requirements.txt is the base's locked set. Audited here,
+        # before anything is pushed, so publication waits on it: in fail mode a
+        # finding (or a scan that can't run) publishes nothing; in warn mode it
+        # annotates and the run goes on (scripts/audit_gate.sh).
+        run: |
+          set -euo pipefail
+          bash scripts/audit_gate.sh .sdk runtime/requirements.txt runtime "$RUNTIME_AUDIT_MODE" build
       - name: bdh-app-runtime
         id: runtime
         uses: docker/build-push-action@v6
