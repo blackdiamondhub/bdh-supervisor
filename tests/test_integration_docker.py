@@ -453,6 +453,9 @@ async def test_quick_restarts_reopen_the_database(env):
                 driver.stop(APP)
     finally:
         driver.stop(APP)
+
+
+def _send(url, path, headers):
     req = urllib.request.Request(url + path, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
