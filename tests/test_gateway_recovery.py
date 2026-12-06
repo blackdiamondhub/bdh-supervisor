@@ -6,6 +6,9 @@
 - A hold never keeps the gateway off the committed token.
 - A hold survives a supervisor restart; an unreadable network list is
   "unknown", not a change.
+- A hold lasts only while the fallback is healthy (running, answering at .254,
+  on the committed token); otherwise the timed recovery takes over, and a
+  deadline set by a later failure is never cut short.
 - Backoff deadlines are checked at the point of retry, under the gateway lock.
 - App networks don't appear or go while the gateway is being verified.
 - A failed MAC lookup never stops an app from starting, and a MAC change
@@ -205,6 +208,117 @@ def test_an_unreadable_network_list_while_held_is_not_a_change(cfg):
         new.gateway_tick()
         new._ensure_gateway()
     assert not _creates(dk)
+
+
+# -- round 2: a hold lasts only while the fallback is healthy --------------------------
+
+def _rotation_falls_back_then_restore_times_out(cfg):
+    """The reviewer's case: rotation falls back on the uncommitted token, then the
+    forced restore's candidate never answers at the spare address."""
+    new, dk, clock = _swap_fails(cfg)
+    committed = _cred(new.cfg)["token"]
+    dk.attach_fails = 5
+    spare = {"calls": 0, "silent": True}
+    real = dk.ready
+
+    def ready(ip, timeout):
+        if ip == SPARE:
+            spare["calls"] += 1
+            if spare["calls"] > 1 and spare["silent"]:   # the rotation's candidate answered; the restore's doesn't
+                dk.events.append(("ready", ip))
+                return False
+        return real(ip, timeout)
+    new._ready = ready
+    with pytest.raises(DriverError):
+        new.rotate_gateway_token()
+    gw = dk.gateway()
+    assert gw["Config"]["Labels"][T.TOKEN_VERIFIER_LABEL] != T.token_verifier(committed)   # the scenario
+    return new, dk, clock, committed, spare
+
+
+def test_a_rotation_fallback_whose_restore_times_out_is_retried_after_the_deadline(cfg):
+    new, dk, clock, committed, spare = _rotation_falls_back_then_restore_times_out(cfg)
+    retry_in = new.gateway_health()["retry_in"]
+    spare["silent"] = False
+    dk.events.clear()
+    clock.t += retry_in - 1
+    new.gateway_tick()
+    assert not _creates(dk), "recovered before the deadline"
+    for _ in range(20):                         # 10 minutes of ticks, as in the reviewer's reproduction
+        clock.t += 30
+        new.gateway_tick()
+    assert _creates(dk), "no retry after the deadline"
+    _assert_running_on(new, dk, committed)
+    assert new.gateway_health()["state"] == "ok"
+    assert new._gw_held is None and not _hold_file(new).exists()
+
+
+def test_prepare_keeps_the_deadline_after_a_failed_restore(cfg):
+    """The deadline is never cut short, even with the gateway on an uncommitted
+    token: the timed path owns recovery."""
+    new, dk, clock, committed, spare = _rotation_falls_back_then_restore_times_out(cfg)
+    retry_in = new.gateway_health()["retry_in"]
+    spare["silent"] = False
+    _prepared(new)
+    dk.events.clear()
+    clock.t += retry_in - 1
+    new.prepare()
+    assert not _creates(dk), "prepare() recovered before the deadline"
+    clock.t += 1
+    new.prepare()
+    _assert_running_on(new, dk, committed)
+
+
+def test_a_stopped_held_fallback_is_recovered_by_the_tick(cfg):
+    new, dk, clock = _held(cfg)
+    dk.refuse_nets.clear()
+    dk.containers[T.GATEWAY_NAME]["State"]["Running"] = False
+    dk.events.clear()
+    clock.t += GATEWAY_HOLD_CHECK
+    assert new.gateway_tick()["state"] == "ok"
+    assert _creates(dk) and new._gw_held is None
+    assert dk.containers[T.GATEWAY_NAME]["State"]["Running"]
+
+
+def test_a_running_fallback_that_does_not_answer_is_not_serving_for_prepare(cfg):
+    new, dk, clock = _held(cfg)
+    dk.refuse_nets.clear()
+    silent = {"on": True}
+    real_ready, real_create = new._ready, new._create
+
+    def ready(ip, timeout):
+        if silent["on"] and ip == HOME:
+            dk.events.append(("ready", ip))
+            return False
+        return real_ready(ip, timeout)
+
+    def create(spec, start=False, stamp=None):
+        silent["on"] = False                    # the hung process goes with its container
+        return real_create(spec, start, stamp)
+    new._ready, new._create = ready, create
+    assert dk.containers[T.GATEWAY_NAME]["State"]["Running"]
+    dk.events.clear()
+    _prepared(new).prepare()
+    assert _creates(dk), "prepare() kept a silent fallback as if it were serving"
+    assert new._gw_held is None and new.gateway_health()["state"] == "ok"
+    assert dk.containers[T.GATEWAY_NAME]["Image"] == IDS[GW_NEXT]
+
+
+def test_a_healthy_hold_does_not_churn(cfg):
+    """Control: running, answering and on the committed token, the hold stays
+    through a day of ticks and hourly prepare() calls, and its health is checked."""
+    new, dk, clock = _held(cfg)
+    dk.refuse_nets.clear()                      # a retry would succeed; nothing asked for one
+    _prepared(new)
+    dk.events.clear()
+    for minute in range(24 * 60):
+        clock.t += 60
+        new.gateway_tick()
+        if minute % 60 == 0:
+            new.prepare()
+    assert not _creates(dk) and "stop" not in dk.kinds()
+    assert ("ready", HOME) in dk.events, "the hold's health was never checked"
+    assert new._gw_held is not None and dk.containers[T.GATEWAY_NAME]["Image"] == IDS[GW_REF]
 
 
 # -- 4. the backoff deadline is checked where the retry happens -------------------------

@@ -58,6 +58,7 @@ GATEWAY_STOP_TIMEOUT = 10
 GATEWAY_BACKOFF = (60, 120, 300, 900, 3600)
 # While a fallback is held, how often gateway_tick() lists the app networks to see a change.
 GATEWAY_HOLD_CHECK = 60
+HOLD_READY_TIMEOUT = 5      # a held fallback that can't answer /ready in this long loses its hold
 HOLD_FILE = "gateway.hold"
 # The gateway's own credential for gateway.egress_report (never logged or returned).
 TOKEN_FILE = "gateway.token"  # noqa: S105 - a file name; {"token", "epoch"}
@@ -224,11 +225,21 @@ class DockerDriver(RuntimeDriver):
         under the gateway lock, so a manual retry can't be overtaken by a tick
         that decided before it."""
         with self._gw_lock:
+            due = False
+            if self._gw_held is not None and self._gw_retry_at:
+                self._set_hold(None)      # a later failure set a deadline: the timed path owns recovery
             if self._gw_held is not None:
-                due = False
                 if self.clock() - self._gw_hold_checked >= GATEWAY_HOLD_CHECK:
                     self._gw_hold_checked = self.clock()
-                    due = self._hold_changed()
+                    if not self._held_healthy():
+                        # The hold spares only a healthy fallback. A stopped, silent or
+                        # wrong-token one is recovered now (a hold sets no deadline;
+                        # a failed recovery sets one through _gw_backoff()).
+                        log.warning("gateway: the held fallback stopped serving; recovering")
+                        self._set_hold(None)
+                        due = True
+                    else:
+                        due = self._hold_changed()
             else:
                 due = bool(self._gw_retry_at) and self.clock() >= self._gw_retry_at
             if due:
@@ -311,6 +322,12 @@ class DockerDriver(RuntimeDriver):
         verifier = ((attrs.get("Config") or {}).get("Labels") or {}).get(T.TOKEN_VERIFIER_LABEL, "")
         return not token or verifier == T.token_verifier(token)
 
+    def _held_healthy(self):
+        """A held fallback still earns its hold: running on the committed token
+        and answering /ready at .254."""
+        return (self._serving_on_committed_token()
+                and self._ready(T.host_ip(self.cfg, 255, T.GATEWAY_HOST), HOLD_READY_TIMEOUT))
+
     def _gw_hold(self, state, detail):
         """A swap fell back to the previous image, confirmed serving at .254: no
         timed retry (each one stops the running gateway). Retried when the
@@ -344,6 +361,7 @@ class DockerDriver(RuntimeDriver):
         delay = GATEWAY_BACKOFF[min(self._gw_failures, len(GATEWAY_BACKOFF) - 1)]
         self._gw_failures += 1
         self._gw_retry_at = self.clock() + delay
+        self._set_hold(None)          # a deadline and a hold never coexist: the timed retry wins
         self._gw_set(state, detail, retry_in=delay)
         log.warning("gateway %s: %s (retry in %ss)", state, detail, delay)
 
@@ -365,30 +383,29 @@ class DockerDriver(RuntimeDriver):
 
         Unless ``force`` (the manual retry, a credential restore, an app start
         with no gateway running) or a rotation, a held fallback or a backoff
-        deadline that hasn't passed only re-attaches the running gateway. Both
-        give way when the gateway isn't running on the committed token: that is
-        a repair, not a retry."""
+        deadline that hasn't passed only re-attaches the running gateway. A hold
+        lasts only while the fallback is healthy (running on the committed token,
+        answering at .254); otherwise it is dropped and recovery runs now. A
+        deadline is never cut short."""
         with self._gw_lock:
             if self._token_override is None:
                 self._recover_token()
             if not force and self._token_override is None:
-                serving = self._serving_on_committed_token()
                 if self._gw_held is not None:
-                    if serving and not self._hold_changed():
+                    if self._held_healthy() and not self._hold_changed():
                         # A held fallback: the hourly prepare() mustn't stop the running gateway again.
                         self._attach("held")
                         return False
-                    log.info("gateway: %s; retrying the update", "the gateway image or the app networks changed"
-                             if serving else "the held gateway isn't running on the committed token")
+                    log.info("gateway: the held fallback is unhealthy or what it waits on changed; "
+                             "recovering")
                     self._set_hold(None)
                 elif self._gw_retry_at and self.clock() < self._gw_retry_at:
-                    if serving:
-                        self._attach("backing off")
-                        return False
+                    # Before the deadline nothing is recreated, whatever the reason
+                    # (a failed pull, a silent candidate, a failed token restore).
                     attrs = self._gateway_attrs()
-                    if not (attrs and (attrs.get("State") or {}).get("Running")):
-                        return False   # nothing running: the timed retry (or an app start) brings it up
-                    log.info("gateway: not running on the committed token; repairing before the backoff ends")
+                    if attrs and (attrs.get("State") or {}).get("Running"):
+                        self._attach("backing off")
+                    return False
             ref = self.cfg.gateway_ref
             current = self._gateway_attrs()
             running = bool(current and (current.get("State") or {}).get("Running"))
