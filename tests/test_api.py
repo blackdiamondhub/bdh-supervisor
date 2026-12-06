@@ -191,10 +191,10 @@ REBUILT = image_for("hello", "1.0.0", "rebuilt")
 
 @pytest.mark.parametrize("bad", [
     {"expect_image": "alpine"}, {"expect_image": "evil@sha256:" + "0" * 63},
-    {"mode": "settings", "expect_image": REBUILT},
+    {"mode": "settings", "expect_image": "alpine"},
     {"generation": 0}, {"generation": 2 ** 31}, {"hub_builds": "maybe"},
 ])
-def test_expect_image_is_a_digest_and_not_for_settings(client, bad):
+def test_expect_image_is_a_digest(client, bad):
     """The hub names a build to compare against; it can never choose what is pulled."""
     assert client.put("/apps/hello", json=body(**bad)).status_code == 422
 
@@ -235,7 +235,17 @@ def test_a_ported_registry_pin_reaches_the_manager(client):
 
 
 def test_healthz_says_builds_are_paired(client):
-    assert client.get("/healthz").json()["paired_builds"] == 1
+    assert client.get("/healthz").json()["paired_builds"] == 2
+
+
+def test_a_settings_write_may_name_its_build(client):
+    """Paired builds 2: a token write names the build it is for (checked by the manager, not a 422)."""
+    assert client.put("/apps/hello", json=body(mode="settings", expect_image=REBUILT)).status_code != 422
+
+
+def test_an_unpinned_connector_install_is_a_400(client):
+    r = client.put("/apps/hello", json=body(hub_builds=True))
+    assert r.status_code == 400 and r.json()["kind"] == "expect_image_required"
 
 
 @pytest.mark.parametrize("bad", [

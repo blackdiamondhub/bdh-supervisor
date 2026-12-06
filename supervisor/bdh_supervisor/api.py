@@ -15,7 +15,7 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator
 
 from . import attest
 from .catalog import Catalog
@@ -48,7 +48,8 @@ class InstallRequest(BaseModel):
     auto_update: bool | None = Field(None, description="Nightly rebuilds on/off; None keeps the stored value.")
     expect_image: str | None = Field(
         None, max_length=512, pattern=IMAGE_PIN,
-        description="install and rebuild: the build the hub checked and minted the request's token for. "
+        description="The build the hub checked and minted the request's token for (install, rebuild, and "
+                    "settings that change the token or generation). "
                     "Resolved and compared before anything changes, never pulled by this name: a "
                     "mismatch is refused with image_mismatch.")
     generation: int | None = Field(None, ge=1, le=2 ** 31 - 1,
@@ -57,12 +58,6 @@ class InstallRequest(BaseModel):
         None, description="The hub drives this app's builds (an appliance connector): the nightly pass "
                           "only reports a new build, and every build change must name expect_image. "
                           "None keeps the stored value.")
-
-    @model_validator(mode="after")
-    def _expect_image_not_for_settings(self):
-        if self.expect_image is not None and self.mode == "settings":
-            raise ValueError("expect_image is for mode=install or mode=rebuild")
-        return self
 
     @field_validator("version")
     @classmethod
@@ -259,8 +254,10 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
                 "dns_isolation": _dns_summary(await manager.gateway_info()),
                 # Capability flag (hub M2): POST /apps/{id}/dispatch.
                 "dispatch": 1,
-                # Capability flag (hub M2): expect_image/generation on install and rollback, hub_builds.
-                "paired_builds": 1}
+                # Capability flag (hub M2): 1 = expect_image/generation on install and rollback, hub_builds;
+                # 2 = also on settings (a token write names its build), and a connector refuses any
+                # image or token write that doesn't name its build and generation.
+                "paired_builds": 2}
 
     @app.get("/gateway")
     async def gateway():
@@ -277,8 +274,8 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
         return {"apps": [manager.view(rec) for rec in manager.apps.values()]}
 
     @app.get("/apps/{app_id}")
-    async def get_app(app_id: str = Depends(app_id_param)):
-        return await manager.status(app_id)
+    async def get_app(app_id: str = Depends(app_id_param), settled: bool = False):
+        return await manager.status(app_id, settled)
 
     @app.put("/apps/{app_id}", status_code=202)
     async def put_app(body: InstallRequest, app_id: str = Depends(app_id_param)):

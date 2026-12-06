@@ -2142,3 +2142,84 @@ async def test_paired_requests_in_flight_across_an_update_and_a_rollback(env):
     assert {img for img, _, status in answers if status == 200} == set(builds[:2]), answers
     assert manager.get(APP)["generation"] == 1 and manager.get(APP)["image"] == builds[0]
     await manager.stop(APP)
+
+
+async def test_paired_no_unpinned_write_reaches_a_connector(env):
+    """Fail closed (hub M2): an image or token write for a connector that doesn't name its build and
+    generation is refused (400 expect_image_required) before Docker is touched: a fresh install creates
+    nothing, and the running connector (id, start time, image, token) stays exactly as it was."""
+    from bdh_supervisor.manager import RequestError
+
+    manager, images = env["manager"], env["images"]
+    builds = images["hello"]
+    if APP in manager.apps:
+        await manager.stop(APP)
+        await manager.delete(APP, purge_data=True)
+    with pytest.raises(RequestError) as err:
+        await manager.put(APP, {**_put_request(images["version"]), "generation": 1, "hub_builds": True})
+    assert (err.value.status, err.value.kind) == (400, "expect_image_required")
+    await asyncio.sleep(1)
+    assert APP not in manager.apps and _identity(env) is None, "an unpinned install created a container"
+
+    rec = await _paired_install(env, 0, TOKEN, 1)
+    before, record = _identity(env), json.loads(json.dumps(rec))
+    for req in ({**_put_request(images["version"]), "mode": "settings", "token": TOKEN_B, "generation": 2},
+                {**_put_request(images["version"]), "mode": "settings", "token": TOKEN_B,
+                 "expect_image": builds[0]},
+                {**_put_request(images["version"]), "mode": "rebuild", "token": TOKEN_B, "generation": 2}):
+        with pytest.raises(RequestError) as err:
+            await manager.put(APP, req)
+        assert (err.value.status, err.value.kind) == (400, "expect_image_required"), req
+    await asyncio.sleep(2)
+    assert _identity(env) == before and manager.get(APP) == record, "an unpinned write changed the connector"
+    await manager.stop(APP)
+
+
+async def test_paired_a_token_for_a_build_that_never_went_live_is_refused(env):
+    """An interrupted update: the hub minted TOKEN_B for build 1, which never went live; build 0 runs.
+    Its SETTINGS write names build 1: refused (image_mismatch), nothing restarts. The hub re-pairs with
+    what runs (build 0) and sends a token minted for it: applied, and the container runs it."""
+    from bdh_supervisor.manager import RequestError
+
+    manager, images = env["manager"], env["images"]
+    builds = images["hello"]
+    await _paired_install(env, 0, TOKEN, 1)
+    before = _identity(env)
+    with pytest.raises(RequestError) as err:
+        await manager.put(APP, {**_put_request(images["version"]), "mode": "settings", "token": TOKEN_B,
+                                "generation": 2, "expect_image": builds[1]})
+    assert (err.value.status, err.value.kind) == (409, "image_mismatch")
+    await asyncio.sleep(2)
+    assert _identity(env) == before, "a token for another build reached the container"
+    # Re-paired: a generation minted for build 0. Sent twice (a lost reply): the same outcome.
+    for _ in range(2):
+        await manager.put(APP, {**_put_request(images["version"]), "mode": "settings", "token": TOKEN_C,
+                                "generation": 3, "expect_image": builds[0]})
+    await _settled(manager, APP)
+    assert (await manager.start(APP, wait=True))["healthy"]
+    after = _identity(env)
+    assert after[2:] == (_image_id(env, builds[0]), _fp(TOKEN_C)), after
+    assert (manager.get(APP)["generation"], manager.get(APP)["image"]) == (3, builds[0])
+    await manager.stop(APP)
+
+
+async def test_paired_a_settled_read_waits_for_a_real_rollback(env):
+    """A rollback whose reply the hub lost: a settled read answers only once the restore finished, and
+    then names the restored build (what the hub needs before it undoes anything)."""
+    manager, catalog, images = env["manager"], env["catalog"], env["images"]
+    builds = images["hello"]
+    await _paired_install(env, 0, TOKEN, 1)
+    catalog.build = 1
+    await manager.put(APP, {**_put_request(images["version"]), "mode": "rebuild", "token": TOKEN_C,
+                            "generation": 3, "expect_image": builds[1]})
+    await _settled(manager, APP)
+    assert (await manager.start(APP, wait=True))["healthy"]
+    rolling = asyncio.create_task(manager.rollback(APP, builds[0], 1, TOKEN))
+    await asyncio.sleep(0)
+    assert manager.lock(APP).locked()  # the restore is running
+    view = await manager.status(APP, settled=True)  # answers once it is done, never mid-restore
+    await rolling
+    assert (view["settled"], view["image"], view["generation"]) == (True, builds[0], 1)
+    assert (await manager.start(APP, wait=True))["healthy"]
+    assert _identity(env)[2:] == (_image_id(env, builds[0]), _fp(TOKEN))
+    await manager.stop(APP)
