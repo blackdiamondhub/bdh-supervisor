@@ -86,8 +86,42 @@ def window_of(tz, now, start_hour, hours):
 
 # -- validation --------------------------------------------------------------
 
+MAX_TS = 4102444800.0      # 2100-01-01 UTC: anything later is damage, not a time
+MAX_COUNT = 10**9
+
+
 def _ts(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+    """A stored timestamp: a real, finite, non-negative number a float can hold.
+
+    JSON ints are unbounded; a huge one must not reach float() or math (#81 review).
+    """
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    if isinstance(v, int):
+        return 0 <= v <= MAX_TS
+    return math.isfinite(v) and 0 <= v <= MAX_TS
+
+
+def _count(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= MAX_COUNT else 0
+
+
+# Numbers a float can't hold (or NaN/Infinity) make the whole file corrupt: we never write them.
+def _parse_int(s):
+    if len(s.lstrip("-")) > 15:
+        raise ValueError("number out of range")
+    return int(s)
+
+
+def _parse_float(s):
+    v = float(s)
+    if not math.isfinite(v):
+        raise ValueError("number out of range")
+    return v
+
+
+def _no_constant(s):
+    raise ValueError("number out of range")
 
 
 def _opt_image(v):
@@ -133,7 +167,7 @@ def _clean_attempt(a):
         raise ValueError("attempt")
     return {"op": a["op"], "from": a.get("from"), "to": a.get("to"), "result": a["result"],
             "kind": a.get("kind", ""), "error_class": a.get("error_class"),
-            "started": a.get("started"), "at": float(a["at"])}
+            "started": float(a["started"]) if a.get("started") is not None else None, "at": float(a["at"])}
 
 
 def _clean_app(e):
@@ -175,11 +209,9 @@ def _clean_window(w):
             apps[app_id] = _clean_app(entry)
         except (ValueError, TypeError, KeyError):
             continue  # one bad entry doesn't cost the window
-    counts = [w.get(k) for k in ("polls_total", "apps_dropped")]
-    polls_total, dropped = (c if isinstance(c, int) and not isinstance(c, bool) and c >= 0 else 0
-                            for c in counts)
-    return {**info, "first_poll": w.get("first_poll") if _ts(w.get("first_poll")) else None,
-            "last_poll": w.get("last_poll") if _ts(w.get("last_poll")) else None,
+    polls_total, dropped = (_count(w.get(k)) for k in ("polls_total", "apps_dropped"))
+    return {**info, "first_poll": float(w["first_poll"]) if _ts(w.get("first_poll")) else None,
+            "last_poll": float(w["last_poll"]) if _ts(w.get("last_poll")) else None,
             "polls_total": max(polls_total, len(polls)), "polls": polls, "apps": apps, "apps_dropped": dropped}
 
 
@@ -227,14 +259,14 @@ class RebuildLog:
         try:
             if len(raw) > MAX_BYTES:
                 raise ValueError("oversized")
-            data = json.loads(raw)
+            data = json.loads(raw, parse_int=_parse_int, parse_float=_parse_float, parse_constant=_no_constant)
             if not isinstance(data, dict):
                 raise ValueError("not an object")
             version = data.get("version")
             if not isinstance(version, int) or isinstance(version, bool):
                 raise ValueError("no schema version")
-        except ValueError as exc:
-            self._quarantine(str(exc)[:60])
+        except (ValueError, RecursionError) as exc:
+            self._quarantine(str(exc)[:60] or type(exc).__name__)
             return
         if version != SCHEMA:
             # A newer (or older) supervisor's file: keep it as it is for that supervisor.
@@ -242,9 +274,13 @@ class RebuildLog:
                       self.path, version, SCHEMA)
             self.state, self.reason = "disabled", "unsupported_schema"
             return
-        wins = data.get("windows") if isinstance(data.get("windows"), list) else []
-        clean = [w for w in (_clean_window(w) for w in wins) if w is not None]
-        self.windows = self._trim(clean)
+        try:
+            wins = data.get("windows") if isinstance(data.get("windows"), list) else []
+            clean = [w for w in (_clean_window(w) for w in wins) if w is not None]
+            self.windows = self._trim(clean)
+        except Exception as exc:  # noqa: BLE001 - a bad history file must never stop the supervisor
+            self.windows = []
+            self._quarantine(type(exc).__name__)
 
     def _quarantine(self, why):
         log.error("%s is corrupt (%s); keeping it as %s.corrupt and starting empty", self.path, why, FILE)

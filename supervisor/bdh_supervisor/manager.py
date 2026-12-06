@@ -1766,15 +1766,21 @@ class Manager:
         available = self._detect(data, widened)
         self.last_poll = self.clock()
         self._emit_detected(opened, widened)
-        outcome = "detected" if available else "no_changes"
+        # Per window: what this poll found there, then what the pass actually did there.
+        outcomes = {w["key"]: "no_changes" for w in opened.values()}
+        for app_id, win in opened.items():
+            if (self.apps.get(app_id) or {}).get("rebuild_available"):
+                outcomes[win["key"]] = "detected"
         if apply and available:
-            outcome = await self._apply_pass(data, fetched_at, opened) or "applied"
-        self._emit_polls(opened, polled_at, trigger, outcome)
+            await self._apply_pass(data, fetched_at, opened, outcomes)
+        self._emit_polls(opened, polled_at, trigger, outcomes)
         return {"rebuild_available": self._available()}
 
     def _emit_polls(self, opened, at, trigger, outcome):
-        for win in {w["key"]: w for w in opened.values()}.values():
-            self._emit({"t": "poll", "win": win, "at": at, "trigger": trigger, "outcome": outcome})
+        """One poll record per open window; ``outcome`` is one for all, or a dict by window key."""
+        for key, win in {w["key"]: w for w in opened.values()}.items():
+            this = outcome.get(key, "no_changes") if isinstance(outcome, dict) else outcome
+            self._emit({"t": "poll", "win": win, "at": at, "trigger": trigger, "outcome": this})
 
     def _emit_detected(self, opened, widened):
         """What this poll's fresh catalog read found for the apps in their window."""
@@ -1897,10 +1903,17 @@ class Manager:
             return None
         return data, self.clock()
 
-    async def _apply_pass(self, data, fetched_at, opened=None):
+    async def _apply_pass(self, data, fetched_at, opened=None, outcomes=None):
         """Rebuild what's admitted, one app at a time. Returns "stopped" if a
-        catalog re-read failed part-way (the rest wait for the next poll)."""
+        catalog re-read failed part-way (the rest wait for the next poll).
+
+        ``outcomes`` (window key -> poll outcome, for the rebuild history) is
+        raised to "applied" for a window where a rebuild was actually started
+        and to "stopped" for one whose apps a failed re-read left undone.
+        Recording only: admission is the same with or without it.
+        """
         opened = opened or {}
+        outcomes = {} if outcomes is None else outcomes
         apps = self._available()
 
         def where(app_id):
@@ -1910,7 +1923,10 @@ class Manager:
 
         def stop(app_id):
             for left in (a for a in apps if a >= app_id):
-                self._emit_skip(left, where(left), "catalog unavailable", deferred=True)
+                win = where(left)
+                self._emit_skip(left, win, "catalog unavailable", deferred=True)
+                if win and win["key"] in outcomes:
+                    outcomes[win["key"]] = "stopped"
             return "stopped"
 
         for app_id in apps:
@@ -1948,6 +1964,8 @@ class Manager:
                 self._emit({"t": "started", "win": win, "app": app_id, "op": nightly["op"],
                             "version": ref.version, "from": nightly["from"], "to": ref.image,
                             "started": now, "at": now})
+                if win and win["key"] in outcomes and outcomes[win["key"]] != "stopped":
+                    outcomes[win["key"]] = "applied"
                 restart = await _uncancellable(self._upgrade(rec, ref), self)
             if self.closing:
                 return None  # start_pending is durable: the next boot starts it

@@ -2,7 +2,6 @@
 it survives the supervisor container being replaced."""
 import asyncio
 import json
-import math
 import os
 import subprocess
 import sys
@@ -423,6 +422,51 @@ async def test_two_zones_make_two_windows(manager, catalog, clock):
     assert set(view["windows"][0]["apps"]) == {"hello"} and set(view["windows"][1]["apps"]) == {"east"}
 
 
+async def test_a_pass_where_every_candidate_is_skipped_records_detected(manager, driver, catalog, clock):
+    """#81 review: entering the apply pass isn't applying; nothing started, so `detected`."""
+    await rebuilt(manager, catalog, auto_update=False)
+    await night(manager, clock)
+    w = win(flushed(manager))
+    assert w["apps"]["hello"]["last_skip"]["code"] == "auto_update_off"
+    assert [p["outcome"] for p in w["polls"]] == ["detected"] and pulls(driver) == [OLD]
+
+
+async def test_each_open_window_gets_its_own_poll_outcome(manager, driver, catalog, clock):
+    """#81 review: three windows open at once (three zones on UTC-7 in December). One rebuilds,
+    one only skips, one has nothing new: one poll each, each saying what happened there."""
+    await rebuilt(manager, catalog, "hello", slot=1, time_zone="America/Vancouver")
+    await rebuilt(manager, catalog, "west", slot=2, time_zone="America/Phoenix", auto_update=False)
+    await rebuilt(manager, catalog, "quiet", slot=3, time_zone="America/Whitehorse")
+    catalog.builds["quiet"] = ""
+    await night(manager, clock)
+    by_zone = {w["time_zone"]: w for w in flushed(manager)["windows"]}
+    outcomes = {z: [p["outcome"] for p in w["polls"]] for z, w in by_zone.items()}
+    assert outcomes == {"America/Vancouver": ["applied"], "America/Phoenix": ["detected"],
+                        "America/Whitehorse": ["no_changes"]}
+    assert by_zone["America/Vancouver"]["apps"]["hello"]["attempts"][0]["result"] == "rebuilt"
+    assert by_zone["America/Phoenix"]["apps"]["west"]["last_skip"]["code"] == "auto_update_off"
+    assert by_zone["America/Whitehorse"]["apps"] == {}
+
+
+async def test_a_stopped_pass_marks_only_the_windows_it_left_undone(manager, driver, catalog, clock):
+    """`a` (Vancouver) rebuilds, then the re-read fails: `b` (Phoenix) is deferred.
+    Vancouver applied; Phoenix stopped."""
+    await rebuilt(manager, catalog, "a", slot=1, time_zone="America/Vancouver")
+    await rebuilt(manager, catalog, "b", slot=2, time_zone="America/Phoenix")
+    driver.clock = clock
+    driver.pull_seconds = 90
+
+    def offline(app_id):
+        catalog.load_error = CatalogError("cannot fetch the catalog: offline")
+
+    driver.snapshot_hook = offline
+    await night(manager, clock)
+    by_zone = {w["time_zone"]: w for w in flushed(manager)["windows"]}
+    assert [p["outcome"] for p in by_zone["America/Vancouver"]["polls"]] == ["applied"]
+    assert [p["outcome"] for p in by_zone["America/Phoenix"]["polls"]] == ["stopped"]
+    assert by_zone["America/Phoenix"]["apps"]["b"]["last_skip"]["deferred"] is True
+
+
 # -- window identity ---------------------------------------------------------------
 
 def test_a_window_spanning_midnight_keeps_its_start_date():
@@ -505,11 +549,11 @@ def test_bad_fields_are_dropped_one_by_one(cfg, driver, catalog, verifier):
     ok_attempt = {"op": "a" * 12, "from": OLD, "to": NEW, "result": "rebuilt", "kind": "", "at": 5.0}
     windows = [
         {**good, "polls": [{"at": 1.0, "trigger": "scheduled", "outcome": "applied"},
-                           {"at": math.nan, "trigger": "scheduled", "outcome": "applied"}],
+                           {"at": -1.0, "trigger": "scheduled", "outcome": "applied"}],
          "apps": {"hello": {"attempts": [ok_attempt]},
                   "bad": {"attempts": [{**ok_attempt, "result": "bogus"}]},
                   "BAD ID": {"attempts": []},
-                  "nan": {"attempts": [{**ok_attempt, "at": math.inf}]},
+                  "late": {"attempts": [{**ok_attempt, "at": H.MAX_TS * 10}]},
                   "img": {"attempts": [{**ok_attempt, "to": "not-an-image"}]}}},
         {**good, "key": "nope"},
         {**good, "key": good["key"].replace("12-05", "12-04"), "start": "yesterday"},
@@ -520,6 +564,87 @@ def test_bad_fields_are_dropped_one_by_one(cfg, driver, catalog, verifier):
     w = body["windows"][0]
     assert set(w["apps"]) == {"hello"} and len(w["polls"]) == 1
     assert health["last_rebuild_window"]["rebuilt"] == 1
+
+
+def _small_file(**overrides):
+    """A small, otherwise valid history file with one rebuilt attempt; ``overrides``
+    replace a field by path ("window.start", "attempt.at", ...)."""
+    w = H.window_of(zone("America/Vancouver"), local_ts(NIGHT), 3, 1)
+    a = {"op": "a" * 12, "from": OLD, "to": NEW, "result": "rebuilt", "kind": "", "started": w["start"] + 60,
+         "at": w["start"] + 120}
+    window = {**w, "first_poll": w["start"] + 1, "last_poll": w["start"] + 2, "polls_total": 1, "apps_dropped": 0,
+              "polls": [{"at": w["start"] + 1, "trigger": "scheduled", "outcome": "applied"}],
+              "apps": {"hello": {"version": "1.0.0", "from": OLD, "detected": {"to": NEW, "at": w["start"] + 1},
+                                 "last_skip": None, "attempts": [a]}}}
+    parts = {"window": window, "attempt": a, "poll": window["polls"][0],
+             "detected": window["apps"]["hello"]["detected"]}
+    for path, value in overrides.items():
+        where, field = path.split(".")
+        parts[where][field] = value
+    return {"version": 1, "windows": [window]}
+
+
+HUGE = 10**400  # a valid JSON integer no float can hold
+NUMERIC = ["window.start", "window.end", "window.first_poll", "window.last_poll", "window.polls_total",
+           "window.apps_dropped", "attempt.at", "attempt.started", "poll.at", "detected.at"]
+
+
+@pytest.mark.parametrize("field", NUMERIC)
+def test_a_number_no_float_can_hold_is_corrupt_not_fatal(cfg, driver, catalog, verifier, field):
+    """#81 review: a huge integer raised OverflowError in the loader and stopped startup."""
+    content = json.dumps(_small_file(**{field: HUGE})).encode()
+    assert len(content) < 2048
+    path = _state(cfg)
+    path.write_bytes(content)
+    health, body = _health(cfg, driver, catalog, verifier)  # starts; /healthz and /rebuilds 200 with the token
+    assert health["last_rebuild_window"] is None
+    assert body["state"] == "ok" and body["windows"] == []
+    assert path.with_name(H.FILE + ".corrupt").read_bytes() == content
+
+
+@pytest.mark.parametrize("literal", [b"1e400", b"-1e400", b"NaN", b"Infinity", b"-Infinity"])
+def test_non_finite_numbers_are_corrupt(cfg, driver, catalog, verifier, literal):
+    content = json.dumps(_small_file(**{"attempt.at": 987654321})).encode().replace(b"987654321", literal)
+    assert literal in content
+    path = _state(cfg)
+    path.write_bytes(content)
+    _, body = _health(cfg, driver, catalog, verifier)
+    assert body["windows"] == [] and path.with_name(H.FILE + ".corrupt").exists()
+
+
+@pytest.mark.parametrize("field", NUMERIC)
+def test_the_validators_never_raise_on_huge_numbers(field):
+    """Belt and braces under the parser: the cleaners themselves reject, never raise."""
+    raw = _small_file(**{field: HUGE})["windows"][0]
+    out = H._clean_window(raw)  # must not raise OverflowError
+    if field in ("window.start", "window.end"):
+        assert out is None
+    elif field in ("window.polls_total", "window.apps_dropped"):
+        assert out[field.split(".")[1]] in (0, 1)
+    elif field in ("window.first_poll", "window.last_poll"):
+        assert out[field.split(".")[1]] is None
+    elif field == "poll.at":
+        assert out["polls"] == []
+    else:
+        assert out["apps"] == {}
+
+
+def test_out_of_range_numbers_are_dropped_as_fields(cfg, driver, catalog, verifier):
+    """Representable but impossible values (a timestamp after 2100, a negative count) lose
+    just that field or entry, as other bad fields do; the file isn't corrupt."""
+    content = _small_file(**{"window.polls_total": -5, "window.apps_dropped": 10**12, "attempt.at": H.MAX_TS + 1})
+    _state(cfg).write_text(json.dumps(content))
+    _, body = _health(cfg, driver, catalog, verifier)
+    w = body["windows"][0]
+    assert (w["polls_total"], w["apps_dropped"], w["apps"]) == (1, 0, {})
+
+
+def test_deep_nesting_is_corrupt_not_fatal(cfg, driver, catalog, verifier):
+    content = b'{"version":1,"windows":' + b"[" * 100_000 + b"]" * 100_000 + b"}"
+    path = _state(cfg)
+    path.write_bytes(content)
+    _, body = _health(cfg, driver, catalog, verifier)
+    assert body["windows"] == [] and path.with_name(H.FILE + ".corrupt").exists()
 
 
 async def test_an_unsupported_schema_is_kept_and_recording_stops(cfg, driver, catalog, verifier, clock):

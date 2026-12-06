@@ -198,7 +198,7 @@ The supervisor logs to its container's json-file, which goes with the container 
   * `key`: `<zone>|<local date it started>|<HH>+<N>h`. A window that spans midnight or a DST change keeps its start date. Changing the window configuration starts a new key.
   * `time_zone`, `window`, and `start` and `end` (Unix time).
   * `first_poll`, `last_poll` and `polls_total`.
-  * `polls`: the last 12 polls, `{at, trigger: startup|refresh|scheduled, outcome: no_changes|detected|applied|fetch_failed|stopped}`.
+  * `polls`: the last 12 polls, `{at, trigger: startup|refresh|scheduled, outcome: no_changes|detected|applied|fetch_failed|stopped}`. The outcome is for that window only: `applied` means a rebuild was started there, `detected` means something new was found but nothing started (for example, every candidate was skipped), and `stopped` means a failed catalog re-read left some of its apps for the next poll.
   * `apps` (at most 48; `apps_dropped` counts the rest).
 * **App entries:** `{id: {version, from, detected, last_skip, attempts}}`.
   * `from`: the image the app ran.
@@ -211,7 +211,7 @@ The supervisor logs to its container's json-file, which goes with the container 
 * **Only nightly rebuilds** are recorded. An admin's `mode: rebuild` never is, even to the same build.
 * **Polls** are recorded only while an installed app's window is open.
 * **Loss:** events are queued and written by one background thread. Shutdown waits at most 2 s for it, and a write still pending then is abandoned. Nightly outcomes are also kept in `apps.json` (`upgrade.nightly`, `nightly_last`) and recovered into the history at startup. Skips and polls that were still queued are lost.
-* **Bad files:** a corrupt or oversized (over 1 MiB) file is kept as `rebuilds.json.corrupt` and the history starts empty. Single invalid entries are dropped.
+* **Bad files:** a corrupt or oversized (over 1 MiB) file, or one holding a number a float can't represent (a huge integer, NaN or Infinity), is kept as `rebuilds.json.corrupt` and the history starts empty. Single invalid entries are dropped.
 
 ### Leftover data
 
