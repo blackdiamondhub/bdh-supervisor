@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import templates as T
 from .attest import AttestationError, NoVerification
-from .catalog import CatalogError, min_hub, same_image
+from .catalog import CatalogError, asks_unlimited_ha, min_hub, same_image
 from .driver import DriverError
 from .hublevel import HubLevel
 from .models import (
@@ -605,6 +605,16 @@ class Manager:
                 await self._refuse_newer(prev.get("manifest"), app_id, prev.get("version"))
             except CatalogError as exc:
                 raise ConflictError(str(exc)) from exc
+            if asks_unlimited_ha(prev.get("manifest")):
+                # Asked live, before anything is stopped or restored: a hub
+                # whose HA limits are on (or that can't answer) never gets an
+                # unlimited version back this way.
+                legacy = await asyncio.to_thread(self.hub_probe.legacy_ha)
+                if legacy is not True:
+                    why = ("the hub isn't answering" if legacy is None
+                           else "the hub no longer lets it control Home Assistant without limits")
+                    raise ConflictError(f"{app_id} {prev.get('version')} can't be restored: it asks for "
+                                        f"unlimited Home Assistant access and {why}")
             # The restore and the record that says so finish together.
             restart = await _uncancellable(self._roll_back(rec, prev), self)
         if restart:
@@ -993,6 +1003,8 @@ class Manager:
         async with lock:
             now = self.clock()
             plan = self.plan(rec)
+            if await self._stop_if_hub_too_old(rec, plan):
+                return
             if rec["desired"] != RUNNING:
                 return
             if rec.get("start_pending"):
@@ -1011,20 +1023,6 @@ class Manager:
                 self.save()
                 return
             if state.running and not down:
-                need = min_hub(rec.get("manifest"))
-                if need > 0:
-                    lvl, definite = await asyncio.to_thread(self.hub_probe.get)
-                    if definite and need > lvl:
-                        # The hub was downgraded under a running app it can't
-                        # police (its older broker would give it broader access):
-                        # stop it. Only on a definite answer: a hub restarting
-                        # (no answer) doesn't stop anything. It starts again
-                        # (with backoff) once the hub is new enough.
-                        log.warning("%s needs hub level %s, the hub is at %s; stopping", app_id, need, lvl)
-                        await self._docker("stop", app_id)
-                        self._record_failure(rec, f"{app_id} {rec.get('installed_version')} needs a newer hub")
-                        self.save()
-                        return
                 if (state.stale_companions or state.outdated) and now >= rec.get("next_start", 0):
                     # prepare() re-pulled a companion tag (e.g. a bdh-aec fix), or
                     # the containers were made from an older spec (e.g. a supervisor
@@ -1054,6 +1052,32 @@ class Manager:
             if now < rec["next_start"]:
                 return
             await _uncancellable(self._start(rec, plan), self)
+
+    async def _stop_if_hub_too_old(self, rec, plan):
+        """Before any lifecycle recovery (a pending start, a dead companion,
+        a backoff restart, whatever is desired): a version that needs a newer
+        hub than the one that runs now (a hub downgraded under it: its older
+        broker would give it broader access) is stopped if any of its
+        containers (the app or a companion) runs. Only on a definite answer:
+        a hub restarting (no answer) doesn't stop anything. ``_start`` asks
+        again before it starts anything, so it comes back (with backoff) once
+        the hub is new enough. Returns True when it stopped it."""
+        need = min_hub(rec.get("manifest"))
+        if need <= 0:
+            return False
+        state = await asyncio.to_thread(self.driver.state, rec["app_id"], plan)
+        if not (state.running or any((state.companions or {}).values())):
+            return False
+        lvl, definite = await asyncio.to_thread(self.hub_probe.get)
+        if not definite or need <= lvl:
+            return False
+        app_id = rec["app_id"]
+        log.warning("%s needs hub level %s, the hub is at %s; stopping", app_id, need, lvl)
+        await self._docker("stop", app_id)
+        rec["start_pending"] = False
+        self._record_failure(rec, f"{app_id} {rec.get('installed_version')} needs a newer hub")
+        self.save()
+        return True
 
     async def resume(self):
         """Finish upgrades a restart interrupted (Watchtower may restart us mid-way)."""

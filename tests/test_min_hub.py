@@ -335,3 +335,128 @@ def test_healthz_flags_and_the_ignored_put_level(cfg, driver, catalog, verifier)
         assert view["token_id"] == hashlib.sha256(TOKEN.encode()).hexdigest()[:16]
         assert TOKEN not in str(view)
         assert "hub_level" not in view
+
+
+# -- every running scoped container, before any lifecycle recovery -----------------
+
+async def _running_scoped(manager, driver, hub, **manifest):
+    driver.manifest_for("hello", min_hub=1, **manifest)
+    hub.value = 1
+    rec = await installed(manager)
+    await manager.start("hello", wait=False)
+    assert driver.state("hello").running
+    return rec
+
+
+async def test_a_downgrade_stops_an_app_whose_companion_failed(manager, catalog, driver, clock, hub):
+    rec = await _running_scoped(manager, driver, hub, companions=["go2rtc"])
+    # The companion died: the usual recovery would restart the set. The hub
+    # was downgraded first, so it is stopped instead and never restarted.
+    driver.containers["hello"]["companions"]["go2rtc"] = False
+    hub.value = 0
+    starts = len(driver.started())
+    await manager.reconcile_app("hello")
+    assert not driver.state("hello").running and "needs a newer hub" in rec["error"]
+    clock.advance(10_000)
+    await manager.reconcile_app("hello")
+    assert len(driver.started()) == starts and not driver.state("hello").running
+
+
+async def test_a_downgrade_stops_a_companion_left_running(manager, catalog, driver, clock, hub):
+    rec = await _running_scoped(manager, driver, hub, companions=["go2rtc"])
+    # Only the companion runs (the app exited): still stopped, not restarted.
+    driver.containers["hello"]["running"] = False
+    hub.value = 0
+    await manager.reconcile_app("hello")
+    assert ("stop", "hello") in driver.calls[-3:] and "needs a newer hub" in rec["error"]
+    assert not any(driver.state("hello").companions.values())
+
+
+async def test_a_downgrade_stops_a_running_app_with_a_pending_start(manager, catalog, driver, clock, hub):
+    rec = await _running_scoped(manager, driver, hub)
+    rec["start_pending"] = True  # an interrupted restart: recovery would finish it
+    hub.value = 0
+    starts = len(driver.started())
+    await manager.reconcile_app("hello")
+    assert not driver.state("hello").running and rec["start_pending"] is False
+    assert len(driver.started()) == starts and "needs a newer hub" in rec["error"]
+
+
+async def test_a_downgrade_stops_a_running_app_even_when_not_desired(manager, catalog, driver, hub):
+    from bdh_supervisor.manager import IDLE
+
+    rec = await _running_scoped(manager, driver, hub)
+    rec["desired"] = IDLE  # e.g. an idle stop that didn't take
+    hub.value = 0
+    await manager.reconcile_app("hello")
+    assert not driver.state("hello").running
+
+
+async def test_no_answer_stops_nothing_whatever_the_state(manager, catalog, driver, hub):
+    rec = await _running_scoped(manager, driver, hub)
+    rec["start_pending"] = True
+    hub.value, hub.definite = 0, False
+    await manager.reconcile_app("hello")
+    assert ("stop", "hello") not in driver.calls
+
+
+# -- rollback to a version that asks for unlimited HA access ----------------------
+
+async def _two_versions(manager, driver, hub, old_perms, new_perms):
+    hub.value = 1
+    driver.manifest_for("hello", permissions=old_perms)
+    await installed(manager)
+    driver.manifest_for("hello", permissions=new_perms)
+    await manager.put("hello", request(version="1.1.0"))
+    await settle(manager)
+    rec = manager.apps["hello"]
+    assert rec["installed_version"] == "1.1.0" and rec["previous"]["snapshot"]
+    return rec
+
+
+@pytest.mark.parametrize("legacy, definite", [(False, True), (None, False)])
+async def test_rollback_to_an_unlimited_version_is_refused_before_anything_is_restored(
+        manager, catalog, driver, hub, legacy, definite):
+    rec = await _two_versions(manager, driver, hub, ["ha.call:switch.turn_on"],
+                              ["ha.call:switch.turn_on@switch.tv_*"])
+    hub.legacy, hub.definite = legacy, definite
+    stops = len(driver.named("stop"))
+    with pytest.raises(ConflictError, match="unlimited Home Assistant access"):
+        await manager.rollback("hello")
+    assert not driver.named("restore") and len(driver.named("stop")) == stops
+    assert rec["installed_version"] == "1.1.0"
+
+
+async def test_rollback_to_an_unlimited_version_goes_ahead_while_the_hub_accepts_it(manager, catalog, driver, hub):
+    rec = await _two_versions(manager, driver, hub, ["ha.call:switch.turn_on"],
+                              ["ha.call:switch.turn_on@switch.tv_*"])
+    hub.legacy = True  # log mode with legacy acceptance on (or an older hub)
+    await manager.rollback("hello")
+    assert rec["installed_version"] == "1.0.0"
+
+
+async def test_rollback_to_a_scoped_version_is_not_asked_about(manager, catalog, driver, hub):
+    rec = await _two_versions(manager, driver, hub, ["ha.call:switch.turn_on@switch.a"],
+                              ["ha.call:switch.turn_on@switch.a", "ha.read:switch.*"])
+    hub.legacy = False
+    await manager.rollback("hello")
+    assert rec["installed_version"] == "1.0.0"
+
+
+@pytest.mark.parametrize("body, want", [
+    ({"hub_level": 1, "legacy_ha": True}, True),
+    ({"hub_level": 1, "legacy_ha": False}, False),
+    ({"hub_level": 1, "legacy_ha": "yes"}, False),
+    ({"hub_level": 1}, False),       # a scoped hub that couldn't say: no
+    ({"hub_level": 0}, True),        # an older hub: today's behaviour
+    ({}, True),
+])
+def test_legacy_ha_probe(body, want):
+    opener, _ = probe_with(json.dumps(body).encode())
+    assert HubLevel(Config(), opener=opener).legacy_ha() is want
+
+
+@pytest.mark.parametrize("reply, want", [(http_error(404), True), (http_error(502), None), (OSError("x"), None)])
+def test_legacy_ha_probe_without_an_answer(reply, want):
+    opener, _ = probe_with(reply)
+    assert HubLevel(Config(), opener=opener).legacy_ha() is want

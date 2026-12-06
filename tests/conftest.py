@@ -28,6 +28,11 @@ class FakeHub:
 
     def __init__(self, level=0, definite=True):
         self.value, self.definite, self.asks = level, definite, 0
+        self.legacy = True  # what the hub's level answer says about legacy_ha
+
+    def legacy_ha(self):
+        self.asks += 1
+        return self.legacy if self.definite else None
 
     def get(self, fresh=False):
         self.asks += 1
@@ -263,6 +268,7 @@ class FakeDriver(RuntimeDriver):
         if app_id in self.containers:
             self.containers[app_id]["running"] = False
             self.containers[app_id]["exit"] = 0
+            self.containers[app_id]["companions"] = {n: False for n in self.containers[app_id]["companions"]}
 
     def remove(self, app_id, purge_data=False):
         self.calls.append(("remove", app_id, purge_data))

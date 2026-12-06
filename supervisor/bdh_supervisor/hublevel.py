@@ -33,6 +33,7 @@ class HubLevel:
         self.clock = clock
         self._lock = threading.Lock()
         self._hit = None  # (at, level, definite)
+        self._legacy = None  # what the last answer said about legacy_ha
 
     def get(self, fresh=False):
         """``(level, definite)``."""
@@ -49,7 +50,26 @@ class HubLevel:
     def level(self):
         return self.get()[0]
 
+    def legacy_ha(self):
+        """Whether the hub that runs now lets a version that asks for
+        unlimited Home Assistant access run (asked live): True for an older
+        hub that doesn't police it (no route, or no ``legacy_ha`` in a
+        definite answer), the hub's own answer otherwise, None when the hub
+        doesn't answer."""
+        _level, definite = self.get(True)
+        if not definite:
+            return None
+        with self._lock:
+            return self._legacy
+
     def _ask(self):
+        self._legacy = None
+        level, definite = self._ask_level()
+        if definite and self._legacy is None:
+            self._legacy = True  # an older hub (or one that left it out): today's behaviour
+        return level, definite
+
+    def _ask_level(self):
         try:
             with self.opener(self.url, timeout=TIMEOUT_S) as resp:
                 raw = resp.read(MAX_BODY + 1)
@@ -68,6 +88,13 @@ class HubLevel:
         level = body.get("hub_level") if isinstance(body, dict) else None
         if not isinstance(level, int) or isinstance(level, bool) or level < 0:
             return 0, True
+        if "legacy_ha" in body:
+            # A hub that has the field but can't tell (its DB down) leaves it
+            # out; one that sends anything but true is read as no.
+            self._legacy = body["legacy_ha"] is True
+        elif level > 0:
+            # A hub that polices HA scope but couldn't say: not allowed.
+            self._legacy = False
         return level, True
 
 
@@ -79,11 +106,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 class FixedLevel:
     """A hub level that doesn't ask anything (tests, or no broker configured)."""
 
-    def __init__(self, level=0, definite=True):
-        self.value, self.definite = level, definite
+    def __init__(self, level=0, definite=True, legacy=True):
+        self.value, self.definite, self.legacy = level, definite, legacy
 
     def get(self, fresh=False):
         return self.value, self.definite
+
+    def legacy_ha(self):
+        return self.legacy if self.definite else None
 
     def level(self):
         return self.value

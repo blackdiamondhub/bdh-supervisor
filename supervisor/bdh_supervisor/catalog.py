@@ -138,6 +138,16 @@ def min_hub(doc):
     return level
 
 
+def asks_unlimited_ha(manifest):
+    """Whether ``manifest`` asks for an unlimited Home Assistant call grant
+    (``ha.call:<service>`` with no ``@`` target list): a version the hub may
+    refuse to let run once its HA limits are on."""
+    perms = (manifest or {}).get("permissions") if isinstance(manifest, dict) else None
+    if not isinstance(perms, list):
+        return False
+    return any(isinstance(p, str) and p.startswith("ha.call:") and "@" not in p for p in perms)
+
+
 class _Level:
     """A hub level given as an int or a callable (the live probe), asked at
     most once and only when an entry actually states a ``min_hub``."""
