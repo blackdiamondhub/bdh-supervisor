@@ -274,6 +274,12 @@ class Manager:
             try:
                 while True:
                     with self._inspect_guard:
+                        # A waiter past its deadline never takes a thread, even one that freed just now:
+                        # the deadline is checked before any queued grant (only a first try, which
+                        # waited for nothing, may take a free thread at its deadline: slot_wait=0).
+                        now = time.monotonic()
+                        if queued and now >= until:
+                            raise StateUnknown(app_id, "Docker inspections are backed up")
                         # First come, first served: a free thread goes to the longest waiter.
                         if self._inspecting < INSPECT_WORKERS and (not self._inspect_waiters
                                                                     or self._inspect_waiters[0] is me):
@@ -285,9 +291,10 @@ class Manager:
                         if not queued:
                             self._inspect_waiters.append(me)
                             queued = True
-                    if time.monotonic() >= until:
+                    left = until - time.monotonic()
+                    if left <= 0:
                         raise StateUnknown(app_id, "Docker inspections are backed up")
-                    await asyncio.sleep(INSPECT_SLOT_POLL)
+                    await asyncio.sleep(min(INSPECT_SLOT_POLL, left))
             finally:
                 if queued:
                     with self._inspect_guard:

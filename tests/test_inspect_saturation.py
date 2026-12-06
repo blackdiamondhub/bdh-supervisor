@@ -174,6 +174,66 @@ async def test_negative_control_failing_at_once_on_a_busy_pool_refuses_healthy_r
     assert unknown and all("backed up" in why for _, why in unknown)
 
 
+class _SleepHook:
+    """``manager``'s ``asyncio`` with its ``sleep`` (the slot wait's poll) followed by ``after()``; the
+    rest is the real module."""
+
+    def __init__(self, after):
+        self._after = after
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    async def sleep(self, delay, *args):
+        await asyncio.sleep(delay, *args)
+        self._after()
+
+
+def _freed_when(manager, monkeypatch, when):
+    """A full pool whose threads free the first time a slot-wait poll returns at or after ``when()``
+    (monotonic), before the waiter looks again."""
+    import bdh_supervisor.manager as mgr
+
+    def after():
+        if time.monotonic() >= when():
+            with manager._inspect_guard:
+                manager._inspecting = 0
+
+    monkeypatch.setattr(mgr, "asyncio", _SleepHook(after))
+
+
+async def test_a_waiter_past_its_deadline_never_takes_a_thread_that_frees_late(
+        manager, driver, catalog, monkeypatch):
+    """The class (reviewer, #85): the deadline is checked before any queued grant. A thread that frees
+    just after the waiter's slot wait ran out (before it looked again) goes unused: StateUnknown, and the
+    driver is never called."""
+    await rebuilt(manager, catalog)
+    calls = []
+    wait = 0.1
+    deadline = []
+    _freed_when(manager, monkeypatch, lambda: deadline[0])
+    with _Saturated(manager):
+        deadline.append(time.monotonic() + wait)
+        with pytest.raises(StateUnknown):
+            await manager._inspect("hello", lambda *_: calls.append(1), "hello", slot_wait=wait)
+    assert calls == []
+    assert not manager._inspect_waiters
+
+
+async def test_control_a_thread_that_frees_within_the_wait_is_taken(manager, driver, catalog, monkeypatch):
+    """The same harness with the thread freeing before the deadline: the waiter takes it and the driver
+    runs (so the test above can see a late grant)."""
+    await rebuilt(manager, catalog)
+    calls = []
+    wait = 0.5
+    start = []
+    _freed_when(manager, monkeypatch, lambda: start[0] + 0.05)
+    with _Saturated(manager):
+        start.append(time.monotonic())
+        await manager._inspect("hello", lambda *_: calls.append(1), "hello", slot_wait=wait)
+    assert calls == [1]
+
+
 async def test_the_slot_wait_stays_within_the_callers_own_timeout(manager, driver, catalog):
     await rebuilt(manager, catalog)
     with _Saturated(manager):
