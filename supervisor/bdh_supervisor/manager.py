@@ -970,7 +970,11 @@ class Manager:
             rec["last_activity"] = self.clock()
             status, content_type, data = await _uncancellable(asyncio.to_thread(
                 self.driver.forward, self.plan(rec), method, path, headers, body, timeout), self)
-            return {"status": status, "content_type": content_type, "body": data, "image": rec["image"]}
+            # The identity of the container that answered, checked above under the lock it is still held
+            # by: its build and the fingerprint of the token it runs. The hub commits the answer only if
+            # both are the ones it approved.
+            return {"status": status, "content_type": content_type, "body": data, "image": rec["image"],
+                    "token_fp": state.token_fp}
 
     def _record_failure(self, rec, reason):
         rec["failures"] = rec.get("failures", 0) + 1

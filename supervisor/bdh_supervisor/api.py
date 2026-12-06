@@ -189,7 +189,10 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
 
     @app.exception_handler(NotFoundError)
     async def _not_found(_request, exc):
-        return JSONResponse({"detail": f"unknown app {exc}"}, status_code=404)
+        # The explicit body names the app the supervisor doesn't know (hub M2): only this answer
+        # confirms an app is gone. Any other 404 (a missing route, a proxy) confirms nothing.
+        return JSONResponse({"error": "app_not_found", "app": str(exc), "detail": f"unknown app {exc}"},
+                            status_code=404)
 
     @app.exception_handler(ConflictError)
     async def _conflict(_request, exc):

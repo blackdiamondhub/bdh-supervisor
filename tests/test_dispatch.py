@@ -9,6 +9,7 @@ import asyncio
 import base64
 import http.server
 import threading
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,7 +17,7 @@ from fastapi.testclient import TestClient
 from bdh_supervisor import docker_driver
 from bdh_supervisor import templates as T
 from bdh_supervisor.api import create_app
-from bdh_supervisor.driver import DriverError
+from bdh_supervisor.driver import DriverError, token_fingerprint
 from bdh_supervisor.manager import Manager, RequestError
 
 from .conftest import SUP_TOKEN, image_for
@@ -306,3 +307,106 @@ def test_the_docker_driver_reports_no_answer(cfg, monkeypatch):
     monkeypatch.setattr(T, "upstream", lambda cfg, plan: "http://127.0.0.1:1")
     with pytest.raises(DriverError):
         real_driver(cfg).forward(_Plan, "POST", "/x", SIGNED, b"", 2)
+
+
+# -- the identity that answered (hub M2) ----------------------------------------------
+
+async def test_the_reply_names_the_token_the_answering_container_runs(manager, driver, catalog):
+    """The hub commits an answer only if the build AND the token that produced it are the ones it
+    approved, so the reply carries the token's fingerprint (never the token)."""
+    await rebuilt(manager, catalog)
+    token = driver.containers["hello"]["plan"].token
+    out = await call(manager)
+    assert out["token_fp"] == token_fingerprint(token) and len(out["token_fp"]) == 32
+    assert token not in repr(out)
+    driver.containers["hello"]["token"] = "f" * 64  # a container recreated with another token
+    assert (await call(manager))["token_fp"] == token_fingerprint("f" * 64) != token_fingerprint(token)
+
+
+def test_the_docker_state_reads_the_token_from_the_container_env():
+    attrs = {"Config": {"Env": ["A=1", "BDH_APP_TOKEN=" + "a" * 64, "B=2"]}}
+    assert docker_driver._container_token_fp(attrs) == token_fingerprint("a" * 64)
+    assert docker_driver._container_token_fp({"Config": {"Env": ["A=1"]}}) == ""
+    assert docker_driver._container_token_fp({}) == ""
+    assert token_fingerprint("") == ""
+
+
+# -- a total deadline (hub M2) ----------------------------------------------------------
+
+class _Drip(http.server.BaseHTTPRequestHandler):
+    """Answers one byte every 0.2 s for ever: a per-read socket timeout never fires."""
+    closed = threading.Event()
+    sent = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        try:
+            for _ in range(200):
+                self.wfile.write(b"x")
+                self.wfile.flush()
+                _Drip.sent.append(time.monotonic())
+                time.sleep(0.2)
+        except OSError:
+            _Drip.closed.set()
+
+
+@pytest.fixture
+def drip_server(monkeypatch):
+    _Drip.closed.clear()
+    _Drip.sent.clear()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Drip)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setattr(T, "upstream", lambda cfg, plan: f"http://127.0.0.1:{server.server_port}")
+    yield server
+    server.shutdown()
+
+
+def test_a_slow_drip_answer_is_cut_at_the_total_deadline(cfg, drip_server):
+    start = time.monotonic()
+    with pytest.raises(DriverError, match="no answer within"):
+        real_driver(cfg).forward(_Plan, "POST", "/x", SIGNED, b"", 1)
+    assert time.monotonic() - start < 1.8
+    # The connection was torn down: the app's next write fails and nothing keeps running against it.
+    assert _Drip.closed.wait(3)
+    count = len(_Drip.sent)
+    time.sleep(0.6)
+    assert len(_Drip.sent) == count
+
+
+def test_each_forward_uses_a_fresh_connection(cfg, app_server, monkeypatch):
+    made = []
+    real = docker_driver.http.client.HTTPConnection
+
+    def track(*a, **kw):
+        conn = real(*a, **kw)
+        made.append(conn)
+        return conn
+
+    monkeypatch.setattr(docker_driver.http.client, "HTTPConnection", track)
+    drv = real_driver(cfg)
+    drv.forward(_Plan, "POST", "/x", SIGNED, b"a", 5)
+    drv.forward(_Plan, "POST", "/x", SIGNED, b"b", 5)
+    assert len(made) == 2 and all(c.sock is None for c in made)
+
+
+async def test_a_slow_drip_releases_the_apps_lock_by_the_deadline(manager, driver, catalog, cfg, drip_server):
+    """Through Manager.dispatch: the lock every container change takes is free again once the
+    deadline passes, and the dripping app has been cut off."""
+    await rebuilt(manager, catalog)
+    real = real_driver(cfg)
+    driver.forward = lambda plan, method, path, headers, body, timeout: real.forward(
+        plan, method, path, headers, body, timeout)
+    start = time.monotonic()
+    with pytest.raises(DriverError, match="no answer within"):
+        await manager.dispatch("hello", OLD, "POST", "/x", SIGNED, b"", 1)
+    assert time.monotonic() - start < 2.5
+    assert not manager.lock("hello").locked()
+    assert _Drip.closed.wait(3)

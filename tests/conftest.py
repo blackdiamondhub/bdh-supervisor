@@ -5,7 +5,7 @@ import pytest
 
 from bdh_supervisor import templates as T
 from bdh_supervisor.config import Config
-from bdh_supervisor.driver import ContainerState, DriverError, RuntimeDriver
+from bdh_supervisor.driver import ContainerState, DriverError, RuntimeDriver, token_fingerprint
 from bdh_supervisor.manager import zone
 from bdh_supervisor.models import ImageRef
 
@@ -223,7 +223,7 @@ class FakeDriver(RuntimeDriver):
             raise DriverError(self.start_error)
         self._ensure_volume(plan.app_id, "data")
         self.containers[plan.app_id] = {"running": True, "plan": plan, "exit": None, "oom": False,
-                                        "image": self.image_id(plan.image),
+                                        "image": self.image_id(plan.image), "token": plan.token,
                                         "companions": {n: True for n in plan.companions}, "stale": [],
                                         "outdated": []}
 
@@ -249,6 +249,7 @@ class FakeDriver(RuntimeDriver):
             return ContainerState()
         return ContainerState(exists=True, running=c["running"], exit_code=c["exit"], oom_killed=c["oom"],
                               image_id=c["image"], status="running" if c["running"] else "exited",
+                              token_fp=token_fingerprint(c.get("token") or ""),
                               companions=dict(c["companions"]), stale_companions=list(c["stale"]),
                               outdated=list(c["outdated"]) if plan else [])
 

@@ -4,12 +4,22 @@ The manager only talks to a :class:`RuntimeDriver`; :class:`DockerDriver`
 (in :mod:`bdh_supervisor.docker_driver`) is the one real implementation, and
 tests use a fake. Drivers are blocking; the manager calls them from threads.
 """
+import hashlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
 
 class DriverError(Exception):
     pass
+
+
+def token_fingerprint(token):
+    """A one-way fingerprint of an app token (hub M2): the dispatch reply names the token the
+    container that answered runs, without the token. The hub computes the same from its own tokens
+    (``broker.tokens.fingerprint``). "" for no token."""
+    if not token:
+        return ""
+    return hashlib.sha256(b"bdh-token-fp:" + token.encode()).hexdigest()[:32]
 
 
 @dataclass
@@ -21,6 +31,9 @@ class ContainerState:
     started_at: str = ""
     image_id: str = ""
     status: str = "missing"
+    # The fingerprint of the app token the container was started with (token_fingerprint), "" if
+    # unknown.
+    token_fp: str = ""
     # Companion name -> running, for the companions that exist.
     companions: dict = field(default_factory=dict)
     # Companions whose container runs an older image than their tag now points at.

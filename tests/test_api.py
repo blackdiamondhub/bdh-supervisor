@@ -73,6 +73,16 @@ def test_full_lifecycle(client, driver):
     assert client.get("/apps/hello/logs").status_code == 404
 
 
+def test_an_unknown_app_is_named_in_an_explicit_body(client):
+    """The hub accepts "the app is gone" only from this body naming the app it asked about (hub M2):
+    GET and DELETE both answer it; a route the supervisor doesn't have answers a plain 404."""
+    for r in (client.get("/apps/nope"), client.delete("/apps/nope"), client.delete("/apps/nope?purge_data=true")):
+        assert r.status_code == 404
+        assert r.json()["error"] == "app_not_found" and r.json()["app"] == "nope"
+    other = client.get("/no-such-route")
+    assert other.status_code == 404 and "error" not in other.json()
+
+
 def test_start_not_installed_is_conflict(client, catalog):
     from bdh_supervisor.catalog import CatalogError
 
