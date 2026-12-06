@@ -58,7 +58,7 @@ class _Recorder(BaseHTTPRequestHandler):
                           "ok": not cls.outage, "body": json.loads(body or b"{}")})
         if cls.outage:
             self.send_response(503)
-            self.send_header("Retry-After", "2")
+            self.send_header("Retry-After", str(cls.retry_after))
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -71,6 +71,7 @@ class _Recorder(BaseHTTPRequestHandler):
 
     posts = []
     outage = False
+    retry_after = 2
 
     def log_message(self, *args):
         pass
@@ -1090,20 +1091,15 @@ async def _outbound(env):
     driver, client, T = env["driver"], env["client"], env["T"]
     plan = AppPlan(app_id=APP, version=env["images"]["version"], image=env["images"]["hello"][0], slot=SLOT,
                    network="outbound", memory_mb=96, token=TOKEN)
-    # One retry: once in a while (seen once in several full runs, never alone) the
-    # hello app's first SQLite open after a quick stop/start fails with "disk I/O
-    # error" in the SDK runtime's migrate. Not gateway behaviour; printed so it
-    # stays visible.
-    for attempt in (1, 2):
-        await asyncio.to_thread(driver.start, plan)
-        for _ in range(120):
-            if driver.health(plan):
-                return client.containers.get(T.container_name(APP))
-            time.sleep(0.5)
-        logs = driver.logs(APP, 100)
-        if attempt == 2 or "disk I/O error" not in logs:
-            raise AssertionError(logs)
-        print("outbound app: retrying start after SDK runtime 'disk I/O error' on /data")
+    await asyncio.to_thread(driver.start, plan)
+    for _ in range(120):
+        if driver.health(plan):
+            return client.containers.get(T.container_name(APP))
+        time.sleep(0.5)
+    # One attempt, no retry. A SQLite "disk I/O error" here has meant the
+    # Docker host ran out of disk (SQLITE_IOERR_SHMSIZE in WAL recovery):
+    # check `df` before anything else.
+    raise AssertionError(driver.logs(APP, 100))
 
 
 async def test_connection_reports_survive_a_broker_outage(env):
@@ -1157,6 +1153,121 @@ async def test_connection_reports_survive_a_broker_outage(env):
         print("outage: refused posts", len(refused), "delivered", len(seqs))
     finally:
         _Recorder.outage = False
+        driver.stop(APP)
+
+
+def _sealed(hosts, since):
+    """Rows for ``hosts`` the gateway tried to deliver (any answer)."""
+    return [r for p in _Recorder.posts[since:] for r in p["body"].get("rows", []) if r.get("host") in hosts]
+
+
+async def test_a_swap_delivers_reports_the_old_gateway_holds(env):
+    """Rows sealed while the hub answered 503 (with a long Retry-After) are
+    still held by the gateway when it is swapped (here by a token rotation):
+    the old gateway is stopped with SIGTERM and a wait, flushes them, and they
+    arrive once, within 60 s, with nothing counted twice."""
+    cfg, driver = env["cfg"], env["driver"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    app = await _outbound(env)
+    try:
+        assert await asyncio.to_thread(driver.push_slots)
+        old_epoch = driver.gateway_info()["epoch"]
+        _Recorder.outage, _Recorder.retry_after = True, 600
+        start = len(_Recorder.posts)
+        hosts = [f"s{i}.m4swap.invalid" for i in range(4)]
+        for host in hosts:
+            _exec_py(app, FETCH.format(url=f"https://{host}/"))
+        deadline = time.monotonic() + 150
+        while time.monotonic() < deadline and not _sealed(hosts, start):
+            await asyncio.sleep(2)
+        assert _sealed(hosts, start), "the rows were never sealed"
+        _Recorder.outage = False
+        old_id = env["client"].containers.get(env["T"].GATEWAY_NAME).id
+        swapped = time.monotonic()
+        assert await asyncio.to_thread(driver.rotate_gateway_token) == {"epoch": old_epoch + 1}
+        assert env["client"].containers.get(env["T"].GATEWAY_NAME).id != old_id
+        while time.monotonic() - swapped < 60 and sum(len(_delivered(h, start)) for h in hosts) < len(hosts):
+            await asyncio.sleep(1)
+        took = time.monotonic() - swapped
+        await asyncio.sleep(5)
+        counts = {h: sum(r["conns"] for r in _delivered(h, start)) for h in hosts}
+        assert counts == dict.fromkeys(hosts, 1), counts
+        seqs = [(p["body"]["boot"], p["body"]["seq"]) for p in _Recorder.posts[start:] if p["ok"]]
+        assert len(seqs) == len(set(seqs)), seqs
+        info = driver.gateway_info()
+        assert info["epoch"] == old_epoch + 1 and info["running_verifier_matches"], info
+        print(f"swap: pending rows delivered {took:.1f}s after the rotation started")
+        assert took < 60
+    finally:
+        _Recorder.outage, _Recorder.retry_after = False, 2
+        driver.stop(APP)
+
+
+async def test_a_rebuild_is_never_attributed_to_the_previous_revision(env):
+    """A new build of the app gets a new network (and gateway MAC). With the
+    map push for it failing, and then an old map pushed late, its connections
+    are "(unmapped)", never the previous build's; once the map is right they
+    carry the new digest."""
+    from bdh_supervisor.models import AppPlan
+
+    cfg, driver, client, T = env["cfg"], env["driver"], env["client"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    builds = env["images"]["hello"]
+    digest = [b.rsplit("@", 1)[1] for b in builds[:2]]
+    app = await _outbound(env)
+    real_push = driver.push_slots
+    try:
+        assert await asyncio.to_thread(driver.push_slots)
+        net0 = client.networks.get(T.app_network(APP)).id
+        start = len(_Recorder.posts)
+        _exec_py(app, FETCH.format(url="https://r0.m4rev.invalid/"))
+        deadline = time.monotonic() + 150
+        while time.monotonic() < deadline and not _delivered("r0.m4rev.invalid", start):
+            await asyncio.sleep(2)
+        (row0,) = _delivered("r0.m4rev.invalid", start)
+        assert (row0["app"], row0["digest"]) == (APP, digest[0]), row0
+        old_map = await asyncio.to_thread(driver._slot_entries)
+
+        # The rebuild, with every map push failing.
+        driver.push_slots = lambda: False
+        plan = AppPlan(app_id=APP, version=env["images"]["version"], image=builds[1], slot=SLOT,
+                       network="outbound", memory_mb=96, token=TOKEN)
+        await asyncio.to_thread(driver.start, plan)
+        for _ in range(120):
+            if driver.health(plan):
+                break
+            time.sleep(0.5)
+        net1 = client.networks.get(T.app_network(APP)).id
+        assert net1 != net0, "a new revision must get a new network"
+        app = client.containers.get(T.container_name(APP))
+        _exec_py(app, FETCH.format(url="https://r1.m4rev.invalid/"))
+        # And the old map arrives late, with a newer generation.
+        status, _ = await asyncio.to_thread(driver._control, "PUT", "/slots",
+                                            {"gen": driver._next_gen(), "slots": old_map})
+        assert status == 200
+        _exec_py(app, FETCH.format(url="https://r2.m4rev.invalid/"))
+        deadline = time.monotonic() + 150
+        while time.monotonic() < deadline and not (_delivered("r1.m4rev.invalid", start)
+                                                    and _delivered("r2.m4rev.invalid", start)):
+            await asyncio.sleep(2)
+        for host in ("r1.m4rev.invalid", "r2.m4rev.invalid"):
+            rows = _delivered(host, start)
+            assert rows and all(r["app"] == "(unmapped)" and r["digest"] == "" for r in rows), (host, rows)
+
+        # The heal: the right map, and the new digest.
+        driver.push_slots = real_push
+        assert await asyncio.to_thread(driver.push_slots)
+        _exec_py(app, FETCH.format(url="https://r3.m4rev.invalid/"))
+        deadline = time.monotonic() + 150
+        while time.monotonic() < deadline and not _delivered("r3.m4rev.invalid", start):
+            await asyncio.sleep(2)
+        (row3,) = _delivered("r3.m4rev.invalid", start)
+        assert (row3["app"], row3["digest"]) == (APP, digest[1]), row3
+        assert row3["install"] != row0["install"]
+    finally:
+        driver.push_slots = real_push
         driver.stop(APP)
 
 

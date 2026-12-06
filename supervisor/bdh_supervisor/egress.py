@@ -49,6 +49,9 @@ MAX_LOST = 64
 INSTALL = re.compile(r"^[0-9a-f]{16}$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 VERSION = re.compile(r"^[A-Za-z0-9.+!_-]{1,64}$")
+MAC = re.compile(r"^02(?::[0-9a-f]{2}){5}$")
+MAX_PAUSE = 24 * 3600
+MAX_ANSWER = 4096
 ECH_EXT = 0xFE0D
 
 
@@ -186,6 +189,7 @@ def mismatch(kind, host, other):
 # -- slot map ------------------------------------------------------------------
 
 SIOCGIFADDR = 0x8915
+SIOCGIFHWADDR = 0x8927
 
 
 def _iface_addr(name):
@@ -199,14 +203,26 @@ def _iface_addr(name):
         s.close()
 
 
-class Interfaces:
-    """Which interface holds a local IPv4 address (name, index), with a cache
-    that is re-validated on every lookup (one ioctl) and rebuilt on a miss."""
+def _iface_mac(name):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        packed = fcntl.ioctl(s.fileno(), SIOCGIFHWADDR, struct.pack("256s", name.encode()[:15]))
+        return ":".join(f"{b:02x}" for b in packed[18:24])
+    except OSError:
+        return None
+    finally:
+        s.close()
 
-    def __init__(self, scan=None, addr_of=_iface_addr, index_of=None):
+
+class Interfaces:
+    """Which interface holds a local IPv4 address (name, index, MAC), with a
+    cache that is re-validated on every lookup (one ioctl) and rebuilt on a miss."""
+
+    def __init__(self, scan=None, addr_of=_iface_addr, index_of=None, mac_of=_iface_mac):
         self._scan = scan or socket.if_nameindex
         self._addr_of = addr_of
         self._index_of = index_of or socket.if_nametoindex
+        self._mac_of = mac_of
         self._cache = {}
 
     def _rebuild(self):
@@ -214,7 +230,7 @@ class Interfaces:
         for index, name in self._scan():
             ip = self._addr_of(name)
             if ip:
-                self._cache[ip] = (name, index)
+                self._cache[ip] = (name, index, self._mac_of(name))
 
     def of(self, ip):
         hit = self._cache.get(ip)
@@ -239,10 +255,14 @@ class Invalid(Exception):
 class SlotMap:
     """``{gateway ip: (app, install, version, digest)}`` from the supervisor.
 
-    Each entry remembers the interface that held its IP when it was applied.
-    If the IP now sits on another interface (the network was removed and
-    created again for a reused slot) or none, the entry is void and the
-    connection is ``(unmapped)``: a stale owner is never applied."""
+    Each entry names the MAC the supervisor gave the gateway's interface on
+    that app network (derived from the network's Docker ID, which is new for
+    every network, and a network is created again for every app revision).
+    An entry binds to the interface holding its IP only if that interface has
+    its MAC, and stays bound to that interface: if the IP moves (the network
+    was removed and created again) or the entry was built for an earlier
+    network (a delayed or stale push), the entry is void and the connection
+    is ``(unmapped)``. A stale owner, or an earlier revision, is never applied."""
 
     def __init__(self, interfaces=None):
         self.interfaces = interfaces or Interfaces()
@@ -255,8 +275,10 @@ class SlotMap:
             ipaddress.IPv4Address(ip)
         except ValueError as exc:
             raise Invalid(f"bad address {ip!r}") from exc
-        if not isinstance(e, dict) or set(e) - {"app", "install", "version", "digest"}:
+        if not isinstance(e, dict) or set(e) - {"app", "install", "version", "digest", "mac"}:
             raise Invalid("bad entry")
+        if not (isinstance(e.get("mac"), str) and MAC.match(e["mac"])):
+            raise Invalid("bad mac")
         app, install = e.get("app"), e.get("install")
         version, digest = e.get("version", ""), e.get("digest", "")
         if not (isinstance(app, str) and N.APP_ID.match(app)):
@@ -267,7 +289,11 @@ class SlotMap:
             raise Invalid("bad version")
         if not (isinstance(digest, str) and (digest == "" or DIGEST.match(digest))):
             raise Invalid("bad digest")
-        return (app, install, version, digest)
+        return (app, install, version, digest), e["mac"]
+
+    def _bind(self, ip, mac):
+        iface = self.interfaces.of(ip)
+        return iface if iface is not None and iface[2] == mac else None
 
     def apply(self, gen, slots):
         if not isinstance(gen, int) or isinstance(gen, bool) or gen < 1:
@@ -276,8 +302,8 @@ class SlotMap:
             raise Conflict(f"gen {gen} <= {self.gen}")
         if not isinstance(slots, dict) or len(slots) > 1024:
             raise Invalid("bad slots")
-        entries = {ip: (self._validate(ip, e), None) for ip, e in slots.items()}
-        entries = {ip: (ident, self.interfaces.of(ip)) for ip, (ident, _) in entries.items()}
+        checked = {ip: self._validate(ip, e) for ip, e in slots.items()}
+        entries = {ip: (ident, self._bind(ip, mac)) for ip, (ident, mac) in checked.items()}
         self.gen, self.entries = gen, entries
         return len(entries)
 
@@ -300,30 +326,45 @@ def unmapped():
 
 # -- recording -------------------------------------------------------------------
 
+def _new_row(now):
+    return {"addrs": set(), "conns": 0, "up": 0, "down": 0, "first": int(now), "last": int(now),
+            "mismatch": False, "ech": False}
+
+
 class Recorder:
     """The live rollup table: (hour, app, install, version, digest, kind,
     host, sni, port, outcome) -> counters. Bytes land in the hour they flow.
-    At ``max_keys`` a new key goes to that app/hour's ``(other)`` key."""
+
+    The table never holds more than ``max_keys`` keys. Past ``max_keys -
+    reserve`` a new key goes to that app/hour's ``(other)`` key; when even
+    that can't be added, its counts go to ``spill`` (totals only, no names).
+    Either way ``overflow`` counts it. While ``paused`` nothing is kept."""
 
     def __init__(self, clock=time.time, max_keys=MAX_KEYS):
         self.clock = clock
         self.max_keys = max_keys
+        self.reserve = max(1, max_keys // 16)
         self.table = {}
         self.overflow = 0
+        self.spill = _new_row(0)
+        self.paused = False
 
     def _row(self, ident, kind, host, sni, port, outcome, mism=False, ech=False):
         now = self.clock()
+        if self.paused:
+            return _new_row(now)  # counted nowhere
         hour = int(now // 3600)
         key = (hour, *ident, kind, host, sni, port, outcome)
         row = self.table.get(key)
         if row is None:
-            if len(self.table) >= self.max_keys:
+            if len(self.table) >= self.max_keys - self.reserve:
                 self.overflow += 1
                 key = (hour, *ident, kind, N.OTHER, N.OTHER, 0, outcome)
                 row = self.table.get(key)
             if row is None:
-                row = self.table[key] = {"addrs": set(), "conns": 0, "up": 0, "down": 0,
-                                         "first": int(now), "last": int(now), "mismatch": False, "ech": False}
+                if len(self.table) >= self.max_keys:
+                    return self.spill
+                row = self.table[key] = _new_row(now)
         row["last"] = max(row["last"], int(now))
         row["mismatch"] |= mism
         row["ech"] |= ech
@@ -337,15 +378,43 @@ class Recorder:
         return Flow(self, ident, kind, host, port, addr, sni, mism)
 
     def take(self):
+        """(rows, overflow, spill) and an empty table."""
         rows, self.table = self.table, {}
         overflow, self.overflow = self.overflow, 0
+        spill, self.spill = self.spill, _new_row(0)
         out = []
         for (hour, app, install, version, digest, kind, host, sni, port, outcome), r in rows.items():
             out.append({"hour": hour, "app": app, "install": install, "version": version, "digest": digest,
                         "kind": kind, "host": host, "sni": sni, "port": port, "outcome": outcome,
                         "addrs": sorted(r["addrs"]), "conns": r["conns"], "up": r["up"], "down": r["down"],
                         "first": r["first"], "last": r["last"], "mismatch": r["mismatch"], "ech": r["ech"]})
-        return out, overflow
+        return out, overflow, {"conns": spill["conns"], "up": spill["up"], "down": spill["down"]}
+
+    def restore(self, rows, overflow=0, spill=None):
+        """Put rows that were taken but not sealed back (merging with anything
+        recorded since), so nothing is lost when the outbox has no room."""
+        for r in rows:
+            key = (r["hour"], r["app"], r["install"], r["version"], r["digest"], r["kind"], r["host"], r["sni"],
+                   r["port"], r["outcome"])
+            row = self.table.get(key)
+            if row is None:
+                if len(self.table) >= self.max_keys:
+                    row = self.spill
+                else:
+                    row = self.table[key] = _new_row(r["first"])
+            if row is not self.spill:
+                row["addrs"].update(r["addrs"][:MAX_ADDRS - len(row["addrs"])] if len(row["addrs"]) < MAX_ADDRS
+                                    else [])
+                row["first"] = min(row["first"], r["first"])
+                row["last"] = max(row["last"], r["last"])
+                row["mismatch"] |= r["mismatch"]
+                row["ech"] |= r["ech"]
+            row["conns"] += r["conns"]
+            row["up"] += r["up"]
+            row["down"] += r["down"]
+        self.overflow += overflow
+        for k in ("conns", "up", "down"):
+            self.spill[k] += (spill or {}).get(k, 0)
 
 
 class Flow:
@@ -420,8 +489,14 @@ class Reporter:
     """Seal the live table into immutable chunks; deliver them in order.
 
     A chunk's bytes never change after its ``seq`` is assigned, so a retry
-    can't double-count. The outbox is bounded; when it is full, sealing
-    waits and the live table keeps merging."""
+    can't double-count. The outbox is a hard cap: a row is sealed only if its
+    chunk still fits; rows that don't stay in (go back to) the live table,
+    which keeps merging. When the next delivery attempt is due is decided
+    only by the hub's answers (``retry_at``), never by sealing.
+
+    The hub can answer an accepted chunk with ``pause`` (seconds): reports
+    are turned off on that hub. The gateway then keeps nothing, drops what it
+    holds, and sends only heartbeats, whose answers renew or end the pause."""
 
     def __init__(self, recorder, post, rev="", clock=time.time, sleep=asyncio.sleep, boot=None,
                  stats=None, outbox_bytes=OUTBOX_BYTES, max_chunk=MAX_CHUNK_BYTES):
@@ -434,7 +509,7 @@ class Reporter:
         self.stats = stats or (lambda: {})
         self.outbox = collections.deque()
         self.outbox_cap = outbox_bytes
-        self.max_chunk = max_chunk
+        self.max_chunk = min(max_chunk, outbox_bytes)
         self.seq = 0
         self.lost = []
         self.lost_total = 0
@@ -442,10 +517,17 @@ class Reporter:
         self.last_seal = 0.0
         self.last_ack = None
         self.backoff = 0
+        self.retry_at = 0.0
+        self.paused_until = 0.0
+        self.next_seal = self._next_after(clock())
         self.wake = asyncio.Event()
 
     def pending_bytes(self):
         return sum(len(c.body) for c in self.outbox)
+
+    @property
+    def paused(self):
+        return self.clock() < self.paused_until
 
     def _record_lost(self, chunk):
         self.lost_total += 1
@@ -458,43 +540,61 @@ class Reporter:
         else:
             self.lost.append(entry)
 
+    def _envelope(self, rows, overflow, spill, lost, now, seq):
+        return _dumps({"v": 1, "boot": self.boot, "seq": seq, "sealed_at": int(now), "rev": self.rev,
+                       "overflow": overflow, "spill": spill, "lost": lost, "stats": self.stats(),
+                       "paused": self.paused, "rows": rows})
+
     def seal(self, force=False):
-        """Seal the live table into chunks (if the outbox has room). An empty
-        table is sealed as a heartbeat every HEARTBEAT_INTERVAL, or when forced."""
+        """Seal the live table into chunks, row by row while the outbox has
+        room. An empty table is sealed as a heartbeat every
+        HEARTBEAT_INTERVAL, or when forced. Returns the number of chunks made."""
         now = self.clock()
-        if self.pending_bytes() >= self.outbox_cap:
-            return 0
+        self.rec.paused = self.paused
         if not self.rec.table and not force and not self.lost and now - self.last_seal < HEARTBEAT_INTERVAL:
             return 0
-        rows, overflow = self.rec.take()
-        self.last_seal = now
+        room = self.outbox_cap - self.pending_bytes()
+        if room <= 0:
+            return 0
+        rows, overflow, spill = self.rec.take()
         encoded = sorted((_dumps(r), r) for r in rows)
-        made = 0
-        overhead = 1024 + len(_dumps(self.lost)) + len(_dumps(self.stats()))
-        batch, size = [], overhead
-        groups = []
-        for raw, row in encoded:
-            if batch and (size + len(raw) + 1 > self.max_chunk or len(batch) >= MAX_CHUNK_ROWS):
-                groups.append(batch)
-                batch, size = [], overhead
-            batch.append(row)
-            size += len(raw) + 1
-        groups.append(batch)
-        for i, group in enumerate(groups):
-            self._append(group, overflow if i == 0 else 0, now)
+        made, i = 0, 0
+        while True:
+            lost = self.lost if made == 0 else []
+            first = made == 0
+            head = len(self._envelope([], overflow if first else 0, spill if first else {}, lost, now,
+                                      self.seq + 1)) + 2
+            limit = min(self.max_chunk, room)
+            batch, size = [], head
+            while i < len(encoded) and len(batch) < MAX_CHUNK_ROWS:
+                raw = encoded[i][0]
+                if size + len(raw) + 1 > limit:
+                    break
+                batch.append(encoded[i][1])
+                size += len(raw) + 1
+                i += 1
+            if size > limit or (not batch and i < len(encoded)):
+                break  # not even one row (or the envelope) fits: keep the rest live
+            body = self._envelope(batch, overflow if first else 0, spill if first else {}, lost, now, self.seq + 1)
+            if len(body) > room:
+                i -= len(batch)
+                break
+            self.seq += 1
+            if first:
+                self.lost = []
+            self.outbox.append(Chunk(self.seq, body, now, len(batch), sum(r["conns"] for r in batch),
+                                     min([r["first"] for r in batch] or [int(now)]),
+                                     max([r["last"] for r in batch] or [int(now)])))
+            room -= len(body)
             made += 1
-        self.wake.set()
+            if i >= len(encoded):
+                break
+        if i < len(encoded) or not made:
+            self.rec.restore([r for _, r in encoded[i:]], 0 if made else overflow, None if made else spill)
+        if made:
+            self.last_seal = now
+            self.wake.set()
         return made
-
-    def _append(self, rows, overflow, now):
-        self.seq += 1
-        lost, self.lost = self.lost, []
-        envelope = {"v": 1, "boot": self.boot, "seq": self.seq, "sealed_at": int(now), "rev": self.rev,
-                    "overflow": overflow, "lost": lost, "stats": self.stats(), "rows": rows}
-        firsts = [r["first"] for r in rows] or [int(now)]
-        lasts = [r["last"] for r in rows] or [int(now)]
-        self.outbox.append(Chunk(self.seq, _dumps(envelope), now, len(rows),
-                                 sum(r["conns"] for r in rows), min(firsts), max(lasts)))
 
     async def deliver_once(self):
         """Try the oldest chunk. Returns seconds to wait before the next try
@@ -504,8 +604,11 @@ class Reporter:
         if not self.outbox:
             return None
         chunk = self.outbox[0]
+        pause = None
         try:
-            status, retry_after = await self.post(chunk.body)
+            answer = await self.post(chunk.body)
+            status, retry_after = answer[0], answer[1]
+            pause = answer[2] if len(answer) > 2 else None
         except (TimeoutError, OSError, ValueError) as exc:
             status, retry_after = None, None
             log.info("report %s not delivered: %s", chunk.seq, type(exc).__name__)
@@ -513,6 +616,8 @@ class Reporter:
             self.outbox.popleft()
             self.last_ack = self.clock()
             self.backoff = 0
+            if status == 200:
+                self._set_pause(pause)
             return 0
         if status in (400, 413, 422):
             self._drop(self.outbox.popleft(), f"rejected ({status})")
@@ -525,34 +630,66 @@ class Reporter:
         self.backoff += 1
         return delay
 
+    def _set_pause(self, pause):
+        was = self.paused
+        if isinstance(pause, int) and not isinstance(pause, bool) and pause > 0:
+            self.paused_until = self.clock() + min(pause, MAX_PAUSE)
+            if not was:
+                # Reports are off on the hub: keep nothing and send nothing but heartbeats.
+                held = len(self.outbox)
+                self.outbox.clear()
+                self.rec.take()
+                self.lost = []
+                log.info("reports turned off by the hub; %s held chunks discarded", held)
+        elif was or self.paused_until:
+            self.paused_until = 0.0
+            log.info("reports turned on by the hub")
+        self.rec.paused = self.paused
+
     def _drop(self, chunk, why):
         self.dropped += 1
         self._record_lost(chunk)
         log.warning("report %s dropped: %s (%s rows, %s connections)", chunk.seq, why, chunk.rows, chunk.conns)
 
-    async def run(self):
-        """Seal every SEAL_INTERVAL (and at each UTC hour) and deliver continuously."""
-        def next_after(t):
-            return min(t + SEAL_INTERVAL, (int(t // 3600) + 1) * 3600)
-
-        next_seal = next_after(self.clock())
-        while True:
-            now = self.clock()
-            if now >= next_seal:
-                self.seal()
-                next_seal = next_after(now)
+    async def step(self):
+        """One pass of the run loop; returns how long to wait before the next."""
+        now = self.clock()
+        if now >= self.next_seal:
+            self.seal()
+            self.next_seal = self._next_after(now)
+        if self.outbox and self.clock() >= self.retry_at:
             delay = await self.deliver_once()
             if delay == 0:
+                return 0
+            if delay is not None:
+                self.retry_at = self.clock() + delay
+        wake_at = self.next_seal
+        if self.outbox:
+            wake_at = min(wake_at, max(self.retry_at, self.clock()))
+        return max(wake_at - self.clock(), 0.1)
+
+    @staticmethod
+    def _next_after(t):
+        return min(t + SEAL_INTERVAL, (int(t // 3600) + 1) * 3600)
+
+    async def run(self):
+        """Seal every SEAL_INTERVAL (and at each UTC hour); deliver when the
+        hub's last answer allows."""
+        self.next_seal = self._next_after(self.clock())
+        while True:
+            wait = await self.step()
+            if wait == 0:
                 continue
-            wait = min(delay if delay is not None else SEAL_INTERVAL, max(next_seal - self.clock(), 0.1))
             self.wake.clear()
             try:
+                # A seal only wakes delivery early when no retry is pending.
                 await asyncio.wait_for(self.wake.wait(), wait)
             except TimeoutError:
                 pass
 
     async def flush(self, budget=3.0):
-        """On SIGTERM: seal, then one delivery pass within ``budget`` seconds."""
+        """On SIGTERM: seal, then one delivery pass within ``budget`` seconds
+        (a pending retry deadline is ignored: this is the last chance)."""
         self.seal(force=True)
         deadline = self.clock() + budget
         while self.outbox and self.clock() < deadline:
@@ -565,7 +702,8 @@ class Reporter:
 
 
 async def http_post(host, port, path, token, body, timeout=10.0):
-    """POST ``body`` (JSON) with a bearer token; (status, Retry-After seconds)."""
+    """POST ``body`` (JSON) with a bearer token; (status, Retry-After seconds,
+    the ``pause`` the hub asked for or None)."""
     async def go():
         reader, writer = await asyncio.open_connection(host, port)
         try:
@@ -576,15 +714,22 @@ async def http_post(host, port, path, token, body, timeout=10.0):
             head = await reader.readuntil(b"\r\n\r\n")
             lines = head.decode("latin-1").split("\r\n")
             status = int(lines[0].split(" ")[1])
-            retry_after = None
+            retry_after, length = None, None
             for line in lines[1:]:
                 name, _, value = line.partition(":")
-                if name.strip().lower() == "retry-after":
-                    try:
-                        retry_after = int(value.strip())
-                    except ValueError:
-                        retry_after = None
-            return status, retry_after
+                name, value = name.strip().lower(), value.strip()
+                if name == "retry-after":
+                    retry_after = int(value) if value.isascii() and value.isdigit() else None
+                elif name == "content-length":
+                    length = int(value) if value.isascii() and value.isdigit() else None
+            pause = None
+            if status == 200 and length and length <= MAX_ANSWER:
+                try:
+                    answer = json.loads(await reader.readexactly(length))
+                except ValueError:
+                    answer = {}
+                pause = answer.get("pause") if isinstance(answer, dict) else None
+            return status, retry_after, pause
         finally:
             writer.close()
     try:

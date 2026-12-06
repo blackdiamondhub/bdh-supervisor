@@ -56,6 +56,7 @@ WRITE_HWM = 64 * 1024
 HOP_HEADERS = {"proxy-connection", "proxy-authorization", "connection", "keep-alive"}
 REPORT_PATH = "/_broker/rpc/gateway.egress_report"
 FLUSH_BUDGET = 3.0
+CLOSE_GRACE = 1.0
 
 
 class Denied(Exception):
@@ -106,11 +107,9 @@ def split_host_port(value, default_port):
         host, port = value, ""
     if not host:
         raise Denied(400, "missing host")
-    try:
-        port = int(port) if port else default_port
-    except ValueError as exc:
-        raise Denied(400, "bad port") from exc
-    return host, port
+    if port and not (port.isascii() and port.isdigit()):
+        raise Denied(400, "bad port")
+    return host, int(port) if port else default_port
 
 
 async def resolve_public(host, port, loop=None):
@@ -214,9 +213,9 @@ def absolute_target(target):
 def rewrite_absolute(method, target, version, headers):
     """``GET http://host/path`` -> (host, port, origin-form head bytes, Host mismatch).
 
-    A request with more than one Host header is refused. A Host that differs
-    from the target's authority is forwarded to the authority (as always) and
-    flagged."""
+    A request with more than one Host header, or a Host that isn't a valid
+    authority, is refused (400). A Host that differs from the target's
+    authority is forwarded to the authority (as always) and flagged."""
     host, port, path = absolute_target(target)
     hosts = host_headers(headers)
     if len(hosts) > 1:
@@ -224,7 +223,9 @@ def rewrite_absolute(method, target, version, headers):
     mism = False
     if hosts:
         given = N.split_authority(hosts[0], 80)
-        mism = given is None or E.mismatch("http", host, given[0])
+        if given is None:
+            raise Denied(400, "bad Host header")
+        mism = E.mismatch("http", host, given[0])
     kept = [h for h in headers if h.split(":", 1)[0].strip().lower() not in HOP_HEADERS]
     out = [f"{method} {path} {version}", *kept, "Connection: close", "", ""]
     return host, port, "\r\n".join(out).encode("latin-1"), mism
@@ -405,13 +406,14 @@ class Gateway:
             ur, uw, addr = await open_vetted(host, port, self.egress_ports)
         except Denied as exc:
             self.rec.event(ident, kind, host, N.NONE, port, exc.outcome)
-            log.info("%s denied: %s", peer[0], exc.reason)
+            # Never the destination or the request text: the report carries names, logs don't.
+            log.info("%s refused: %s %s", peer[0], exc.status, exc.outcome)
             await self._reply(writer, exc.status, exc.reason)
             return
         except (TimeoutError, ConnectionError):
             writer.close()
             return
-        log.info("%s %s %s:%s", peer[0], kind, host, port)
+        log.debug("%s %s port %s", peer[0], kind, port)
         _hwm(writer)
         _hwm(uw)
         if kind == "connect":
@@ -487,9 +489,9 @@ async def serve(relay_port, proxy_port, gateway, control_port=3129):
         except (NotImplementedError, RuntimeError):  # pragma: no cover - not the main thread
             pass
     reporting = asyncio.create_task(gateway.reporter.run()) if gateway.reporter else None
-    async with relay, proxy, control:
-        await stop.wait()
+    await stop.wait()
     log.info("gateway: stopping")
+    await _close(relay, proxy, control)
     if reporting:
         reporting.cancel()
         try:
@@ -497,6 +499,25 @@ async def serve(relay_port, proxy_port, gateway, control_port=3129):
         except asyncio.CancelledError:
             pass
         await gateway.reporter.flush(FLUSH_BUDGET)
+
+
+async def _close(*servers, grace=CLOSE_GRACE):
+    """Stop listening and end the open connections, so each one's counts land
+    in the table before the last seal. ``Server.wait_closed`` would otherwise
+    wait for every long-lived tunnel and the flush would never run."""
+    for server in servers:
+        server.close()
+        close_clients = getattr(server, "close_clients", None)  # Python 3.13+
+        if close_clients:
+            close_clients()
+    try:
+        await asyncio.wait_for(asyncio.gather(*(s.wait_closed() for s in servers)), grace)
+    except TimeoutError:
+        for server in servers:
+            abort = getattr(server, "abort_clients", None)
+            if abort:
+                abort()
+    await asyncio.sleep(0.05)  # let the handlers' finally blocks run
 
 
 def main():

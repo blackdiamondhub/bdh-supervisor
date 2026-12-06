@@ -180,20 +180,25 @@ def test_mismatch(kind, host, other, flag):
 
 # -- slot map ------------------------------------------------------------------------
 
+MAC1 = "02:aa:bb:cc:dd:01"
+MAC2 = "02:aa:bb:cc:dd:02"
+
+
 class FakeIfaces:
     def __init__(self):
-        self.where = {}  # ip -> (name, index)
+        self.where = {}  # ip -> (name, index, mac)
 
     def of(self, ip):
         return self.where.get(ip)
 
 
-ENTRY = {"app": "weather", "install": "0123456789abcdef", "version": "1.2.0", "digest": "sha256:" + "a" * 64}
+ENTRY = {"app": "weather", "install": "0123456789abcdef", "version": "1.2.0", "digest": "sha256:" + "a" * 64,
+         "mac": MAC1}
 
 
 def test_slot_map_lookup_and_stale_generations():
     ifs = FakeIfaces()
-    ifs.where["10.213.3.254"] = ("eth3", 7)
+    ifs.where["10.213.3.254"] = ("eth3", 7, MAC1)
     m = E.SlotMap(ifs)
     m.apply(6, {"10.213.3.254": ENTRY})
     assert m.lookup("10.213.3.254") == ("weather", "0123456789abcdef", "1.2.0", "sha256:" + "a" * 64)
@@ -209,12 +214,35 @@ def test_a_reused_slot_never_inherits_the_old_owner():
     """The push for the new network failed; the old entry is still in the map,
     but the IP now sits on a new interface, so the row is unmapped."""
     ifs = FakeIfaces()
-    ifs.where["10.213.3.254"] = ("eth3", 7)
+    ifs.where["10.213.3.254"] = ("eth3", 7, MAC1)
     m = E.SlotMap(ifs)
     m.apply(1, {"10.213.3.254": ENTRY})
-    ifs.where["10.213.3.254"] = ("eth9", 12)
+    ifs.where["10.213.3.254"] = ("eth9", 12, MAC1)
     assert m.lookup("10.213.3.254") is None
     del ifs.where["10.213.3.254"]
+    assert m.lookup("10.213.3.254") is None
+
+
+def test_an_entry_for_another_revisions_interface_is_void():
+    """The app was rebuilt: its network (and the gateway's interface, with a
+    new MAC) was recreated at the same IP. A late or failed push leaves the
+    old revision's entry in the map; it must not bind to the new interface."""
+    ifs = FakeIfaces()
+    ifs.where["10.213.3.254"] = ("eth3", 7, MAC2)   # the new revision's interface
+    m = E.SlotMap(ifs)
+    m.apply(1, {"10.213.3.254": ENTRY})             # a delayed push for the old one (MAC1)
+    assert m.lookup("10.213.3.254") is None
+    m.apply(2, {"10.213.3.254": {**ENTRY, "digest": "sha256:" + "b" * 64, "mac": MAC2}})
+    assert m.lookup("10.213.3.254")[3] == "sha256:" + "b" * 64
+
+
+def test_an_entry_bound_before_a_rebuild_is_void_after_it():
+    ifs = FakeIfaces()
+    ifs.where["10.213.3.254"] = ("eth3", 7, MAC1)
+    m = E.SlotMap(ifs)
+    m.apply(1, {"10.213.3.254": ENTRY})
+    assert m.lookup("10.213.3.254")[0] == "weather"
+    ifs.where["10.213.3.254"] = ("eth3", 8, MAC2)   # recreated; the push for it failed
     assert m.lookup("10.213.3.254") is None
 
 
@@ -226,12 +254,15 @@ def test_an_entry_for_an_address_with_no_interface_is_void():
 
 @pytest.mark.parametrize("bad", [
     {"app": "Weather"}, {"app": "(unmapped)"}, {**ENTRY, "install": "xyz"}, {**ENTRY, "digest": "md5:1"},
-    {**ENTRY, "version": "1 2"}, {**ENTRY, "extra": 1}, "nope",
+    {**ENTRY, "version": "1 2"}, {**ENTRY, "extra": 1}, {**ENTRY, "mac": "aa:bb:cc:dd:ee:ff"},
+    {**ENTRY, "mac": "02:AA:BB:CC:DD:EE"}, {**ENTRY, "mac": None}, "nope",
 ])
 def test_bad_entries_are_refused_whole(bad):
     m = E.SlotMap(FakeIfaces())
     m.apply(1, {"10.213.3.254": ENTRY})
     entry = bad if isinstance(bad, str) else {**ENTRY, **bad}
+    if isinstance(bad, dict) and "mac" in bad and bad["mac"] is None:
+        entry.pop("mac")
     with pytest.raises(E.Invalid):
         m.apply(2, {"10.213.3.254": entry})
     assert m.gen == 1 and m.entries
@@ -250,16 +281,17 @@ def test_bad_generations_and_addresses():
 def test_interfaces_revalidate_the_cache():
     addrs = {"eth0": "10.213.3.254", "eth1": "10.213.255.254"}
     index = {"eth0": 4, "eth1": 5}
+    macs = {"eth0": MAC1, "eth1": MAC2}
     scans = []
 
     def scan():
         scans.append(1)
         return [(index[n], n) for n in addrs]
-    ifs = E.Interfaces(scan=scan, addr_of=addrs.get, index_of=lambda n: index[n])
-    assert ifs.of("10.213.3.254") == ("eth0", 4)
-    assert ifs.of("10.213.3.254") == ("eth0", 4) and len(scans) == 1
-    index["eth0"] = 9  # removed and recreated
-    assert ifs.of("10.213.3.254") == ("eth0", 9) and len(scans) == 2
+    ifs = E.Interfaces(scan=scan, addr_of=addrs.get, index_of=lambda n: index[n], mac_of=macs.get)
+    assert ifs.of("10.213.3.254") == ("eth0", 4, MAC1)
+    assert ifs.of("10.213.3.254") == ("eth0", 4, MAC1) and len(scans) == 1
+    index["eth0"], macs["eth0"] = 9, MAC2  # removed and recreated
+    assert ifs.of("10.213.3.254") == ("eth0", 9, MAC2) and len(scans) == 2
 
 
 # -- recording -----------------------------------------------------------------------
@@ -276,7 +308,7 @@ IDENT = ("weather", "0123456789abcdef", "1.2.0", "sha256:" + "a" * 64)
 
 
 def _rows(rec):
-    rows, _ = rec.take()
+    rows, _, _ = rec.take()
     return rows
 
 
@@ -327,15 +359,45 @@ def test_bytes_land_in_the_hour_they_flow():
     assert [(r["hour"], r["conns"], r["up"], r["down"]) for r in rows] == [(500_000, 1, 10, 0), (500_001, 0, 0, 99)]
 
 
+ZERO = {"conns": 0, "up": 0, "down": 0}
+
+
 def test_new_keys_beyond_the_cap_go_to_other():
-    rec = E.Recorder(Clock(), max_keys=3)
+    rec = E.Recorder(Clock(), max_keys=4)     # reserve 1: three named keys, then (other)
     for i in range(6):
         rec.event(IDENT, "connect", f"h{i}.example.com", 443, N.NONE, "unresolved")
-    rows, overflow = rec.take()
-    assert overflow == 3 and len(rows) == 4
+    rows, overflow, spill = rec.take()
+    assert overflow == 3 and len(rows) == 4 and spill == ZERO
     other = [r for r in rows if r["host"] == N.OTHER]
     assert other[0]["conns"] == 3 and other[0]["port"] == 0
-    assert rec.take() == ([], 0)
+    assert rec.take() == ([], 0, ZERO)
+
+
+def test_the_table_never_grows_past_its_cap():
+    """Many apps (each needs its own (other) key) can't push the table past
+    max_keys: what doesn't fit is counted in spill, with no names."""
+    rec = E.Recorder(Clock(), max_keys=32)
+    total = 0
+    for app in range(40):
+        ident = (f"app{app}", "0123456789abcdef", "1.0.0", "")
+        for i in range(10):
+            flow = rec.flow(ident, "connect", f"h{i}.example.com", 443, "1.2.3.4", sni=N.NONE)
+            flow.add(up=7, down=11)
+            total += 1
+            assert len(rec.table) <= 32
+    rows, overflow, spill = rec.take()
+    assert len(rows) <= 32 and overflow > 0 and spill["conns"] > 0
+    assert sum(r["conns"] for r in rows) + spill["conns"] == total
+    assert sum(r["up"] for r in rows) + spill["up"] == 7 * total
+    assert sum(r["down"] for r in rows) + spill["down"] == 11 * total
+
+
+def test_a_paused_recorder_keeps_nothing():
+    rec = E.Recorder(Clock())
+    rec.paused = True
+    rec.event(IDENT, "connect", "example.com", 443, N.NONE, "unresolved")
+    rec.flow(IDENT, "http", "example.com", 80, "1.2.3.4", sni=N.NONE).add(up=5)
+    assert rec.table == {} and rec.take() == ([], 0, ZERO)
 
 
 def test_addresses_are_capped():
@@ -363,6 +425,7 @@ class Hub:
         self.script = list(script)
         self.seen = []
         self.acked = []
+        self.pause = None
 
     async def __call__(self, body):
         self.seen.append(body)
@@ -374,6 +437,8 @@ class Hub:
             raise OSError("down")
         if status in (200, 409):
             self.acked.append(json.loads(body))
+        if status == 200 and self.pause is not None:
+            return status, retry, self.pause
         return status, retry
 
 
@@ -500,11 +565,170 @@ def test_chunks_split_by_size_and_rows():
 
 def test_a_full_outbox_stops_sealing_and_keeps_merging():
     clock, hub = Clock(), Hub()
-    rec, rep = _reporter(hub, clock, outbox_bytes=1)
+    rec, rep = _reporter(hub, clock, outbox_bytes=1500)
     rec.event(IDENT, "connect", "example.com", 443, N.NONE, "unresolved")
     assert rep.seal() == 1
+    rep.outbox_cap = rep.pending_bytes() + 40      # no room for another chunk
     rec.event(IDENT, "connect", "example.com", 443, N.NONE, "unresolved")
-    assert rep.seal() == 0 and len(rec.table) == 1
+    assert rep.seal() == 0 and len(rec.table) == 1 and len(rep.outbox) == 1
+
+
+def test_the_outbox_cap_is_per_row_not_per_batch():
+    """With room for only some rows, those are sealed and the rest stay live:
+    the outbox never passes its cap, and nothing is lost."""
+    clock, hub = Clock(), Hub()
+    rec, rep = _reporter(hub, clock, outbox_bytes=3000, max_chunk=192 * 1024)
+    for i in range(40):
+        rec.event(IDENT, "connect", f"host{i}.example.com", 443, N.NONE, "unresolved")
+    assert rep.seal() >= 1
+    assert rep.pending_bytes() <= 3000
+    sealed = sum(len(json.loads(c.body)["rows"]) for c in rep.outbox)
+    assert 0 < sealed < 40 and len(rec.table) == 40 - sealed
+
+
+def test_an_envelope_that_cannot_fit_keeps_everything_live():
+    clock, hub = Clock(), Hub()
+    rec, rep = _reporter(hub, clock, outbox_bytes=50)
+    rec.event(IDENT, "connect", "example.com", 443, N.NONE, "unresolved")
+    assert rep.seal() == 0 and len(rec.table) == 1 and not rep.outbox
+
+
+def test_sustained_backpressure_conserves_every_count():
+    """The hub is down for hours with a small outbox: the outbox stays under
+    its cap, the live table under its key cap, and when the hub comes back
+    every connection and byte arrives exactly once (or is counted in spill,
+    overflow or lost, never silently gone)."""
+    clock, hub = Clock(), Hub(*(["boom"] * 100_000))
+    rec = E.Recorder(clock, max_keys=64)
+    rep = E.Reporter(rec, hub, rev="r1", clock=clock, boot="b" * 32, outbox_bytes=20_000, max_chunk=4096)
+    conns = up = 0
+    for minute in range(6 * 60):
+        for i in range(5):
+            flow = rec.flow(IDENT, "connect", f"h{(minute * 5 + i) % 200}.example.com", 443, "1.2.3.4",
+                            sni=N.NONE)
+            flow.add(up=3)
+            conns += 1
+            up += 3
+        run(rep.step())
+        assert rep.pending_bytes() <= 20_000 and len(rec.table) <= 64
+        clock.t += 60
+    hub.script = []
+    clock.t += 1000
+    for _ in range(10_000):
+        run(rep.step())
+        if not rep.outbox and not rec.table:
+            break
+        clock.t += 1
+    rep.seal(force=True)
+    while run(rep.deliver_once()) == 0:
+        pass
+    got_conns = sum(r["conns"] for env in hub.acked for r in env["rows"])
+    got_conns += sum(env["spill"].get("conns", 0) for env in hub.acked)
+    got_up = sum(r["up"] for env in hub.acked for r in env["rows"]) + sum(env["spill"].get("up", 0)
+                                                                         for env in hub.acked)
+    assert rep.dropped == 0 and got_conns == conns and got_up == up
+    assert [e["seq"] for e in hub.acked] == sorted({e["seq"] for e in hub.acked})
+
+
+def test_sealing_does_not_bring_a_retry_forward():
+    clock, hub = Clock(), Hub(500, 500, 500)
+    rec, rep = _reporter(hub, clock)
+    rec.event(IDENT, "connect", "example.com", 443, N.NONE, "unresolved")
+    rep.next_seal = clock.t
+    run(rep.step())                                   # seals and tries: 500, retry in BACKOFF[0]
+    assert len(hub.seen) == 1 and rep.retry_at == clock.t + E.BACKOFF[0]
+    rec.event(IDENT, "connect", "other.example.com", 443, N.NONE, "unresolved")
+    rep.next_seal = clock.t                           # another seal is due before the retry
+    run(rep.step())
+    assert len(hub.seen) == 1 and len(rep.outbox) == 2
+    clock.t += E.BACKOFF[0]
+    run(rep.step())
+    assert len(hub.seen) == 2
+
+
+def test_a_slow_hub_does_not_stop_recording_or_sealing():
+    """Delivery runs in its own task; while a post hangs on a slow relay,
+    the proxy keeps recording and the seal timer keeps sealing."""
+    async def go():
+        release = asyncio.Event()
+        posts = []
+
+        async def slow(body):
+            posts.append(body)
+            await release.wait()
+            return 200, None
+        clock = Clock()
+        rec = E.Recorder(clock)
+        rep = E.Reporter(rec, slow, rev="r1", clock=clock, boot="b" * 32)
+        rec.event(IDENT, "connect", "a.example.com", 443, N.NONE, "unresolved")
+        assert rep.seal() == 1
+        task = asyncio.create_task(rep.run())
+        await asyncio.sleep(0.05)
+        assert len(posts) == 1                        # stuck in the relay
+        for i in range(5):
+            rec.event(IDENT, "connect", f"b{i}.example.com", 443, N.NONE, "unresolved")
+        assert len(rec.table) == 5                    # recording goes on
+        assert rep.seal() == 1 and len(rep.outbox) == 2
+        release.set()
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if not rep.outbox:
+                break
+        task.cancel()
+        return rep, posts
+    rep, posts = run(go())
+    assert not rep.outbox and len(posts) == 2
+
+
+def test_a_pause_answer_discards_what_is_held_and_keeps_nothing():
+    clock, hub = Clock(), Hub()
+    hub.pause = 3600
+    rec, rep = _reporter(hub, clock)
+    rec.event(IDENT, "connect", "a.example.com", 443, N.NONE, "unresolved")
+    rep.seal()
+    rec.event(IDENT, "connect", "b.example.com", 443, N.NONE, "unresolved")
+    rep.seal()
+    assert len(rep.outbox) == 2
+    assert run(rep.deliver_once()) == 0
+    assert rep.paused and not rep.outbox and rec.table == {}
+    rec.event(IDENT, "connect", "c.example.com", 443, N.NONE, "unresolved")
+    assert rec.table == {}
+    # Only heartbeats while paused, marked as such.
+    clock.t += E.HEARTBEAT_INTERVAL
+    assert rep.seal() == 1
+    body = json.loads(rep.outbox[-1].body)
+    assert body["rows"] == [] and body["paused"] is True
+    # The hub turns reports back on: the next answer has no pause.
+    hub.pause = None
+    run(rep.deliver_once())
+    assert not rep.paused
+    rep.seal()
+    rec.event(IDENT, "connect", "d.example.com", 443, N.NONE, "unresolved")
+    assert len(rec.table) == 1
+
+
+def test_a_pause_ends_by_itself_and_is_capped():
+    clock, hub = Clock(), Hub()
+    hub.pause = 10 * E.MAX_PAUSE
+    rec, rep = _reporter(hub, clock)
+    rep.seal(force=True)
+    run(rep.deliver_once())
+    assert rep.paused_until == clock.t + E.MAX_PAUSE
+    clock.t += E.MAX_PAUSE
+    assert not rep.paused
+    rep.seal(force=True)
+    rec.event(IDENT, "connect", "x.example.com", 443, N.NONE, "unresolved")
+    assert len(rec.table) == 1
+
+
+@pytest.mark.parametrize("pause", [True, "60", -5, 0, 1.5, None])
+def test_bad_pause_values_do_not_pause(pause):
+    clock, hub = Clock(), Hub()
+    hub.pause = pause
+    rec, rep = _reporter(hub, clock)
+    rep.seal(force=True)
+    run(rep.deliver_once())
+    assert not rep.paused
 
 
 def test_conservation_through_an_outage():
@@ -529,15 +753,15 @@ def test_conservation_through_an_outage():
 
 
 def test_http_post_against_a_server():
-    async def go():
-        got = {}
+    async def go(answer):
+        got = {"answer": answer}
 
         async def handle(reader, writer):
             head = await reader.readuntil(b"\r\n\r\n")
             length = int([h for h in head.decode().split("\r\n") if h.lower().startswith("content-length")][0]
                          .split(":")[1])
             got["head"], got["body"] = head.decode(), await reader.readexactly(length)
-            writer.write(b"HTTP/1.1 429 Too Many\r\nRetry-After: 17\r\nContent-Length: 0\r\n\r\n")
+            writer.write(got.pop("answer"))
             await writer.drain()
             writer.close()
         server = await asyncio.start_server(handle, "127.0.0.1", 0)
@@ -545,7 +769,31 @@ def test_http_post_against_a_server():
         async with server:
             result = await E.http_post("127.0.0.1", port, "/_broker/rpc/gateway.egress_report", "tok", b"{}")
         return result, got
-    (status, retry), got = run(go())
-    assert (status, retry) == (429, 17) and got["body"] == b"{}"
+    (status, retry, pause), got = run(go(b"HTTP/1.1 429 Too Many\r\nRetry-After: 17\r\nContent-Length: 0\r\n\r\n"))
+    assert (status, retry, pause) == (429, 17, None) and got["body"] == b"{}"
     assert got["head"].startswith("POST /_broker/rpc/gateway.egress_report HTTP/1.1\r\n")
     assert "Authorization: Bearer tok\r\n" in got["head"]
+
+
+def _answer(status, body=b"", extra=b""):
+    return (f"HTTP/1.1 {status}\r\n".encode() + extra + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+
+
+@pytest.mark.parametrize(("answer", "want"), [
+    (_answer("200 OK", b'{"ack": true, "pause": 600}'), (200, None, 600)),
+    (_answer("200 OK", b'{"ack": 1}'), (200, None, None)),
+    (_answer("200 OK", b"not json"), (200, None, None)),
+    (_answer("429 Slow", extra="Retry-After: \u0661\u0662\r\n".encode()), (429, None, None)),
+])
+def test_http_post_reads_the_answer(answer, want):
+    async def go():
+        async def handle(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(answer)
+            await writer.drain()
+            writer.close()
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        async with server:
+            return await E.http_post("127.0.0.1", port, "/x", "tok", b"")
+    assert run(go()) == want

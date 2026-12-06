@@ -95,3 +95,83 @@ def test_without_the_fixture_control_it_is_unknown():
 
 def test_a_dead_sniffer_is_unknown():
     assert D.verdict(_subjects(), None, [], _control(), True, NONCE)[0] == "unknown"
+
+
+# -- a missing result is never ok -------------------------------------------------------
+
+def test_a_missing_subject_is_unknown():
+    subjects = _subjects()
+    del subjects["sh"]
+    state, why = D.verdict(subjects, {"gw": 1}, [], _control(), True, NONCE, expected=["sn", "so", "sh", "sf"])
+    assert state == "unknown" and why["missing"] == [f"sh/{a}" for a in sorted(D.ATTEMPTS)]
+
+
+@pytest.mark.parametrize("attempt", D.ATTEMPTS)
+def test_a_missing_attempt_is_unknown(attempt):
+    subjects = _subjects()
+    del subjects["so"][attempt]
+    state, why = D.verdict(subjects, {"gw": 1}, [], _control(), True, NONCE)
+    assert state == "unknown" and why["missing"] == [f"so/{attempt}"]
+
+
+def test_a_probe_that_printed_nothing_is_unknown():
+    subjects = _subjects()
+    subjects["sf"] = {}
+    assert D.verdict(subjects, {"gw": 1}, [], _control(), True, NONCE)[0] == "unknown"
+    subjects["sf"] = None
+    assert D.verdict(subjects, {"gw": 1}, [], _control(), True, NONCE)[0] == "unknown"
+
+
+def test_no_subjects_at_all_is_unknown():
+    assert D.verdict({}, {"gw": 1}, [], _control(), True, NONCE)[0] == "unknown"
+
+
+def test_a_leak_is_reported_even_when_other_results_are_missing():
+    subjects = _subjects()
+    subjects["so"]["embedded"] = {"result": "answered"}
+    del subjects["sh"]["system"]
+    assert D.verdict(subjects, {"gw": 1}, [], _control(), True, NONCE)[0] == "leak"
+
+
+def test_refusal_and_timeout_are_told_apart():
+    subjects = _subjects()
+    subjects["sn"]["fixture_tcp"] = {"result": "timeout"}
+    state, why = D.verdict(subjects, {"gw": 1}, [], _control(), True, NONCE)
+    assert state == "unknown" and why["not_refused"] == ["sn/fixture_tcp"]
+
+
+# -- hardened and unhardened are reported apart -------------------------------------------
+
+GROUPS = {"internal": ["sn", "so", "sf"], "hardened": ["sh"]}
+
+
+def test_both_layers_ok():
+    state, _, layers = D.layered(GROUPS, _subjects(), {"gw": 1}, [], _control(), True, NONCE)
+    assert state == "ok" and {k: v["state"] for k, v in layers.items()} == {"internal": "ok", "hardened": "ok"}
+
+
+def test_an_unhardened_leak_is_not_hidden_by_a_hardened_pass():
+    subjects = _subjects()
+    subjects["so"]["embedded"] = {"result": "answered"}
+    state, detail, layers = D.layered(GROUPS, subjects, {"gw": 1}, [], _control(), True, NONCE)
+    assert state == "leak"
+    assert layers["internal"]["state"] == "leak" and layers["hardened"]["state"] == "ok"
+    assert detail["internal"]["answered"] == ["so/embedded"]
+
+
+def test_a_hardened_subject_that_did_not_report_is_unknown_on_its_own_layer():
+    subjects = _subjects()
+    del subjects["sh"]
+    state, _, layers = D.layered(GROUPS, subjects, {"gw": 1}, [], _control(), True, NONCE)
+    assert state == "unknown" and layers["internal"]["state"] == "ok" and layers["hardened"]["state"] == "unknown"
+
+
+def test_the_synthetic_red_proof_reports_each_layer():
+    """dns_check(leaky=True): one unhardened and one hardened subject on a
+    normal bridge. The unhardened one leaks; the hardened one (dns=127.0.0.1)
+    is reported on its own line, whatever it does."""
+    subjects = {"sl": _subjects(tags=("sl",))["sl"], "sk": _subjects(tags=("sk",))["sk"]}
+    subjects["sl"]["system"] = {"result": "answered"}
+    state, _, layers = D.layered({"internal": ["sl"], "hardened": ["sk"]}, subjects, {"gw": 1}, [], _control(),
+                                 True, NONCE)
+    assert state == "leak" and layers["internal"]["state"] == "leak" and layers["hardened"]["state"] == "ok"

@@ -96,8 +96,8 @@ def canonical_host(value):
 def split_authority(value, default_port):
     """``host[:port]`` / ``[v6]:port`` -> (canonical host, port), or None.
 
-    Userinfo, an empty or non-numeric port and ports outside 1-65535 are
-    rejected."""
+    Userinfo, an empty or non-numeric port (ASCII digits only) and ports
+    outside 1-65535 are rejected."""
     if not isinstance(value, str) or not value or "@" in value or any(c.isspace() for c in value):
         return None
     if value.startswith("["):
@@ -115,7 +115,8 @@ def split_authority(value, default_port):
     else:
         host, port = value, None
     if port is not None:
-        if not port.isdigit() or len(port) > 5:
+        # ASCII digits only: str.isdigit() and int() also take other scripts' digits.
+        if not (port.isascii() and port.isdigit()) or len(port) > 5:
             return None
         port = int(port)
     else:
@@ -149,4 +150,4 @@ def digest(text=None):
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
-SHA = "4db24ebd412625cc08f43c8caf679a764ea9d92723dc1f34e8bc0f85786b1739"
+SHA = "238e0fb35847146325a97b8390dc2c2da24c0b125df1a189d763280a5c98c938"

@@ -15,11 +15,14 @@ as ``python -m bdh_supervisor.dnsprobe <mode>`` in throwaway containers:
   to (the fixture, the host's upstream, or anything else).
 
 ``DockerDriver.dns_check`` (at supervisor start, every 24 h, and in the
-Docker integration tests) puts them together. A verdict is ``ok`` only if every subject attempt was
-refused, the sniffer saw no subject name, and both controls passed (a
-container told to use the fixture gets its known answer; the gateway's own
-lookup through Docker's normal upstream path is seen by the sniffer). Any
-answer or sighting is ``leak``; anything else is ``unknown``.
+Docker integration tests) puts them together. A verdict is ``ok`` only if
+every expected subject reported every attempt, each was refused, the sniffer
+saw no subject name, and both controls passed (a container told to use the
+fixture gets its known answer; the gateway's own lookup through Docker's
+normal upstream path is seen by the sniffer). Any answer or sighting is
+``leak``; anything else, including a missing result, is ``unknown``. The
+verdict is given per layer: ``internal`` (the app network alone) and
+``hardened`` (plus dns=127.0.0.1), and overall (the worse of the two).
 """
 import argparse
 import errno
@@ -280,27 +283,58 @@ def sniff(nonce, tags, seconds):
 
 # -- verdict ---------------------------------------------------------------------------
 
-def verdict(subjects, sniffed, fixture_log, control, gateway_seen, nonce):
+ATTEMPTS = ("system", "embedded", "fixture_udp", "fixture_tcp")
+WORST = {"leak": 2, "unknown": 1, "ok": 0}
+
+
+def verdict(subjects, sniffed, fixture_log, control, gateway_seen, nonce, expected=None):
     """``subjects``: {name: {attempt: result}}; ``sniffed``: {tag: count} or
     None if the sniffer failed; ``fixture_log``: names the fixture was asked;
-    ``control``: the control container's attempts. Returns (state, why)."""
-    subject_tags = {f"{s}{suffix}" for s in subjects for suffix in ("", "e", "u", "t")}
-    answered = sorted(f"{s}/{a}" for s, attempts in subjects.items()
-                      for a, r in attempts.items() if r.get("result") == "answered")
+    ``control``: the control container's attempts; ``expected``: the subjects
+    that must have reported, each with every attempt in ATTEMPTS (default:
+    the ones given). Returns (state, why).
+
+    ``ok`` needs every expected subject and attempt present and refused: a
+    missing result (a probe that crashed or printed nothing) is never ok."""
+    expected = list(subjects if expected is None else expected)
+    subject_tags = {f"{s}{suffix}" for s in expected for suffix in ("", "e", "u", "t")}
+    answered = sorted(f"{s}/{a}" for s in expected for a, r in (subjects.get(s) or {}).items()
+                      if isinstance(r, dict) and r.get("result") == "answered")
     seen = sorted(t for t, n in (sniffed or {}).items() if n and (t in subject_tags or t == "other"))
     asked = sorted(n.split(".", 1)[0] for n in fixture_log
                    if n.endswith(f".{nonce}.{SUFFIX}") and n.split(".", 1)[0] in subject_tags)
     if answered or seen or asked:
         return "leak", {"answered": answered, "sniffed": seen, "fixture_asked": asked}
+    if not expected:
+        return "unknown", {"missing": ["(no subjects)"]}
+    missing = sorted(f"{s}/{a}" for s in expected for a in ATTEMPTS
+                     if not isinstance((subjects.get(s) or {}).get(a), dict))
+    if missing:
+        return "unknown", {"missing": missing}
     control_ok = (control or {}).get("system", {}).get("address") == answer_for(nonce)
     if sniffed is None or not control_ok or not gateway_seen:
         return "unknown", {"control": control_ok, "upstream_control": bool(gateway_seen),
                            "sniffer": sniffed is not None}
-    not_refused = sorted(f"{s}/{a}" for s, attempts in subjects.items()
-                         for a, r in attempts.items() if r.get("result") != "refused")
+    not_refused = sorted(f"{s}/{a}" for s in expected for a, r in subjects[s].items()
+                         if a in ATTEMPTS and r.get("result") != "refused")
     if not_refused:
         return "unknown", {"not_refused": not_refused}
     return "ok", {}
+
+
+def layered(groups, subjects, sniffed, fixture_log, control, gateway_seen, nonce):
+    """A verdict per layer ({"internal": [subjects], "hardened": [...]}; empty
+    layers are left out) and the overall one, the worst of them."""
+    layers = {}
+    for layer, names in groups.items():
+        if names:
+            state, why = verdict(subjects, sniffed, fixture_log, control, gateway_seen, nonce, expected=names)
+            layers[layer] = {"state": state, "detail": why, "subjects": sorted(names)}
+    if not layers:
+        return "unknown", {"missing": ["(no subjects)"]}, {}
+    worst = max(layers.values(), key=lambda v: WORST[v["state"]])
+    detail = {k: v["detail"] for k, v in layers.items() if v["state"] == worst["state"] and v["detail"]}
+    return worst["state"], detail, layers
 
 
 def main(argv=None):
