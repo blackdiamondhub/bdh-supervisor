@@ -4,6 +4,7 @@ import json
 import random
 import ssl
 import struct
+import time
 from pathlib import Path
 
 import pytest
@@ -1064,3 +1065,94 @@ def test_http_post_reads_the_answer(answer, want):
         async with server:
             return await E.http_post("127.0.0.1", port, "/x", "tok", b"")
     assert run(go()) == want
+
+_ACK = b'{"ok": true, "result": {"ack": 3, "pause": 600}}'
+_BIG = b'{"ok": true, "result": {"ack": 3, "x": "' + b"a" * E.MAX_ANSWER + b'"}}'
+
+
+def _chunks(*parts):
+    out = b"".join(f"{len(p):x}\r\n".encode() + p + b"\r\n" for p in parts)
+    return out + b"0\r\n\r\n"
+
+
+def _post_to(answer, close=True, timeout=10.0):
+    async def go():
+        async def handle(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(answer)
+            await writer.drain()
+            if close:
+                writer.close()
+            else:
+                await asyncio.sleep(5)
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        async with server:
+            return await E.http_post("127.0.0.1", port, "/x", "tok", b"", timeout=timeout)
+    return run(go())
+
+
+@pytest.mark.parametrize(("answer", "want"), [
+    # No length: the body ends when the hub closes the connection (we send Connection: close).
+    (b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + _ACK, (200, None, {"ack": 3, "pause": 600})),
+    # Daphne's own framing: chunked, split anywhere, chunk extensions allowed.
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + _chunks(_ACK[:7], _ACK[7:]),
+     (200, None, {"ack": 3, "pause": 600})),
+    (b"HTTP/1.1 200 OK\r\ntransfer-encoding: Chunked\r\n\r\n" + b"5;x=1\r\n" + _ACK[:5] + b"\r\n"
+     + _chunks(_ACK[5:]), (200, None, {"ack": 3, "pause": 600})),
+    # Bounded by MAX_ANSWER whatever the framing.
+    (b"HTTP/1.1 200 OK\r\n\r\n" + _BIG, (200, None, None)),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + _chunks(_BIG[:4000], _BIG[4000:]), (200, None, None)),
+    (_answer("200 OK", _BIG), (200, None, None)),
+    # Malformed or ambiguous framing: trust no body.
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n" + _ACK + b"\r\n0\r\n\r\n", (200, None, None)),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\xd9\xa1\r\n" + _ACK, (200, None, None)),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + f"{len(_ACK):x}\r\n".encode() + _ACK + b"XX",
+     (200, None, None)),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n" + _chunks(_ACK), (200, None, None)),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 49\r\n\r\n" + _chunks(_ACK),
+     (200, None, None)),
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 49\r\nContent-Length: 49\r\n\r\n" + _ACK, (200, None, None)),
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 4x\r\n\r\n" + _ACK, (200, None, None)),
+    # A non-200 never yields a result, length or not.
+    (b"HTTP/1.1 503 Busy\r\nRetry-After: 1\r\n\r\n" + _ACK, (503, 1, None)),
+])
+def test_http_post_reads_answers_without_a_length(answer, want):
+    assert _post_to(answer) == want
+
+
+def test_http_post_without_a_length_is_bounded_by_the_timeout():
+    # The hub never closes: the read-to-EOF fallback must not wait past the post timeout.
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        _post_to(b"HTTP/1.1 200 OK\r\n\r\n" + _ACK, close=False, timeout=0.3)
+    assert time.monotonic() - started < 2
+
+
+def test_a_chunked_ack_is_delivered_and_dequeued():
+    # End to end through deliver_once and the real http_post: the hub's chunked 200 is an ACK.
+    clock = Clock()
+
+    async def go():
+        async def handle(reader, writer):
+            head = await reader.readuntil(b"\r\n\r\n")
+            length = int([h for h in head.decode().split("\r\n") if h.lower().startswith("content-length")][0]
+                         .split(":")[1])
+            seq = json.loads(await reader.readexactly(length))["seq"]
+            body = b'{"ok": true, "result": {"ack": %d}}' % seq
+            writer.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + _chunks(body[:9], body[9:]))
+            await writer.drain()
+            writer.close()
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+
+        async def post(body):
+            return await E.http_post("127.0.0.1", port, "/x", "tok", body)
+        rec, rep = _reporter(post, clock)
+        rec.event(IDENT, "connect", "example.com", 443, N.NONE, "unresolved")
+        rep.seal(force=True)
+        async with server:
+            first = await rep.deliver_once()
+        return first, rep
+    first, rep = run(go())
+    assert first == 0 and not rep.outbox and rep.backoff == 0

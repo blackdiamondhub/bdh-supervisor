@@ -843,6 +843,38 @@ class Reporter:
                 break
 
 
+async def _read_to_eof(reader):
+    """A body framed by the connection closing; None past MAX_ANSWER."""
+    data = b""
+    while len(data) <= MAX_ANSWER:
+        part = await reader.read(MAX_ANSWER + 1 - len(data))
+        if not part:
+            return data
+        data += part
+    return None
+
+
+_HEX = frozenset(b"0123456789abcdefABCDEF")
+
+
+async def _read_chunked(reader):
+    """A chunked body (RFC 9112 7.1); None when malformed or past MAX_ANSWER."""
+    data = b""
+    while True:
+        line = await reader.readuntil(b"\r\n")
+        size = line[:-2].split(b";", 1)[0].strip()
+        if not size or len(size) > 8 or not set(size) <= _HEX:
+            return None
+        size = int(size, 16)
+        if size == 0:
+            return data  # trailers, if any, are not read: the connection closes
+        if len(data) + size > MAX_ANSWER:
+            return None
+        data += await reader.readexactly(size)
+        if await reader.readexactly(2) != b"\r\n":
+            return None
+
+
 async def http_post(host, port, path, token, body, timeout=10.0):
     """POST ``body`` (JSON) with a bearer token; (status, Retry-After seconds,
     the broker envelope's ``result`` object on a 200, else None)."""
@@ -856,18 +888,35 @@ async def http_post(host, port, path, token, body, timeout=10.0):
             head = await reader.readuntil(b"\r\n\r\n")
             lines = head.decode("latin-1").split("\r\n")
             status = int(lines[0].split(" ")[1])
-            retry_after, length = None, None
+            retry_after, length, chunked, framing_ok = None, None, False, True
             for line in lines[1:]:
                 name, _, value = line.partition(":")
                 name, value = name.strip().lower(), value.strip()
                 if name == "retry-after":
                     retry_after = int(value) if value.isascii() and value.isdigit() else None
                 elif name == "content-length":
-                    length = int(value) if value.isascii() and value.isdigit() else None
+                    if length is not None or not (value.isascii() and value.isdigit()):
+                        framing_ok = False  # repeated or malformed: trust no body
+                    else:
+                        length = int(value)
+                elif name == "transfer-encoding":
+                    if value.lower() == "chunked" and not chunked:
+                        chunked = True
+                    else:
+                        framing_ok = False
+            if length is not None and chunked:
+                framing_ok = False
             result = None
-            if status == 200 and length and length <= MAX_ANSWER:
+            if status == 200 and framing_ok:
+                if chunked:
+                    raw = await _read_chunked(reader)
+                elif length is not None:
+                    raw = await reader.readexactly(length) if 0 < length <= MAX_ANSWER else None
+                else:
+                    # No length (we sent Connection: close): the body ends at EOF.
+                    raw = await _read_to_eof(reader)
                 try:
-                    answer = json.loads(await reader.readexactly(length))
+                    answer = json.loads(raw) if raw else None
                 except ValueError:
                     answer = None
                 # The hub's broker envelope: {"ok": true, "result": {"ack": <seq>, "pause": <s>}}.
