@@ -259,7 +259,8 @@ class FakeDriver(RuntimeDriver):
             raise DriverError(self.start_error)
         self._ensure_volume(plan.app_id, "data")
         self.containers[plan.app_id] = {"running": True, "plan": plan, "exit": None, "oom": False,
-                                        "image": self.image_id(plan.image),
+                                        "image": self.image_id(plan.image), "ref": plan.image,
+                                        "token": plan.token,
                                         "companions": {n: True for n in plan.companions}, "stale": [],
                                         "outdated": []}
 
@@ -286,6 +287,7 @@ class FakeDriver(RuntimeDriver):
             return ContainerState()
         return ContainerState(exists=True, running=c["running"], exit_code=c["exit"], oom_killed=c["oom"],
                               image_id=c["image"], status="running" if c["running"] else "exited",
+                              image_ref=c.get("ref", ""), token_id=T.token_id(c.get("token")),
                               companions=dict(c["companions"]), stale_companions=list(c["stale"]),
                               outdated=list(c["outdated"]) if plan else [])
 

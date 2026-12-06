@@ -168,7 +168,10 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
                 # Capability flags: min_hub checked against the hub's level, read
                 # live from the hub, on every install, rebuild, rollback, start and
                 # health pass; token_id in app views.
-                "min_hub": True, "hub_level_live": True, "token_id": True}
+                "min_hub": True, "hub_level_live": True, "token_id": True,
+                # GET /apps/<id>: container_image and container_token_id from
+                # the same inspection as running.
+                "container_evidence": True}
 
     @app.get("/apps")
     async def list_apps():

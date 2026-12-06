@@ -20,6 +20,11 @@ class ContainerState:
     oom_killed: bool = False
     started_at: str = ""
     image_id: str = ""
+    # From the same inspection: the image reference the app container was
+    # created from and the fingerprint of the token it was handed (never
+    # the token): the evidence the hub's HA fence checks.
+    image_ref: str = ""
+    token_id: str | None = None
     status: str = "missing"
     # Companion name -> running, for the companions that exist.
     companions: dict = field(default_factory=dict)

@@ -418,7 +418,11 @@ class DockerDriver(RuntimeDriver):
             latest = self._image_id(T.companion_image(self.cfg, name))
             if latest and c.get("Image") and c["Image"] != latest:
                 stale.append(name)
+        config = attrs.get("Config") or {}
+        token = next((e.split("=", 1)[1] for e in config.get("Env") or ()
+                      if isinstance(e, str) and e.startswith(T.TOKEN_ENV + "=")), "")
         return ContainerState(
+            image_ref=config.get("Image") or "", token_id=T.token_id(token),
             exists=True, running=bool(st.get("Running")), exit_code=st.get("ExitCode"),
             oom_killed=bool(st.get("OOMKilled")), started_at=st.get("StartedAt") or "",
             image_id=attrs.get("Image") or "", status=st.get("Status") or "",

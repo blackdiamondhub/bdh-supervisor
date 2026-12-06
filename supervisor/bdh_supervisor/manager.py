@@ -2,7 +2,6 @@
 import asyncio
 import contextvars
 import functools
-import hashlib
 import importlib.resources
 import json
 import logging
@@ -264,10 +263,15 @@ class Manager:
         out["upgrade_stage"] = (rec.get("upgrade") or {}).get("stage")
         # Which token the containers run, without the token: the hub's swap
         # fence matches it to a generation.
-        out["token_id"] = hashlib.sha256(rec["token"].encode()).hexdigest()[:16] if rec.get("token") else None
+        out["token_id"] = T.token_id(rec.get("token"))
         if state is not None:
+            # One inspection: whether it runs, the image it was created from
+            # and the token it was handed (a fingerprint). The hub binds HA
+            # writes to these, not to what this record says should run.
             out["running"] = state.running
             out["container_status"] = state.status
+            out["container_image"] = state.image_ref if state.exists else ""
+            out["container_token_id"] = state.token_id if state.exists else None
         return out
 
     # -- install / upgrade -----------------------------------------------
@@ -1053,6 +1057,55 @@ class Manager:
                 return
             await _uncancellable(self._start(rec, plan), self)
 
+    def _running_min_hub(self, rec, state):
+        """The min_hub of the image the app container actually runs: the
+        installed one, an upgrade's or the previous one, matched by the
+        container's own image reference; the highest of them when it can't
+        be matched (a container from none of them)."""
+        known = {}
+        for src in (rec, rec.get("upgrade") or {}, rec.get("previous") or {}):
+            if src.get("image"):
+                known.setdefault(src["image"], min_hub(src.get("manifest")))
+        ref = state.image_ref
+        if ref and ref in known:
+            return known[ref]
+        if not state.running and rec.get("image") in known:
+            return known[rec["image"]]  # only companions run: they belong to the installed version
+        return max(known.values(), default=min_hub(rec.get("manifest")))
+
+    async def fence_hub_level(self):
+        """Every health pass, for every app, whatever its lock or upgrade:
+        stop the containers of an app whose running image needs a newer hub
+        than the one that answers now. The hub is asked once per pass, and
+        only when something that needs a level runs. Nothing is stopped
+        without a definite answer. Starting again is left to the usual
+        paths, which ask the level before every start."""
+        level = None
+        for app_id, rec in list(self.apps.items()):
+            if not rec.get("installed_version"):
+                continue
+            try:
+                state = await asyncio.to_thread(self.driver.state, app_id)
+            except Exception as exc:  # noqa: BLE001 - one app must not stop the pass
+                log.warning("hub level fence: %s state unknown: %s", app_id, exc)
+                continue
+            if not (state.running or any((state.companions or {}).values())):
+                continue
+            need = self._running_min_hub(rec, state)
+            if need <= 0:
+                continue
+            if level is None:
+                level = await asyncio.to_thread(self.hub_probe.get, True)
+            lvl, definite = level
+            if not definite or need <= lvl:
+                continue
+            log.warning("%s needs hub level %s, the hub is at %s; stopping (lock-free)", app_id, need, lvl)
+            await self._docker("stop", app_id)
+            if self.apps.get(app_id) is rec:
+                rec["start_pending"] = False
+                self._record_failure(rec, f"{app_id} {rec.get('installed_version')} needs a newer hub")
+                self.save()
+
     async def _stop_if_hub_too_old(self, rec, plan):
         """Before any lifecycle recovery (a pending start, a dead companion,
         a backoff restart, whatever is desired): a version that needs a newer
@@ -1281,6 +1334,10 @@ class Manager:
             self._poll_task = self._spawn(self._poll(apply=not first))
         if self.prepared:
             await self.run_wakes()
+        # First, and without the app lock or waiting for an upgrade: a hub
+        # downgraded under a running scoped app (a stalled pull holds the
+        # lock for as long as it takes).
+        await self.fence_hub_level()
         for app_id in list(self.apps):
             await self.reconcile_app(app_id)
 

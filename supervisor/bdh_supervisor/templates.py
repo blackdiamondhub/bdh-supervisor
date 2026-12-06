@@ -50,6 +50,15 @@ def app_network(app_id):
     return f"bdh-app-{app_id}"
 
 
+TOKEN_ENV = "BDH_APP_TOKEN"  # noqa: S105 - the variable's name, not a secret
+
+
+def token_id(token):
+    """A non-secret fingerprint of an app token (what the hub's swap fence
+    matches to a generation): never the token itself."""
+    return hashlib.sha256(token.encode()).hexdigest()[:16] if isinstance(token, str) and token else None
+
+
 def container_name(app_id, role="app"):
     return f"bdh-app-{app_id}" if role == "app" else f"bdh-app-{app_id}-{role}"
 
@@ -212,7 +221,7 @@ def _hardened(memory_mb, pids, tmp_mb, network_mode, cpus=None):
 def app_env(cfg, plan):
     env = {
         "BDH_APP_ID": plan.app_id,
-        "BDH_APP_TOKEN": plan.token,
+        TOKEN_ENV: plan.token,
         "BDH_DATA_DIR": "/data",
         "BDH_TIME_ZONE": plan.time_zone,
         "BDH_HUB_BRAND": plan.hub_brand,
