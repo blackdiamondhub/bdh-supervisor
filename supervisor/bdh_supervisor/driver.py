@@ -109,6 +109,12 @@ class RuntimeDriver(ABC):
         """Remove the app's containers and network (and its data and snapshot
         volumes when ``purge_data``)."""
 
+    def has_containers(self, app_id):
+        """Whether Docker has any container of ``app_id`` (by its label), running or stopped. Raises
+        DriverError when Docker can't be asked. A driver that can't tell raises it too: the app's
+        absence is then never confirmed (``Manager.absent``)."""
+        raise DriverError("this driver can't list an app's containers")
+
     @abstractmethod
     def state(self, app_id, plan=None) -> ContainerState:
         """The app container's state (and whether its companions run).
@@ -129,10 +135,12 @@ class RuntimeDriver(ABC):
         """True if the app answers its health check."""
 
     @abstractmethod
-    def forward(self, plan, method, path, headers, body, timeout):
+    def forward(self, plan, method, path, headers, body, timeout, deadline=None):
         """One HTTP request to the app's upstream (no redirects followed):
         ``(status, content_type, body bytes)``. Raises DriverError when no
-        answer came (unreachable, timeout) or the answer is too big."""
+        answer came (unreachable, timeout) or the answer is too big.
+        ``deadline`` (``time.monotonic()``) bounds the whole call, connect
+        included: nothing is sent once it has passed."""
 
     # -- leftover data (see templates.owned_volume) ----------------------
 

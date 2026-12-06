@@ -291,3 +291,22 @@ def test_volume_helpers_map_docker_errors(cfg):
     d.api.volumes.side_effect = APIError("daemon gone")
     with pytest.raises(DriverError):
         d.data_volumes()
+
+
+def test_has_containers_counts_stopped_ones_and_fails_closed(cfg):
+    """An app's containers by its label, running or stopped (``all=True``); Docker that can't be asked
+    raises DriverError (the API then answers app_state_unknown, never app_not_found)."""
+    from docker.errors import DockerException
+
+    from bdh_supervisor.driver import DriverError
+
+    d = DockerDriver(cfg, client=mock.MagicMock())
+    d.client.containers.list.return_value = []
+    assert d.has_containers("hello") is False
+    _args, kwargs = d.client.containers.list.call_args
+    assert kwargs["all"] is True and "bdh.app=hello" in kwargs["filters"]["label"]
+    d.client.containers.list.return_value = [mock.MagicMock(status="exited")]
+    assert d.has_containers("hello") is True
+    d.client.containers.list.side_effect = DockerException("socket gone")
+    with pytest.raises(DriverError):
+        d.has_containers("hello")

@@ -240,6 +240,12 @@ class FakeDriver(RuntimeDriver):
             for role in T.DATA_ROLES.values():
                 self.volumes.pop(role(app_id), None)
 
+    def has_containers(self, app_id):
+        self.calls.append(("has_containers", app_id))
+        if self.list_error:
+            raise DriverError(self.list_error)
+        return app_id in self.containers
+
     def crash(self, app_id, code=1, oom=False):
         self.containers[app_id].update(running=False, exit=code, oom=oom)
 
@@ -263,7 +269,7 @@ class FakeDriver(RuntimeDriver):
         c = self.containers.get(plan.app_id)
         return bool(c and c["running"] and self.healthy)
 
-    def forward(self, plan, method, path, headers, body, timeout):
+    def forward(self, plan, method, path, headers, body, timeout, deadline=None):
         """Answers as the container running now; ``forward_hook(plan)`` runs first (tests block in it)."""
         self.calls.append(("forward", plan.app_id, method, path, dict(headers), body))
         if self.forward_hook:

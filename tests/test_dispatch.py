@@ -8,6 +8,7 @@ the hub checked. These tests hold a call in flight and try to swap under it.
 import asyncio
 import base64
 import http.server
+import socket
 import threading
 import time
 
@@ -254,10 +255,13 @@ def test_dispatch_validation(client, driver, catalog, bad):
 # -- the Docker driver's forward -----------------------------------------------------
 
 class _App(http.server.BaseHTTPRequestHandler):
+    handled = []
+
     def log_message(self, *args):
         pass
 
     def do_POST(self):
+        _App.handled.append(self.path)
         size = int(self.headers.get("Content-Length") or 0)
         seen = self.rfile.read(size)
         if self.path == "/redirect":
@@ -275,6 +279,7 @@ class _App(http.server.BaseHTTPRequestHandler):
 
 @pytest.fixture
 def app_server(monkeypatch):
+    _App.handled.clear()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _App)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -381,6 +386,49 @@ def test_a_slow_drip_answer_is_cut_at_the_total_deadline(cfg, drip_server):
     assert len(_Drip.sent) == count
 
 
+def test_a_connect_that_completes_after_the_deadline_sends_nothing(cfg, app_server, monkeypatch):
+    """The connect is bounded by what is left of the budget, and checked again once connected: a
+    connect that completes late (a slow SYN-ACK, a busy host) sends nothing to the app."""
+    real = socket.create_connection
+    asked = []
+
+    def slow(address, timeout=None, *a, **kw):
+        asked.append(timeout)
+        sock = real(address, timeout, *a, **kw)
+        time.sleep(1.3)  # connected, but only after the deadline
+        return sock
+
+    monkeypatch.setattr(docker_driver.http.client.socket, "create_connection", slow)
+    deadline = time.monotonic() + 1.0
+    with pytest.raises(DriverError, match="no answer within"):
+        real_driver(cfg).forward(_Plan, "POST", "/x", SIGNED, b"hi", 1, deadline)
+    assert asked and 0 < asked[0] <= 1.0
+    time.sleep(0.3)
+    assert _App.handled == []  # the app never saw the request
+    with pytest.raises(DriverError, match="nothing sent"):  # an expired budget doesn't even connect
+        real_driver(cfg).forward(_Plan, "POST", "/x", SIGNED, b"hi", 1, time.monotonic() - 0.01)
+    assert len(asked) == 1
+
+
+async def test_a_dispatch_that_waited_out_its_budget_for_the_lock_sends_nothing(manager, driver, catalog):
+    """Time spent waiting for the app's lock (an install, a rebuild) counts against the call's budget:
+    once the hub has given up, the call is never sent late."""
+    await rebuilt(manager, catalog)
+    lock = manager.lock("hello")
+    await lock.acquire()
+
+    async def release_later():
+        await asyncio.sleep(1.3)
+        lock.release()
+
+    task = asyncio.create_task(release_later())
+    before = len(forwards(driver))
+    with pytest.raises(DriverError, match="nothing sent"):
+        await manager.dispatch("hello", OLD, "POST", "/x", SIGNED, b"", 1)
+    await task
+    assert len(forwards(driver)) == before
+
+
 def test_each_forward_uses_a_fresh_connection(cfg, app_server, monkeypatch):
     made = []
     real = docker_driver.http.client.HTTPConnection
@@ -402,8 +450,8 @@ async def test_a_slow_drip_releases_the_apps_lock_by_the_deadline(manager, drive
     deadline passes, and the dripping app has been cut off."""
     await rebuilt(manager, catalog)
     real = real_driver(cfg)
-    driver.forward = lambda plan, method, path, headers, body, timeout: real.forward(
-        plan, method, path, headers, body, timeout)
+    driver.forward = lambda plan, method, path, headers, body, timeout, deadline=None: real.forward(
+        plan, method, path, headers, body, timeout, deadline)
     start = time.monotonic()
     with pytest.raises(DriverError, match="no answer within"):
         await manager.dispatch("hello", OLD, "POST", "/x", SIGNED, b"", 1)

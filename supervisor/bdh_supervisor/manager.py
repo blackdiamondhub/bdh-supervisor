@@ -78,7 +78,17 @@ def zone(name):
 
 
 class NotFoundError(Exception):
-    pass
+    """No record of the app. The API answers ``app_not_found`` (which the hub takes as "the app is
+    gone") only once :meth:`Manager.absent` also found no container of it."""
+
+
+class StateUnknown(Exception):
+    """No record of the app, but Docker has a container of it (its record was lost: a missing or
+    corrupt state file) or couldn't be asked. Not "gone": the hub keeps what depends on it."""
+
+    def __init__(self, app_id, why):
+        super().__init__(app_id)
+        self.app_id, self.why = app_id, why
 
 
 class ConflictError(Exception):
@@ -235,6 +245,22 @@ class Manager:
         if rec is None:
             raise NotFoundError(app_id)
         return rec
+
+    async def absent(self, app_id):
+        """Confirm ``app_id`` is gone before saying so (hub M2: the hub purges an uninstalled app's
+        appliance history only on that answer): no record AND no container of it in Docker, running
+        or stopped. Raises :class:`StateUnknown` otherwise (a container with no record, a record that
+        appeared meanwhile, or Docker that can't be asked)."""
+        if app_id in self.apps:
+            raise StateUnknown(app_id, "it is installed")
+        try:
+            found = await asyncio.to_thread(self.driver.has_containers, app_id)
+        except DriverError as exc:
+            raise StateUnknown(app_id, f"Docker can't be asked ({exc})") from exc
+        if found:
+            raise StateUnknown(app_id, "it has no record here but Docker has a container of it")
+        if app_id in self.apps:
+            raise StateUnknown(app_id, "it is installed")
 
     # -- plans and views -------------------------------------------------
 
@@ -956,6 +982,10 @@ class Manager:
         the request is done. ``image`` in the reply is the build that answered.
         """
         timeout = max(1.0, min(float(timeout), DISPATCH_MAX_TIMEOUT))
+        # One total budget from the hub's call: time spent waiting for the lock or asking Docker counts,
+        # so a call the hub has given up on is never sent late (DockerDriver.forward checks it again
+        # just before connecting and before sending).
+        deadline = time.monotonic() + timeout
         async with self.lock(app_id):
             rec = self.get(app_id)
             want = _digest(image)
@@ -967,9 +997,11 @@ class Manager:
                 raise RequestError(409, "not_running", f"{app_id} isn't running")
             if not rec.get("image_id") or state.image_id != rec["image_id"]:
                 raise RequestError(409, "image_mismatch", f"{app_id}'s container isn't the build asked for")
+            if time.monotonic() >= deadline:
+                raise DriverError(f"{app_id}: no answer within {timeout:g} s (nothing sent)")
             rec["last_activity"] = self.clock()
             status, content_type, data = await _uncancellable(asyncio.to_thread(
-                self.driver.forward, self.plan(rec), method, path, headers, body, timeout), self)
+                self.driver.forward, self.plan(rec), method, path, headers, body, timeout, deadline), self)
             # The identity of the container that answered, checked above under the lock it is still held
             # by: its build and the fingerprint of the token it runs. The hub commits the answer only if
             # both are the ones it approved.

@@ -1121,6 +1121,12 @@ class DockerDriver(RuntimeDriver):
     def _app_containers(self, app_id):
         return self.client.containers.list(all=True, filters={"label": [f"{T.MANAGED}=1", f"bdh.app={app_id}"]})
 
+    def has_containers(self, app_id):
+        try:
+            return bool(self._app_containers(app_id))
+        except DockerException as exc:
+            raise DriverError(f"cannot list {app_id}'s containers: {exc}") from exc
+
     def _remove_app_containers(self, app_id):
         for c in self._app_containers(app_id):
             try:
@@ -1252,15 +1258,24 @@ class DockerDriver(RuntimeDriver):
         except (OSError, ValueError):
             return False
 
-    def forward(self, plan, method, path, headers, body, timeout):
-        """One request on a fresh connection (never reused) with a TOTAL wall-clock deadline of
-        ``timeout`` seconds: a socket timeout bounds each read, not the whole answer, so an app that
-        drips its answer a byte at a time could otherwise hold the app's lock (``Manager.dispatch``)
-        indefinitely. At the deadline the connection is shut down (the app sees it closed, nothing
-        keeps running against it here) and this raises DriverError."""
-        deadline = time.monotonic() + float(timeout)
+    def forward(self, plan, method, path, headers, body, timeout, deadline=None):
+        """One request on a fresh connection (never reused) with a TOTAL wall-clock deadline
+        (``deadline``, ``time.monotonic()``; else ``timeout`` seconds from now): a socket timeout bounds
+        each read, not the whole answer, so an app that drips its answer a byte at a time could
+        otherwise hold the app's lock (``Manager.dispatch``) indefinitely. The connect is bounded by what
+        is left, and the budget is checked again once connected, just before sending: a connect that
+        completes late sends nothing. At the deadline the connection is shut down (the app sees it
+        closed, nothing keeps running against it here) and this raises DriverError."""
+        if deadline is None:
+            deadline = time.monotonic() + float(timeout)
+
+        def left():
+            return deadline - time.monotonic()
+
+        if left() <= 0:
+            raise DriverError(f"{plan.app_id}: no answer within {timeout:g} s (nothing sent)")
         url = urllib.parse.urlsplit(T.upstream(self.cfg, plan) + path)
-        conn = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=float(timeout))
+        conn = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=left())
         expired = threading.Event()
 
         held = []  # the socket, kept: once the answer says `Connection: close` conn.sock is None
@@ -1277,7 +1292,7 @@ class DockerDriver(RuntimeDriver):
             expired.set()
             cut()
 
-        timer = threading.Timer(float(timeout), abort)
+        timer = threading.Timer(max(left(), 0.0), abort)
         timer.daemon = True
         timer.start()
         resp = None
@@ -1285,8 +1300,12 @@ class DockerDriver(RuntimeDriver):
             target = (url.path or "/") + (f"?{url.query}" if url.query else "")
             sent = {k: v for k, v in dict(headers).items() if k.lower() != "connection"}
             sent["Connection"] = "close"
-            conn.request(method, target, body=body or None, headers=sent)
+            conn.connect()  # bounded by what was left when the connection was made (its timeout)
             held.append(conn.sock)
+            if left() <= 0 or expired.is_set():
+                raise TimeoutError("deadline passed while connecting; nothing sent")
+            conn.sock.settimeout(left())
+            conn.request(method, target, body=body or None, headers=sent)
             resp = conn.getresponse()
             chunks, size = [], 0
             while True:

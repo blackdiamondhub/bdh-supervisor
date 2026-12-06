@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from . import attest
 from .catalog import Catalog
 from .driver import DriverError
-from .manager import ConflictError, DataError, Manager, NotFoundError, RequestError
+from .manager import ConflictError, DataError, Manager, NotFoundError, RequestError, StateUnknown
 from .models import HOLD_KEY_RE, MAX_REASON, MAX_SLOT, NETWORKS, TOKEN_RE, valid_app_id, valid_version
 
 TZ_RE = re.compile(r"^[A-Za-z0-9_+\-/]{1,64}$")
@@ -190,9 +190,24 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
     @app.exception_handler(NotFoundError)
     async def _not_found(_request, exc):
         # The explicit body names the app the supervisor doesn't know (hub M2): only this answer
-        # confirms an app is gone. Any other 404 (a missing route, a proxy) confirms nothing.
-        return JSONResponse({"error": "app_not_found", "app": str(exc), "detail": f"unknown app {exc}"},
+        # confirms an app is gone, so it is given only when Docker has no container of it either
+        # (Manager.absent). Any other 404 (a missing route, a proxy) confirms nothing.
+        app_id = str(exc)
+        try:
+            await manager.absent(app_id)
+        except StateUnknown as unknown:
+            return _state_unknown(unknown)
+        return JSONResponse({"error": "app_not_found", "app": app_id, "detail": f"unknown app {app_id}"},
                             status_code=404)
+
+    def _state_unknown(exc):
+        # Not "gone": a container with no record (a lost or corrupt state file), or Docker unreachable.
+        return JSONResponse({"error": "app_state_unknown", "app": exc.app_id,
+                             "detail": f"{exc.app_id}: {exc.why}"}, status_code=503)
+
+    @app.exception_handler(StateUnknown)
+    async def _unknown(_request, exc):
+        return _state_unknown(exc)
 
     @app.exception_handler(ConflictError)
     async def _conflict(_request, exc):

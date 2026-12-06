@@ -83,6 +83,57 @@ def test_an_unknown_app_is_named_in_an_explicit_body(client):
     assert other.status_code == 404 and "error" not in other.json()
 
 
+def _unknown(r, app_id):
+    return r.status_code == 503 and r.json()["error"] == "app_state_unknown" and r.json()["app"] == app_id
+
+
+def test_no_record_but_a_container_is_not_app_not_found(client, driver):
+    """The record is gone (an emptied registry) but Docker still has the app's container, running or
+    stopped: GET and DELETE answer app_state_unknown, never app_not_found (the hub keeps the
+    appliances). Once Docker has none, they answer app_not_found."""
+    assert client.put("/apps/hello", json=body()).status_code == 202
+    for _ in range(100):
+        if client.get("/apps/hello").json()["status"] == "installed":
+            break
+    r = client.post("/apps/hello/start")
+    assert r.json().get("healthy") is True, r.json()
+    assert driver.containers["hello"]["running"]
+    client.manager.apps.clear()  # the registry lost its record
+    for running in (True, False):
+        driver.containers["hello"]["running"] = running
+        for r in (client.get("/apps/hello"), client.delete("/apps/hello"), client.delete("/apps/hello?purge_data=true"),
+                  client.get("/apps/hello/health")):
+            assert _unknown(r, "hello"), r.json()
+    assert "hello" in driver.containers  # nothing was removed on a guess
+    driver.list_error = "docker is down"
+    driver.containers.pop("hello")
+    assert _unknown(client.get("/apps/hello"), "hello")
+    assert _unknown(client.delete("/apps/hello"), "hello")
+    driver.list_error = None
+    for r in (client.get("/apps/hello"), client.delete("/apps/hello")):
+        assert r.status_code == 404 and r.json()["error"] == "app_not_found" and r.json()["app"] == "hello"
+
+
+@pytest.mark.parametrize("state", ["missing", "corrupt"])
+def test_a_lost_state_file_with_a_live_container_is_unknown(cfg, driver, catalog, verifier, state):
+    """A missing or corrupt apps.json starts the supervisor with no records; a container it ran before
+    is still there, so the app isn't confirmed gone."""
+    from pathlib import Path
+
+    path = Path(cfg.state_dir) / "apps.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if state == "corrupt":
+        path.write_text("{not json")
+    driver.containers["hello"] = {"running": True, "plan": None, "exit": None, "oom": False, "image": "x",
+                                  "token": TOKEN, "companions": {}, "stale": [], "outdated": []}
+    app = create_app(cfg, driver, catalog, verifier, run_background=False)
+    with TestClient(app, headers={"Authorization": f"Bearer {SUP_TOKEN}"}) as c:
+        assert app.state.manager.apps == {}
+        assert _unknown(c.get("/apps/hello"), "hello")
+        assert _unknown(c.delete("/apps/hello"), "hello")
+        assert c.get("/apps/other").json()["error"] == "app_not_found"
+
+
 def test_start_not_installed_is_conflict(client, catalog):
     from bdh_supervisor.catalog import CatalogError
 
