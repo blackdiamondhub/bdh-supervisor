@@ -424,6 +424,37 @@ async def test_outbound_app_uses_the_egress_proxy(env):
         driver.stop(APP)
 
 
+async def test_quick_restarts_reopen_the_database(env):
+    """Stop/start and start-over-a-running-app, back to back, on one data volume.
+
+    Each stop leaves the SQLite WAL and -shm for the next container to recover
+    (the runtime dies by SIGTERM); a start on a running app force-removes it
+    mid-flight. Every start must still migrate and answer.
+    """
+    from bdh_supervisor.models import AppPlan
+
+    driver, client, T = env["driver"], env["client"], env["T"]
+    plan = AppPlan(app_id=APP, version=env["images"]["version"], image=env["images"]["hello"][0], slot=SLOT,
+                   network="none", memory_mb=96, token=TOKEN)
+    n = int(os.environ.get("BDH_TEST_RESTARTS", "10"))
+    try:
+        for i in range(n):
+            await asyncio.to_thread(driver.start, plan)
+            for _ in range(120):
+                if driver.health(plan):
+                    break
+                assert client.containers.get(T.container_name(APP)).status != "exited", \
+                    f"restart {i}: {driver.logs(APP, 100)}"
+                time.sleep(0.25)
+            else:
+                raise AssertionError(f"restart {i}: {driver.logs(APP, 100)}")
+            assert "disk I/O error" not in driver.logs(APP, 200), f"restart {i}"
+            if i % 2 == 0:
+                driver.stop(APP)
+    finally:
+        driver.stop(APP)
+
+
 def _send(url, path, headers):
     req = urllib.request.Request(url + path, headers=headers)
     try:
