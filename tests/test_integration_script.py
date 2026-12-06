@@ -58,7 +58,8 @@ FAKE = """\
     echo "$*" >> "$(dirname "$0")/calls"
     case "$1" in
         info) echo "{FAKE_SEC}" ;;
-        run) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/x 100 50 {FAKE_FREE} 50%% /v\\n' ;;
+        run) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n'
+             printf '/dev/x 100 50 {FAKE_FREE} 50%% /v\\n' ;;
         *) exit 99 ;;
     esac
     """
@@ -101,4 +102,6 @@ def test_unreadable_df_is_refused(tmp_path, free_kb):
 def test_enough_space_goes_on_to_the_suite(tmp_path):
     proc, calls = _run(tmp_path, {"BDH_MIN_FREE_GB": "1"}, docker=_fake(free_kb="1048576"))
     assert "GiB free" not in proc.stderr
-    assert calls[-1].startswith("run --rm --network host"), calls  # the suite itself (fake: no output)
+    # The suite itself ran next (the fake prints nothing for it; its args span lines).
+    assert calls[:2] == ["info -f {{.SecurityOptions}}", "run --rm --network none -v /v python:3.13 df -Pk /v"]
+    assert calls[2].startswith("run --rm --network host"), calls
