@@ -105,6 +105,8 @@ class Config:
     pids_limit: int = 128
     cpus: float = 1.0
     egress_ports: tuple = (80, 443)
+    # The DNS isolation self-check (at start, then every 24 h). Off in unit tests.
+    dns_check: bool = True
     labels: dict = field(default_factory=dict, hash=False)
 
     @classmethod
@@ -131,6 +133,7 @@ class Config:
             broker_host=os.environ.get("BDH_BROKER_HOST", cls.broker_host),
             broker_port=_int("BDH_BROKER_PORT", cls.broker_port),
             broker_path=os.environ.get("BDH_BROKER_PATH", cls.broker_path),
+            dns_check=os.environ.get("BDH_DNS_CHECK", "1") != "0",
             lan_port_base=_int("BDH_LAN_PORT_BASE", cls.lan_port_base),
             lan_go2rtc_port_base=_int("BDH_LAN_GO2RTC_PORT_BASE", cls.lan_go2rtc_port_base),
             go2rtc_webrtc_port=_int("BDH_GO2RTC_WEBRTC_PORT", cls.go2rtc_webrtc_port),

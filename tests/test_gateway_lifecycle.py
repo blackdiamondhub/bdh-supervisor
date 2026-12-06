@@ -52,6 +52,13 @@ class Docker:
         d._missing_attachments = self.missing
         d._ready = self.ready
         d._gateway_rev = lambda image_id: "rev-" + image_id[7:11]
+        self.control = []           # (method, path, body) sent to the control port
+        self.control_status = 200
+        d._control = self.control_call
+
+    def control_call(self, method, path, body=None):
+        self.control.append((method, path, body))
+        return self.control_status, {}
 
     def ensure_image(self, ref):
         self.events.append(("pull", ref))
@@ -64,7 +71,8 @@ class Docker:
         image = spec["image"]
         self.containers[spec["name"]] = {
             "Id": f"c{n}", "Name": spec["name"], "Image": IDS.get(image, image),
-            "Config": {"Image": image, "Labels": {T.SPEC_LABEL: stamp or T.spec_hash(spec)}},
+            "Config": {"Image": image, "Env": dict(spec.get("environment") or {}),
+                       "Labels": {**(spec.get("labels") or {}), T.SPEC_LABEL: stamp or T.spec_hash(spec)}},
             "State": {"Running": start}, "ip": spec["ipv4_address"], "attached": False,
         }
         self.events.append(("create", spec["name"], spec["ipv4_address"], image))
@@ -277,8 +285,9 @@ def test_an_interrupted_swap_with_the_old_gateway_still_running_starts_over(cfg)
     new, dk2, _ = _driver(cfg, ref=GW_NEXT)
     dk2.containers = dk.containers
     # Killed right after starting the candidate.
-    dk2.create(T.gateway_container(new.cfg, GW_NEXT, candidate=True), start=True,
-               stamp=T.spec_hash(T.gateway_container(new.cfg, GW_NEXT)))
+    token = new.gateway_token()
+    dk2.create(T.gateway_container(new.cfg, GW_NEXT, candidate=True, token=token), start=True,
+               stamp=T.spec_hash(T.gateway_container(new.cfg, GW_NEXT, token=token)))
     dk2.events.clear()
     new._ensure_gateway()
     assert [e[0] for e in dk2.events].count("create") == 1
@@ -287,8 +296,9 @@ def test_an_interrupted_swap_with_the_old_gateway_still_running_starts_over(cfg)
 
 def test_an_interrupted_swap_after_the_old_gateway_went_adopts_the_candidate(cfg):
     new, dk, _ = _driver(cfg, ref=GW_NEXT)
-    cid = dk.create(T.gateway_container(new.cfg, GW_NEXT, candidate=True), start=True,
-                    stamp=T.spec_hash(T.gateway_container(new.cfg, GW_NEXT)))
+    token = new.gateway_token()
+    cid = dk.create(T.gateway_container(new.cfg, GW_NEXT, candidate=True, token=token), start=True,
+                    stamp=T.spec_hash(T.gateway_container(new.cfg, GW_NEXT, token=token)))
     dk.events.clear()
     new._ensure_gateway()
     assert "create" not in dk.kinds()
@@ -317,3 +327,165 @@ def test_gateway_tick_does_nothing_when_nothing_is_due(cfg):
     d, dk, _ = _running(cfg)
     assert d.gateway_tick()["state"] == "ok"
     assert dk.events == []
+
+
+# -- the gateway's credential (M4) ----------------------------------------------
+
+def _state(cfg, name):
+    return Path(cfg.state_dir) / name
+
+
+def test_the_gateway_gets_a_stored_token_and_only_its_verifier_is_shown(cfg):
+    d, dk, _ = _running(cfg)
+    token = _state(d.cfg, "gateway.token").read_text()
+    assert token.startswith("bdhgw1_") and len(token) == 50
+    assert _state(d.cfg, "gateway.token").stat().st_mode & 0o777 == 0o600
+    gw = dk.gateway()
+    assert gw["Config"]["Env"][T.GATEWAY_TOKEN_ENV] == token
+    assert gw["Config"]["Labels"][T.TOKEN_VERIFIER_LABEL] == T.token_verifier(token)
+    info = d.gateway_info()
+    assert token not in json.dumps(info)
+    assert info["verifier"] == T.token_verifier(token) and info["epoch"] == 0
+    assert info["address"] == HOME and info["running_verifier_matches"] is True
+
+
+def test_the_token_survives_a_supervisor_restart_without_a_gateway_swap(cfg):
+    d, dk, _ = _running(cfg)
+    again, dk2, _ = _driver(cfg)
+    dk2.containers = dk.containers
+    again._ensure_gateway()
+    assert "create" not in dk2.kinds()
+
+
+def test_the_token_is_not_part_of_the_spec_stamp(cfg):
+    a = T.gateway_container(cfg, GW_REF, token="bdhgw1_" + "a" * 43)
+    b = T.gateway_container(cfg, GW_REF, token="bdhgw1_" + "a" * 43)
+    b["environment"][T.GATEWAY_TOKEN_ENV] = "bdhgw1_" + "b" * 43
+    assert T.spec_hash(a) == T.spec_hash(b)
+
+
+def test_rotation_swaps_the_gateway_then_commits_the_token(cfg):
+    d, dk, _ = _running(cfg)
+    old = _state(d.cfg, "gateway.token").read_text()
+    assert d.rotate_gateway_token() == {"epoch": 1}
+    new = _state(d.cfg, "gateway.token").read_text()
+    assert new != old and not _state(d.cfg, "gateway.token.next").exists()
+    assert dk.gateway()["Config"]["Labels"][T.TOKEN_VERIFIER_LABEL] == T.token_verifier(new)
+    assert dk.kinds().count("create") == 1  # one candidate, renamed and moved
+    assert d.gateway_info()["epoch"] == 1
+
+
+def test_a_failed_rotation_keeps_the_old_token(cfg):
+    d, dk, _ = _running(cfg)
+    old = _state(d.cfg, "gateway.token").read_text()
+    dk.not_ready.add(SPARE)
+    with pytest.raises(DriverError):
+        d.rotate_gateway_token()
+    assert _state(d.cfg, "gateway.token").read_text() == old
+    assert not _state(d.cfg, "gateway.token.next").exists()
+    assert dk.gateway()["Config"]["Labels"][T.TOKEN_VERIFIER_LABEL] == T.token_verifier(old)
+    assert d.gateway_info()["epoch"] == 0
+
+
+def test_an_interrupted_rotation_is_finished_when_the_gateway_runs_the_new_token(cfg):
+    d, dk, _ = _running(cfg)
+    nxt = "bdhgw1_" + "n" * 43
+    _state(d.cfg, "gateway.token.next").write_text(nxt)
+    # Killed after the swap, before the rename.
+    dk.gateway()["Config"]["Labels"][T.TOKEN_VERIFIER_LABEL] = T.token_verifier(nxt)
+    again, dk2, _ = _driver(cfg)
+    dk2.containers = dk.containers
+    again._recover_token()
+    assert _state(d.cfg, "gateway.token").read_text() == nxt
+    assert not _state(d.cfg, "gateway.token.next").exists()
+    assert again.gateway_info()["epoch"] == 1
+
+
+def test_an_interrupted_rotation_is_abandoned_when_the_gateway_runs_the_old_token(cfg):
+    d, dk, _ = _running(cfg)
+    old = _state(d.cfg, "gateway.token").read_text()
+    _state(d.cfg, "gateway.token.next").write_text("bdhgw1_" + "n" * 43)
+    again, dk2, _ = _driver(cfg)
+    dk2.containers = dk.containers
+    again._ensure_gateway()
+    assert _state(d.cfg, "gateway.token").read_text() == old
+    assert not _state(d.cfg, "gateway.token.next").exists()
+    assert "create" not in dk2.kinds()
+
+
+def test_a_corrupt_token_file_is_replaced(cfg):
+    d, dk, _ = _driver(cfg)
+    _state(d.cfg, "gateway.token").write_text("not a token")
+    token = d.gateway_token()
+    assert token.startswith("bdhgw1_") and _state(d.cfg, "gateway.token").read_text() == token
+
+
+# -- the slot map -------------------------------------------------------------------
+
+class Net:
+    def __init__(self, nid, app_id, ip):
+        self.id = nid
+        self.attrs = {"Labels": {"bdh.gateway_ip": ip, "bdh.app": app_id}}
+
+
+def _with_nets(d, nets, apps=None):
+    d.client.networks.list.return_value = nets
+    apps = apps or {}
+
+    def inspect(name):
+        app_id = name.removeprefix("bdh-app-")
+        if app_id not in apps:
+            raise NotFound("no container")
+        version, image = apps[app_id]
+        return {"Config": {"Image": image, "Labels": {"bdh.version": version}}}
+    d.api.inspect_container.side_effect = inspect
+
+
+def test_push_slots_sends_the_whole_map_with_a_rising_generation(cfg):
+    d, dk, _ = _running(cfg)
+    img = "ghcr.io/blackdiamondhub/bdh-app-weather@sha256:" + "c" * 64
+    _with_nets(d, [Net("d" * 64, "weather", "10.213.3.254")], {"weather": ("1.2.0", img)})
+    dk.control.clear()
+    assert d.push_slots() is True
+    assert d.push_slots() is True
+    (m1, p1, b1), (m2, p2, b2) = dk.control
+    assert (m1, p1) == ("PUT", "/slots") and b2["gen"] > b1["gen"]
+    assert b1["slots"] == {"10.213.3.254": {"app": "weather", "install": "d" * 16, "version": "1.2.0",
+                                            "digest": "sha256:" + "c" * 64}}
+
+
+def test_a_recreated_network_gets_a_new_install_id(cfg):
+    d, dk, _ = _running(cfg)
+    _with_nets(d, [Net("a" * 64, "weather", "10.213.3.254")])
+    d.push_slots()
+    _with_nets(d, [Net("b" * 64, "weather", "10.213.3.254")])
+    d.push_slots()
+    first, second = (c[2]["slots"]["10.213.3.254"]["install"] for c in dk.control[-2:])
+    assert first != second
+
+
+def test_push_slots_adopts_the_gateways_generation_on_409(cfg):
+    d, dk, _ = _running(cfg)
+    _with_nets(d, [])
+    calls = []
+
+    def control(method, path, body=None):
+        calls.append(body["gen"])
+        return (409, {"gen": 500}) if len(calls) == 1 else (200, {})
+    d._control = control
+    assert d.push_slots() is True
+    assert calls[1] == 501
+
+
+def test_a_failed_push_never_raises_and_is_retried_by_the_tick(cfg):
+    d, dk, clock = _running(cfg)
+    _with_nets(d, [])
+    dk.control_status = None
+    assert d.push_slots() is False
+    dk.control.clear()
+    clock.t += 299
+    d.gateway_tick()
+    assert dk.control == []
+    clock.t += 1
+    d.gateway_tick()
+    assert [c[:2] for c in dk.control] == [("PUT", "/slots")]

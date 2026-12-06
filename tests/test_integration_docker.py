@@ -51,6 +51,27 @@ class _Recorder(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_POST(self):  # noqa: N802 - the gateway's connection reports
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        cls = type(self)
+        cls.posts.append({"path": self.path, "auth": self.headers.get("Authorization", ""),
+                          "ok": not cls.outage, "body": json.loads(body or b"{}")})
+        if cls.outage:
+            self.send_response(503)
+            self.send_header("Retry-After", "2")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        reply = b'{"ok": true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+
+    posts = []
+    outage = False
+
     def log_message(self, *args):
         pass
 
@@ -569,16 +590,18 @@ async def test_gateway_lifecycle(env):
 
         # 4. Interrupted swap, supervisor gone after starting the candidate:
         #    the next pass replaces the stale candidate and swaps once.
-        cand = T.gateway_container(upgraded_cfg, gw_next, candidate=True)
-        upgraded._create(cand, start=True, stamp=T.spec_hash(T.gateway_container(upgraded_cfg, gw_next)))
+        token = driver.gateway_token()
+        cand = T.gateway_container(upgraded_cfg, gw_next, candidate=True, token=token)
+        upgraded._create(cand, start=True,
+                         stamp=T.spec_hash(T.gateway_container(upgraded_cfg, gw_next, token=token)))
         await asyncio.to_thread(upgraded.prepare)
         fourth = check(upgraded, next_id)
         assert fourth not in (third,)
 
         # 5. Interrupted after removing the old gateway, before the rename:
         #    the candidate is adopted, not replaced.
-        upgraded._create(T.gateway_container(cfg, cfg.gateway_image, candidate=True), start=True,
-                         stamp=T.spec_hash(T.gateway_container(cfg, cfg.gateway_image)))
+        upgraded._create(T.gateway_container(cfg, cfg.gateway_image, candidate=True, token=token), start=True,
+                         stamp=T.spec_hash(T.gateway_container(cfg, cfg.gateway_image, token=token)))
         cand_id = client.containers.get(T.GATEWAY_NEXT_NAME).id
         gateway().remove(force=True)
         await asyncio.to_thread(driver.prepare)
@@ -1014,3 +1037,175 @@ async def test_leftover_data_an_error_reply_with_the_volume_gone_is_unknown(env)
         driver.__dict__.pop("remove_volume", None)
         _scratch_cleanup(client, [app_id])
         manager.data.pop(app_id, None)
+
+
+# --- M4: connection reports, the control port and DNS isolation --------------
+
+LOAD = """
+import asyncio, collections
+async def one(host, hold):
+    try:
+        r, w = await asyncio.wait_for(asyncio.open_connection({gw!r}, 3128), 5)
+        w.write(("CONNECT %s:443 HTTP/1.1\\r\\nHost: %s:443\\r\\n\\r\\n" % (host, host)).encode())
+        await w.drain()
+        line = await asyncio.wait_for(r.readline(), 15)
+        if hold and line.startswith(b"HTTP/1.1 200"):
+            await asyncio.sleep(hold)
+        w.close()
+        return line[:12].decode("latin-1").strip()
+    except Exception as e:
+        return type(e).__name__
+async def main():
+    jobs = [one("h%d.m4load.invalid" % i, 0) for i in range(380)]
+    jobs += [one("1.1.1.1", 4) for _ in range(100)]
+    print(dict(collections.Counter(await asyncio.gather(*jobs))))
+asyncio.run(main())
+"""
+
+CONTROL_PROBE = """
+import socket
+try:
+    s = socket.create_connection(({host!r}, 3129), timeout=3)
+    s.sendall(b"GET /stats HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n")
+    s.settimeout(3)
+    print("ANSWER", s.recv(64))
+except OSError as e:
+    print("NONE", type(e).__name__)
+"""
+
+GATEWAY_MEMORY = "print(open('/sys/fs/cgroup/memory.peak').read().strip())"
+
+
+def _delivered(host, since=0):
+    rows = []
+    for post in _Recorder.posts[since:]:
+        if post["ok"]:
+            rows += [r for r in post["body"].get("rows", []) if r.get("host") == host]
+    return rows
+
+
+async def _outbound(env):
+    from bdh_supervisor.models import AppPlan
+
+    driver, client, T = env["driver"], env["client"], env["T"]
+    plan = AppPlan(app_id=APP, version=env["images"]["version"], image=env["images"]["hello"][0], slot=SLOT,
+                   network="outbound", memory_mb=96, token=TOKEN)
+    # One retry: once in a while (seen once in several full runs, never alone) the
+    # hello app's first SQLite open after a quick stop/start fails with "disk I/O
+    # error" in the SDK runtime's migrate. Not gateway behaviour; printed so it
+    # stays visible.
+    for attempt in (1, 2):
+        await asyncio.to_thread(driver.start, plan)
+        for _ in range(120):
+            if driver.health(plan):
+                return client.containers.get(T.container_name(APP))
+            time.sleep(0.5)
+        logs = driver.logs(APP, 100)
+        if attempt == 2 or "disk I/O error" not in logs:
+            raise AssertionError(logs)
+        print("outbound app: retrying start after SDK runtime 'disk I/O error' on /data")
+
+
+async def test_connection_reports_survive_a_broker_outage(env):
+    """What an outbound app connects to reaches the broker op with the gateway's
+    token, attributed to the app, with the SNI and byte counts; while the hub
+    answers 503 nothing is lost or counted twice."""
+    cfg, driver = env["cfg"], env["driver"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    app = await _outbound(env)
+    try:
+        assert await asyncio.to_thread(driver.push_slots)
+        token = driver.gateway_token()
+        start = len(_Recorder.posts)
+        _, out = _exec_py(app, FETCH.format(url="https://api.github.com/zen"))
+        assert re.match(r"(HTTP|ERROR) \d{3}\b", out), out
+        deadline = time.monotonic() + 150
+        while not _delivered("api.github.com", start) and time.monotonic() < deadline:
+            await asyncio.sleep(2)
+        (row, *_) = _delivered("api.github.com", start) or [None]
+        assert row, [p["path"] for p in _Recorder.posts[start:]]
+        post = next(p for p in _Recorder.posts[start:] if row in p["body"].get("rows", []))
+        assert post["path"] == "/_broker/rpc/gateway.egress_report"
+        assert post["auth"] == f"Bearer {token}", "the report was not sent with the gateway token"
+        assert (row["app"], row["version"], row["port"], row["sni"], row["mismatch"]) == (
+            APP, env["images"]["version"], 443, "api.github.com", False), row
+        assert row["up"] > 0 and row["down"] > 0 and row["conns"] >= 1 and row["addrs"], row
+        assert row["install"] and row["outcome"] == "ok", row
+
+        # Outage: connections made while the hub answers 503 arrive once, after.
+        _Recorder.outage = True
+        start = len(_Recorder.posts)
+        hosts = [f"o{i}.m4outage.invalid" for i in range(5)]
+        for host in hosts:
+            _exec_py(app, FETCH.format(url=f"https://{host}/"))
+        deadline = time.monotonic() + 150
+        while time.monotonic() < deadline and not any(
+                r.get("host") in hosts for p in _Recorder.posts[start:] for r in p["body"].get("rows", [])):
+            await asyncio.sleep(2)
+        refused = [p for p in _Recorder.posts[start:] if not p["ok"]]
+        assert refused, "no report was attempted during the outage"
+        _Recorder.outage = False
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and sum(len(_delivered(h, start)) for h in hosts) < len(hosts):
+            await asyncio.sleep(1)
+        await asyncio.sleep(5)  # a duplicate delivery would land now
+        counts = {h: sum(r["conns"] for r in _delivered(h, start)) for h in hosts}
+        assert counts == dict.fromkeys(hosts, 1), counts
+        seqs = [p["body"]["seq"] for p in _Recorder.posts[start:] if p["ok"]]
+        assert len(seqs) == len(set(seqs)), seqs
+        print("outage: refused posts", len(refused), "delivered", len(seqs))
+    finally:
+        _Recorder.outage = False
+        driver.stop(APP)
+
+
+async def test_apps_cannot_reach_the_gateway_control_port(env):
+    cfg, driver, T = env["cfg"], env["driver"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    app = await _outbound(env)
+    try:
+        for host in (T.gateway_ip(cfg, SLOT, "outbound"), T.host_ip(cfg, 255, T.GATEWAY_HOST)):
+            _, out = _exec_py(app, CONTROL_PROBE.format(host=host))
+            assert "HTTP" not in out, f"{host}:3129 answered an app: {out}"
+        status, stats = await asyncio.to_thread(driver._control, "GET", "/stats")
+        assert status == 200 and stats["mapped"] >= 1, (status, stats)
+    finally:
+        driver.stop(APP)
+
+
+async def test_gateway_memory_under_load(env):
+    """480 connections at once from one app (380 distinct names, 100 held tunnels):
+    the gateway stays under 48 MB and answers every one."""
+    cfg, driver, client, T = env["cfg"], env["driver"], env["client"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    app = await _outbound(env)
+    try:
+        _, out = _exec_py(app, LOAD.format(gw=T.gateway_ip(cfg, SLOT, "outbound")))
+        print("load:", out)
+        outcomes = json.loads(out.replace("'", '"'))
+        assert sum(n for k, n in outcomes.items() if k.startswith("HTTP/1.1")) == 480, outcomes
+        gw = client.containers.get(T.GATEWAY_NAME)
+        peak = int(gw.exec_run(["python", "-c", GATEWAY_MEMORY]).output.decode().strip())
+        status, stats = await asyncio.to_thread(driver._control, "GET", "/stats")
+        print(f"gateway memory.peak {peak / 2**20:.1f} MiB; stats {stats}")
+        assert peak < 48 * 2**20, f"gateway peak {peak / 2**20:.1f} MiB"
+    finally:
+        driver.stop(APP)
+
+
+async def test_dns_check_on_this_host(env):
+    """App networks resolve no external name and forward nothing (the check the
+    supervisor runs daily)."""
+    result = await asyncio.to_thread(env["driver"].dns_check)
+    print("dns check:", json.dumps(result))
+    assert result["state"] == "ok", result
+
+
+async def test_dns_check_detects_forwarding(env):
+    """The same check goes red when a subject can forward to another resolver."""
+    result = await asyncio.to_thread(env["driver"].dns_check, True)
+    print("dns check (leaky):", json.dumps(result))
+    assert result["state"] == "leak", result

@@ -26,12 +26,22 @@ def test_the_base_image_is_pinned_by_digest():
     assert froms and all(re.search(r"@sha256:[0-9a-f]{64}$", f) for f in froms), froms
 
 
+GATEWAY_MODULES = ("gateway", "egress", "egress_names", "dnsprobe")
+
+
 def test_the_gateway_needs_only_the_standard_library():
-    """It runs from a bare python image: no third-party or sibling imports."""
-    src = (ROOT / "supervisor" / "bdh_supervisor" / "gateway.py").read_text()
-    imports = set(re.findall(r"^(?:from|import)\s+([\w.]+)", src, re.M))
-    assert not {i for i in imports if i.startswith((".", "bdh_supervisor", "docker", "fastapi"))}, imports
-    assert "from ." not in src
+    """It runs from a bare python image: no third-party imports, and only the
+    sibling modules its Dockerfile copies."""
+    copied = (ROOT / "gateway" / "Dockerfile").read_text()
+    for name in GATEWAY_MODULES:
+        src = (ROOT / "supervisor" / "bdh_supervisor" / f"{name}.py").read_text()
+        imports = set(re.findall(r"^(?:from|import)\s+([\w.]+)", src, re.M))
+        assert not {i for i in imports if i.startswith(("bdh_supervisor", "docker", "fastapi", "pydantic"))}, imports
+        siblings = set(re.findall(r"^from \. import (\w+)", src, re.M))
+        assert siblings <= set(GATEWAY_MODULES), (name, siblings)
+        assert f"supervisor/bdh_supervisor/{name}.py" in copied
+        # Only `from . import x` (no `from .x import y`, no other relative form).
+        assert not re.search(r"^from \.\w", src, re.M), name
 
 
 def test_rev_changes_with_the_inputs_but_not_line_endings(tmp_path):

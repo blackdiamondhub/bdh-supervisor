@@ -152,7 +152,7 @@ MUTATING_DRIVER_CALLS = frozenset({"pull", "snapshot", "restore", "gc", "start",
 # Driver calls that change shared state (firewall, networks, gateway, companion
 # images). No per-app lock, but they go through ``_docker`` too so shutdown
 # waits for them. tests/test_locks.py enforces both lists.
-SHARED_DRIVER_CALLS = frozenset({"prepare", "refresh_companions", "gateway_tick"})
+SHARED_DRIVER_CALLS = frozenset({"prepare", "refresh_companions", "gateway_tick", "rotate_gateway_token"})
 
 
 class Manager:
@@ -1173,6 +1173,12 @@ class Manager:
             await self.poll_catalog(apply=apply)
         except Exception:  # noqa: BLE001 - the next interval retries
             log.exception("catalog poll failed")
+
+    async def gateway_info(self):
+        return await asyncio.to_thread(self.driver.gateway_info)
+
+    async def rotate_gateway_token(self):
+        return await self._docker("rotate_gateway_token")
 
     async def tick(self, now):
         """One reconcile pass; ``now`` is a monotonic timestamp."""

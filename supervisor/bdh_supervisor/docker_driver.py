@@ -3,12 +3,17 @@
 Every container it creates comes from :mod:`bdh_supervisor.templates`; this
 module only maps those specs onto the Docker API.
 """
+import base64
+import datetime
 import io
 import json
 import logging
+import os
+import re
 import tarfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -17,9 +22,11 @@ import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from docker.types import IPAMConfig, IPAMPool, Mount
 
+from . import dnsprobe
 from . import templates as T
 from .driver import ContainerState, DriverError, RuntimeDriver
-from .models import COMPANIONS, NETWORK_LAN
+from .gateway import control_bearer
+from .models import COMPANIONS, NETWORK_LAN, NETWORK_NONE, NETWORK_OUTBOUND
 
 log = logging.getLogger("bdh.supervisor.docker")
 
@@ -32,6 +39,36 @@ GATEWAY_READY_TIMEOUT = 20
 GATEWAY_ATTACH_TRIES = 3
 # Retry a failed gateway pull/replace after 1, 2, 5, 15, then every 60 min.
 GATEWAY_BACKOFF = (60, 120, 300, 900, 3600)
+# The gateway's own credential for gateway.egress_report (never logged or returned).
+TOKEN_FILE = "gateway.token"  # noqa: S105 - a file name
+EPOCH_FILE = "gateway.epoch"
+MAPGEN_FILE = "gateway.mapgen"
+TOKEN_RE = re.compile(r"^bdhgw1_[A-Za-z0-9_-]{43}$")
+SLOT_HEAL_INTERVAL = 300
+CONTROL_TIMEOUT = 3
+DNS_CHECK_INTERVAL = 24 * 3600
+DNS_SNIFF_SECONDS = 120
+
+
+def _atomic_write(path, text, mode=0o600):
+    """tmp + fsync + rename + directory fsync."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    dfd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def new_gateway_token():
+    return "bdhgw1_" + base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode()
 
 
 class DockerDriver(RuntimeDriver):
@@ -44,6 +81,14 @@ class DockerDriver(RuntimeDriver):
         self._gw_lock = threading.RLock()
         self._gw_health = {"state": "unknown", "detail": "", "ref": cfg.gateway_ref}
         self._gw_failures, self._gw_retry_at = 0, 0.0
+        self._token_override = None
+        self._slot_cache = {}
+        self._slots_pushed_at = None
+        self._dns_health = {"state": "unknown", "checked": None}
+        self._dns_due = 0.0
+        self._dns_thread = None
+        self._dns_unknown = 0
+        self._image_labels = {}
 
     # -- shared pieces -------------------------------------------------
 
@@ -132,12 +177,16 @@ class DockerDriver(RuntimeDriver):
         return dict(self._gw_health)
 
     def gateway_tick(self):
-        """Retry a failed gateway update once its backoff has passed."""
+        """Retry a failed gateway update once its backoff has passed; re-push
+        the slot map every SLOT_HEAL_INTERVAL; start the DNS check when due."""
         if self._gw_retry_at and self.clock() >= self._gw_retry_at:
             try:
                 self._ensure_gateway()
             except DriverError as exc:
                 log.warning("gateway retry failed: %s", exc)
+        if self._slots_pushed_at is None or self.clock() - self._slots_pushed_at >= SLOT_HEAL_INTERVAL:
+            self.push_slots()
+        self._maybe_dns_check()
         return self.gateway_health()
 
     def _gw_set(self, state, detail="", **extra):
@@ -166,6 +215,8 @@ class DockerDriver(RuntimeDriver):
 
     def _ensure_gateway(self):
         with self._gw_lock:
+            if self._token_override is None:
+                self._recover_token()
             ref = self.cfg.gateway_ref
             current = self._gateway_attrs()
             running = bool(current and (current.get("State") or {}).get("Running"))
@@ -178,7 +229,7 @@ class DockerDriver(RuntimeDriver):
                     return
                 self._gw_backoff("down", str(exc))
                 raise
-            spec = T.gateway_container(self.cfg, ref)
+            spec = T.gateway_container(self.cfg, ref, token=self.gateway_token())
             image_id = self._image_id(ref)
             if current is None:
                 adopted = self._adopt_candidate(spec, image_id)
@@ -215,7 +266,8 @@ class DockerDriver(RuntimeDriver):
 
     def _replace_gateway(self, spec, image_id, current):
         self._save_prev(current)
-        cand = T.gateway_container(self.cfg, spec["image"], candidate=True)
+        cand = T.gateway_container(self.cfg, spec["image"], candidate=True,
+                                   token=spec["environment"].get(T.GATEWAY_TOKEN_ENV, ""))
         self._create(cand, start=True, stamp=T.spec_hash(spec))
         spare = cand["ipv4_address"]
         if not self._ready(spare, GATEWAY_READY_TIMEOUT):
@@ -235,6 +287,7 @@ class DockerDriver(RuntimeDriver):
             missing = self._missing_attachments()
             if not missing and self._ready(spec["ipv4_address"], GATEWAY_READY_TIMEOUT if attempt else 5):
                 self._gw_set("ok", image_id=image_id, rev=self._gateway_rev(image_id))
+                self.push_slots()
                 return True
             log.warning("gateway: not ready or missing on %s (attempt %s)", missing or "-", attempt + 1)
             if attempt == GATEWAY_ATTACH_TRIES:
@@ -251,6 +304,7 @@ class DockerDriver(RuntimeDriver):
             log.warning("gateway: attach after recreate failed: %s", exc)
         if not self._missing_attachments() and self._ready(spec["ipv4_address"], GATEWAY_READY_TIMEOUT):
             self._gw_set("ok", image_id=image_id, rev=self._gateway_rev(image_id))
+            self.push_slots()
             return True
         prev = self._load_prev()
         if prev and prev != image_id:
@@ -344,6 +398,331 @@ class DockerDriver(RuntimeDriver):
                     net.disconnect(cid, force=True)
             net.connect(T.GATEWAY_NAME, ipv4_address=ip)
 
+    # -- the gateway's credential ---------------------------------------------------
+    #
+    # /state/gateway.token holds the gateway's bearer for gateway.egress_report.
+    # The hub gets only its sha256 (GET /gateway). Rotation writes .next, swaps
+    # the gateway onto it (verify-first, as for an image change), then renames
+    # .next over the token and bumps the epoch. A supervisor killed in between
+    # finishes or abandons the rotation on its next start by comparing the
+    # running gateway's verifier label with the two files.
+
+    def _state_path(self, name):
+        return Path(self.cfg.state_dir) / name
+
+    def _read_token(self, name):
+        try:
+            token = self._state_path(name).read_text().strip()
+        except OSError:
+            return ""
+        return token if TOKEN_RE.match(token) else ""
+
+    def gateway_token(self):
+        """The token the gateway should run with ("" if the state dir is unusable)."""
+        if self._token_override:
+            return self._token_override
+        token = self._read_token(TOKEN_FILE)
+        if token:
+            return token
+        token = new_gateway_token()
+        try:
+            _atomic_write(self._state_path(TOKEN_FILE), token)
+        except OSError as exc:
+            log.warning("gateway: cannot store its token (%s); connection reports are off", type(exc).__name__)
+            return ""
+        return token
+
+    def _epoch(self):
+        try:
+            return int(self._state_path(EPOCH_FILE).read_text().strip() or 0)
+        except (OSError, ValueError):
+            return 0
+
+    def _running_verifier(self):
+        attrs = self._gateway_attrs() or {}
+        return ((attrs.get("Config") or {}).get("Labels") or {}).get(T.TOKEN_VERIFIER_LABEL, "")
+
+    def _commit_token(self):
+        os.replace(self._state_path(TOKEN_FILE + ".next"), self._state_path(TOKEN_FILE))
+        dfd = os.open(self.cfg.state_dir, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+        epoch = self._epoch() + 1
+        _atomic_write(self._state_path(EPOCH_FILE), str(epoch), 0o644)
+        return epoch
+
+    def _recover_token(self):
+        nxt = self._read_token(TOKEN_FILE + ".next")
+        if not nxt and not self._state_path(TOKEN_FILE + ".next").exists():
+            return
+        try:
+            if nxt and self._running_verifier() == T.token_verifier(nxt):
+                log.info("gateway: finishing an interrupted token rotation")
+                self._commit_token()
+            else:
+                log.info("gateway: abandoning an interrupted token rotation")
+                self._state_path(TOKEN_FILE + ".next").unlink()
+        except OSError as exc:
+            log.warning("gateway: token recovery failed: %s", type(exc).__name__)
+
+    def rotate_gateway_token(self):
+        with self._gw_lock:
+            new = new_gateway_token()
+            try:
+                _atomic_write(self._state_path(TOKEN_FILE + ".next"), new)
+            except OSError as exc:
+                raise DriverError(f"cannot store the new gateway token: {type(exc).__name__}") from exc
+            self._token_override = new
+            try:
+                self._ensure_gateway()
+            except DriverError:
+                pass
+            finally:
+                self._token_override = None
+            if self._running_verifier() == T.token_verifier(new):
+                epoch = self._commit_token()
+                log.info("gateway: token rotated (epoch %s)", epoch)
+                return {"epoch": epoch}
+            try:
+                self._state_path(TOKEN_FILE + ".next").unlink()
+            except OSError:
+                pass
+            raise DriverError("the gateway could not be moved to a new token; it keeps the old one")
+
+    def gateway_info(self):
+        """What the hub needs to check gateway reports: never the token itself."""
+        token = self._read_token(TOKEN_FILE)
+        attrs = self._gateway_attrs() or {}
+        health = self.gateway_health()
+        return {"verifier": T.token_verifier(token), "epoch": self._epoch(),
+                "address": T.host_ip(self.cfg, 255, T.GATEWAY_HOST), "digest": attrs.get("Image", ""),
+                "rev": health.get("rev", ""), "state": health.get("state", "unknown"),
+                "running_verifier_matches": bool(token) and self._running_verifier() == T.token_verifier(token),
+                "dns_isolation": self.dns_health()}
+
+    # -- the slot map (which app is behind each gateway address) ---------------------
+
+    @staticmethod
+    def _slot_entry(app_id, network_id, version, image):
+        digest = image.rsplit("@", 1)[1] if "@sha256:" in (image or "") else ""
+        # The network's Docker ID is new each time the network is created, so a
+        # reused slot gets a new install id.
+        return {"app": app_id, "install": network_id[:16], "version": version or "", "digest": digest}
+
+    def _slot_entries(self):
+        slots = {}
+        for net in self.client.networks.list(filters={"label": [f"{T.MANAGED}=1", "bdh.role=network"]}):
+            labels = net.attrs.get("Labels") or {}
+            ip, app_id = labels.get(GATEWAY_IP_LABEL), labels.get("bdh.app")
+            if not ip or not app_id:
+                continue
+            cached = self._slot_cache.get(ip)
+            if cached and cached["app"] == app_id and cached["install"] == net.id[:16]:
+                slots[ip] = cached
+                continue
+            version, image = "", ""
+            try:
+                cfg = self.api.inspect_container(T.container_name(app_id)).get("Config") or {}
+                version, image = (cfg.get("Labels") or {}).get("bdh.version", ""), cfg.get("Image", "")
+            except (NotFound, APIError):
+                pass
+            slots[ip] = self._slot_entry(app_id, net.id, version, image)
+        return slots
+
+    def _next_gen(self):
+        path = self._state_path(MAPGEN_FILE)
+        try:
+            gen = int(path.read_text().strip() or 0) + 1
+        except (OSError, ValueError):
+            gen = int(time.time())  # monotonic enough after a lost file: wall-clock seconds
+        _atomic_write(path, str(gen), 0o644)
+        return gen
+
+    def _control(self, method, path, body=None):
+        token = self.gateway_token()
+        if not token:
+            return None, {}
+        data = json.dumps(body).encode() if body is not None else None
+        url = f"http://{T.host_ip(self.cfg, 255, T.GATEWAY_HOST)}:{T.GATEWAY_CONTROL_PORT}{path}"
+        req = urllib.request.Request(url, data=data, method=method,
+                                     headers={"Authorization": f"Bearer {control_bearer(token)}",
+                                              "Content-Type": "application/json"})
+        try:
+            with self._urlopen(req, CONTROL_TIMEOUT) as r:
+                return r.status, json.loads(r.read(65536) or b"{}")
+        except urllib.error.HTTPError as exc:
+            try:
+                return exc.code, json.loads(exc.read(65536) or b"{}")
+            except ValueError:
+                return exc.code, {}
+        except (OSError, ValueError):
+            return None, {}
+
+    def push_slots(self):
+        """Send the whole map (never blocks an app: failures only log)."""
+        with self._gw_lock:
+            try:
+                slots = self._slot_entries()
+                for _attempt in range(2):
+                    gen = self._next_gen()
+                    status, reply = self._control("PUT", "/slots", {"gen": gen, "slots": slots})
+                    if status == 409 and isinstance(reply.get("gen"), int):
+                        _atomic_write(self._state_path(MAPGEN_FILE), str(reply["gen"]), 0o644)
+                        continue
+                    break
+            except (APIError, OSError) as exc:
+                status = None
+                log.warning("gateway: slot map not built: %s", type(exc).__name__)
+            self._slots_pushed_at = self.clock()
+            if status != 200:
+                log.warning("gateway: slot map push failed (%s); connections show as unmapped until the next push",
+                            status or "no answer")
+                return False
+            return True
+
+    def _delete_slot(self, ip):
+        status, _ = self._control("DELETE", f"/slots/{ip}")
+        if status != 200:
+            log.info("gateway: slot %s not deleted (%s); the interface check voids it anyway", ip, status)
+
+    # -- DNS isolation -----------------------------------------------------------------
+
+    def dns_isolated(self, image):
+        """Does the app image ask for no DNS (DNS_LABEL)? Cached per image ref."""
+        if image not in self._image_labels:
+            try:
+                labels = (self.api.inspect_image(image).get("Config") or {}).get("Labels") or {}
+            except (APIError, NotFound):
+                return False
+            self._image_labels[image] = labels.get(T.DNS_LABEL) == T.DNS_ISOLATED
+        return self._image_labels[image]
+
+    def dns_health(self):
+        return dict(self._dns_health)
+
+    def _maybe_dns_check(self):
+        if not self.cfg.dns_check or (self._dns_thread and self._dns_thread.is_alive()):
+            return
+        if self.clock() < self._dns_due:
+            return
+        self._dns_due = self.clock() + DNS_CHECK_INTERVAL
+        self._dns_thread = threading.Thread(target=self._dns_check_logged, name="dns-check", daemon=True)
+        self._dns_thread.start()
+
+    def _dns_check_logged(self):
+        try:
+            result = self.dns_check()
+        except Exception as exc:  # noqa: BLE001 - a broken check is "unknown", never fatal
+            result = {"state": "unknown", "detail": {"error": type(exc).__name__},
+                      "checked": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")}
+        self._dns_health = result
+        if result["state"] == "unknown":
+            self._dns_unknown += 1
+            (log.warning if self._dns_unknown >= 3 else log.info)("dns check: unknown %s", result.get("detail"))
+        else:
+            self._dns_unknown = 0
+            (log.error if result["state"] == "leak" else log.info)("dns check: %s %s", result["state"],
+                                                                   result.get("detail") or "")
+
+    def _wait_log(self, cid, needle, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if needle in self.api.logs(cid, stdout=True, stderr=True).decode("utf-8", "replace"):
+                return True
+            self._sleep(0.1)
+        return False
+
+    @staticmethod
+    def _json_lines(text):
+        out = []
+        for line in text.splitlines():
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(value, dict):
+                out.append(value)
+        return out
+
+    def _run_json(self, spec, timeout):
+        try:
+            _code, output = self._run_once(spec, timeout)
+        except DriverError:
+            return {}
+        lines = self._json_lines(output)
+        return lines[-1] if lines else {}
+
+    def _exec_json(self, container, cmd, timeout=15):
+        try:
+            ex = self.api.exec_create(container, cmd, stdout=True, stderr=True)
+            output = self.api.exec_start(ex["Id"]).decode("utf-8", "replace")
+        except (APIError, NotFound):
+            return {}
+        lines = self._json_lines(output)
+        return lines[-1] if lines else {}
+
+    def dns_check(self, leaky=False):
+        """Run the known-answer DNS check (see dnsprobe). ``leaky`` swaps the
+        subjects for one deliberately on a normal bridge (CI red-proof)."""
+        cfg, image = self.cfg, self.cfg.supervisor_image
+        nonce = os.urandom(6).hex()
+        fixture_ip = T.dnsprobe_fixture_ip(cfg)
+        if leaky:
+            subjects = [("sl", NETWORK_OUTBOUND, False, None, T.DNSPROBE_NET)]
+        else:
+            subjects = [("sn", NETWORK_NONE, False, None, T.DNSPROBE_SUBJECT_NET),
+                        ("so", NETWORK_OUTBOUND, False, None, T.DNSPROBE_SUBJECT_NET),
+                        ("sh", NETWORK_OUTBOUND, True, None, T.DNSPROBE_SUBJECT_NET),
+                        ("sf", NETWORK_OUTBOUND, False, [fixture_ip], T.DNSPROBE_SUBJECT_NET)]
+        tags = ["ctl", "gw"] + [s[0] + x for s in subjects for x in ("", "e", "u", "t")]
+        nets = T.dnsprobe_networks(cfg)
+        helpers = []
+        sniffed, asked, control, results = None, [], {}, {}
+        started = time.monotonic()
+        try:
+            self._ensure_image(image)
+            for spec in nets:
+                self._ensure_network(spec)
+            resolver = self._create(T.dnsprobe_resolver(cfg, image, nonce), start=True)
+            helpers.append(resolver)
+            sniffer = self._create(T.dnsprobe_sniffer(image, nonce, tags, DNS_SNIFF_SECONDS), start=True)
+            helpers.append(sniffer)
+            sniffing = self._wait_log(sniffer, '"ready"', 10)
+            self._wait_log(resolver, '"serving"', 10)
+            control = self._run_json(T.dnsprobe_control(cfg, image, nonce), 20)
+            self._exec_json(T.GATEWAY_NAME, ["python", "-m", "bdh_supervisor.dnsprobe", "ask",
+                                                       "--nonce", nonce, "--tag", "gw", "--no-embedded"])
+            for tag, network, isolated, dns, net in subjects:
+                spec = T.dnsprobe_subject(cfg, image, nonce, tag, network, isolated, dns, net)
+                results[tag] = self._run_json(spec, 30)
+            self._sleep(1.0)  # let a forwarded query reach the wire
+            if sniffing:
+                self.api.kill(sniffer, signal="SIGTERM")
+                try:
+                    self.api.wait(sniffer, timeout=10)
+                except Exception as exc:  # noqa: BLE001 - requests timeout
+                    log.info("dns check: sniffer did not stop: %s", type(exc).__name__)
+                lines = self._json_lines(self.api.logs(sniffer, stdout=True).decode("utf-8", "replace"))
+                sniffed = next((line["hits"] for line in lines if "hits" in line), None)
+            asked = [line["asked"] for line in
+                     self._json_lines(self.api.logs(resolver, stdout=True).decode("utf-8", "replace"))
+                     if "asked" in line]
+        finally:
+            for cid in helpers:
+                self._remove_container(cid)
+            for spec in nets:
+                try:
+                    self.client.networks.get(spec["name"]).remove()
+                except (NotFound, APIError):
+                    pass
+        gateway_seen = bool((sniffed or {}).get("gw"))
+        state, why = dnsprobe.verdict(results, sniffed, asked, control, gateway_seen, nonce)
+        return {"state": state, "detail": why, "layer": "hardened" if any(s[2] for s in subjects) else "internal",
+                "subjects": {t: sorted({r.get("result", "?") for r in a.values()}) for t, a in results.items()},
+                "checked": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+                "seconds": round(time.monotonic() - started, 1)}
     # -- containers ----------------------------------------------------
 
     def _create(self, spec, start=False, stamp=None):
@@ -546,7 +925,8 @@ class DockerDriver(RuntimeDriver):
             if not self.firewall_ok:
                 raise DriverError("the host firewall is not in place; refusing to start app containers")
         self._ensure_image(plan.image)
-        companions = [T.companion_container(self.cfg, plan, name) for name in plan.companions]
+        isolated = self.dns_isolated(plan.image)
+        companions = [T.companion_container(self.cfg, plan, name, isolated) for name in plan.companions]
         for spec in companions:
             # Pull before tearing anything down so a missing image can't leave the app stopped.
             self._ensure_image(spec["image"])
@@ -558,11 +938,15 @@ class DockerDriver(RuntimeDriver):
             net = self._ensure_network(net_spec, {GATEWAY_IP_LABEL: gw_ip})
             self._ensure_gateway_running()
             self._connect_gateway(net, gw_ip)
+            # Before the app starts, so its first connection is attributed (best effort:
+            # a failed push never blocks the app; its rows are "(unmapped)" until the heal).
+            self._slot_cache[gw_ip] = self._slot_entry(plan.app_id, net.id, plan.version, plan.image)
+            self.push_slots()
         else:
             self._remove_network(plan.app_id)
         for spec in companions:
             self._create(spec, start=True)
-        self._create(T.app_container(self.cfg, plan), start=True)
+        self._create(T.app_container(self.cfg, plan, isolated), start=True)
 
     def _ensure_gateway_running(self):
         attrs = self._gateway_attrs()
@@ -585,6 +969,11 @@ class DockerDriver(RuntimeDriver):
             net = self.client.networks.get(T.app_network(app_id))
         except NotFound:
             return
+        ip = (net.attrs.get("Labels") or {}).get(GATEWAY_IP_LABEL)
+        if ip:
+            # Before the network goes: its address may be reused by another app.
+            self._slot_cache.pop(ip, None)
+            self._delete_slot(ip)
         net.reload()
         for cid in list((net.attrs.get("Containers") or {}).keys()):
             try:
@@ -601,6 +990,7 @@ class DockerDriver(RuntimeDriver):
     def remove(self, app_id, purge_data=False):
         self._remove_app_containers(app_id)
         self._remove_network(app_id)
+        self.push_slots()
         names = [T.data_volume(app_id), T.snapshot_volume(app_id)] if purge_data else []
         for name in names:
             try:
@@ -641,8 +1031,9 @@ class DockerDriver(RuntimeDriver):
         Containers from before the stamp existed have none and count as
         outdated once; their recreation stamps them.
         """
-        wanted = {"app": T.app_container(self.cfg, plan)}
-        wanted.update((n, T.companion_container(self.cfg, plan, n)) for n in plan.companions)
+        isolated = self.dns_isolated(plan.image)
+        wanted = {"app": T.app_container(self.cfg, plan, isolated)}
+        wanted.update((n, T.companion_container(self.cfg, plan, n, isolated)) for n in plan.companions)
         out = []
         for role, c in live.items():
             spec = wanted.get(role)

@@ -37,10 +37,10 @@ def test_split_host_port():
 
 
 def test_rewrite_absolute_strips_hop_headers():
-    host, port, head = G.rewrite_absolute(
+    host, port, head, mism = G.rewrite_absolute(
         "GET", "http://user@example.com:8080/a?b=1", "HTTP/1.1",
         ["Host: example.com", "Proxy-Authorization: x", "Proxy-Connection: keep-alive", "Accept: */*"])
-    assert (host, port) == ("example.com", 8080)
+    assert (host, port, mism) == ("example.com", 8080, False)
     text = head.decode()
     assert text.startswith("GET /a?b=1 HTTP/1.1\r\n")
     assert "Proxy-" not in text and "Accept: */*" in text and text.endswith("Connection: close\r\n\r\n")
@@ -164,3 +164,163 @@ async def test_serve_listens_on_the_control_port_and_stops_on_sigterm():
     assert data.startswith(b"HTTP/1.1 200")
     os.kill(os.getpid(), signal.SIGTERM)
     await asyncio.wait_for(task, 5)
+
+
+# -- M4: what the proxy records, admission and the authenticated control port ------------
+
+TOKEN = "bdhgw1_" + "t" * 43
+
+
+class Ifaces:
+    def of(self, ip):
+        return ("lo", 1)
+
+
+async def _serve(gw, handler):
+    server = await asyncio.start_server(handler, "127.0.0.1", 0)
+    return server, server.sockets[0].getsockname()[1]
+
+
+def _rows(gw):
+    rows, _ = gw.rec.take()
+    return rows
+
+
+async def test_a_none_app_is_refused_before_any_lookup(monkeypatch):
+    looked = []
+
+    async def no_lookup(*a, **k):
+        looked.append(a)
+        raise AssertionError("resolved a name for a none app")
+    monkeypatch.setattr(G, "resolve_public", no_lookup)
+    gw = G.Gateway("127.0.0.1:1", "10.213", [443])
+    server, port = await _serve(gw, gw.proxy)
+    async with server:
+        data = await _request(port, b"CONNECT exfil.example.com:443 HTTP/1.1\r\n\r\n")
+        bad = await _request(port, b"CONNECT not a target HTTP/1.1\r\n\r\n")
+    assert data.startswith(b"HTTP/1.1 403") and bad.startswith(b"HTTP/1.1 403") and looked == []
+    rows = {r["host"]: r for r in _rows(gw)}
+    assert rows["exfil.example.com"]["outcome"] == "refused_none"
+    assert rows["exfil.example.com"]["app"] == "(unmapped)"
+
+
+@pytest.mark.parametrize(("payload", "outcome", "host", "port"), [
+    (b"CONNECT example.com:25 HTTP/1.1\r\n\r\n", "blocked_port", "example.com", 25),
+    (b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n", "private_addr", "127.0.0.1", 443),
+    (b"CONNECT bad_name!:443 HTTP/1.1\r\n\r\n", "bad_request", "(invalid)", 0),
+    (b"GET http://example.com/ HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n", "bad_request", "(invalid)", 0),
+])
+async def test_refusals_are_recorded(monkeypatch, payload, outcome, host, port):
+    monkeypatch.setattr(G, "proxy_allowed_from", lambda local, prefix: True)
+    gw = G.Gateway("127.0.0.1:1", "10.213", [80, 443])
+    server, sport = await _serve(gw, gw.proxy)
+    async with server:
+        data = await _request(sport, payload)
+    assert data.startswith(b"HTTP/1.1 4")
+    (row,) = _rows(gw)
+    assert (row["outcome"], row["host"], row["port"], row["conns"]) == (outcome, host, port, 1)
+
+
+async def test_a_tunnel_records_the_sni_and_bytes(monkeypatch):
+    from .test_egress import handshake, records, sni_ext
+
+    async def upstream(reader, writer):
+        await reader.read(4096)
+        writer.write(b"x" * 300)
+        await writer.drain()
+        writer.close()
+    up, up_port = await _serve(None, upstream)
+
+    async def vetted(host, port, allowed):
+        r, w = await asyncio.open_connection("127.0.0.1", up_port)
+        return r, w, "203.0.113.9"
+    monkeypatch.setattr(G, "proxy_allowed_from", lambda local, prefix: True)
+    monkeypatch.setattr(G, "open_vetted", vetted)
+    gw = G.Gateway("127.0.0.1:1", "10.213", [443])
+    hello = records(handshake(sni_ext("cdn.other.net")))
+    server, port = await _serve(gw, gw.proxy)
+    async with server, up:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"CONNECT api.example.com:443 HTTP/1.1\r\n\r\n")
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(hello)
+        await writer.drain()
+        got = await asyncio.wait_for(reader.read(), 5)
+        writer.close()
+        await asyncio.sleep(0.05)
+    assert got == b"x" * 300
+    (row,) = _rows(gw)
+    assert (row["host"], row["sni"], row["mismatch"], row["conns"]) == ("api.example.com", "cdn.other.net", True, 1)
+    assert row["up"] == len(hello) and row["down"] == 300 and row["addrs"] == ["203.0.113.9"]
+
+
+async def test_a_full_gateway_answers_503_without_reading():
+    gw = G.Gateway("127.0.0.1:1", "10.213", [443])
+    gw.active = G.MAX_CONNECTIONS
+    server, port = await _serve(gw, gw.proxy)
+    async with server:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        data = await asyncio.wait_for(reader.read(), 5)
+        writer.close()
+    assert data.startswith(b"HTTP/1.1 503") and gw.rejected == 1 and gw.active == G.MAX_CONNECTIONS
+    assert gw.rec.table == {}
+
+
+async def _ctl(gw, method, path, body=None, token=TOKEN):
+    server, port = await _serve(gw, gw.control)
+    payload = json.dumps(body).encode() if body is not None else b""
+    auth = f"Authorization: Bearer {G.control_bearer(token)}\r\n" if token else ""
+    async with server:
+        data = await _request(port, f"{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}"
+                                    f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
+    head, _, rest = data.partition(b"\r\n\r\n")
+    return int(head.split()[1]), json.loads(rest or b"{}")
+
+
+ENTRY = {"app": "weather", "install": "0123456789abcdef", "version": "1.0.0", "digest": ""}
+
+
+async def test_the_control_port_needs_the_bearer():
+    from bdh_supervisor import egress as E
+    gw = G.Gateway("127.0.0.1:1", "10.213", [443], control_net="127.0.0.0/8", token=TOKEN,
+                   slotmap=E.SlotMap(Ifaces()))
+    assert (await _ctl(gw, "PUT", "/slots", {"gen": 1, "slots": {}}, token=None))[0] == 401
+    assert (await _ctl(gw, "PUT", "/slots", {"gen": 1, "slots": {}}, token="bdhgw1_" + "x" * 43))[0] == 401
+    assert (await _ctl(gw, "GET", "/nope"))[0] == 404
+    assert (await _ctl(gw, "PUT", "/slots", {"gen": 2, "slots": {"10.213.3.254": ENTRY}})) == (
+        200, {"ok": True, "gen": 2})
+    assert gw.map.lookup("10.213.3.254")[0] == "weather"
+    assert (await _ctl(gw, "PUT", "/slots", {"gen": 1, "slots": {}})) == (409, {"ok": False, "gen": 2})
+    assert (await _ctl(gw, "PUT", "/slots", {"gen": 3, "slots": {"10.213.3.254": {"app": "X"}}}))[0] == 400
+    assert (await _ctl(gw, "DELETE", "/slots/10.213.3.254")) == (200, {"ok": True, "removed": True})
+    status, stats = await _ctl(gw, "GET", "/stats")
+    assert status == 200 and stats["map_gen"] == 2 and stats["mapped"] == 0
+    assert TOKEN not in json.dumps(stats)
+
+
+async def test_without_a_token_the_control_port_only_answers_ready():
+    gw = G.Gateway("127.0.0.1:1", "10.213", [443], control_net="127.0.0.0/8")
+    assert (await _ctl(gw, "PUT", "/slots", {"gen": 1, "slots": {}}, token=""))[0] == 401
+    assert gw.reporter is None
+
+
+async def test_reports_reach_the_broker_with_the_token():
+    got = []
+
+    async def broker(reader, writer):
+        head = await reader.readuntil(b"\r\n\r\n")
+        length = int([h for h in head.decode().split("\r\n") if h.lower().startswith("content-length")][0]
+                     .split(":")[1])
+        got.append((head.decode(), json.loads(await reader.readexactly(length))))
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+        await writer.drain()
+        writer.close()
+    server, port = await _serve(None, broker)
+    gw = G.Gateway(f"127.0.0.1:{port}", "10.213", [443], token=TOKEN, rev="r9")
+    gw.rec.event(("weather", "0123456789abcdef", "1.0.0", ""), "connect", "example.com", "", 443, "unresolved")
+    async with server:
+        await gw.reporter.flush(3)
+    (head, env), = got
+    assert head.startswith("POST /_broker/rpc/gateway.egress_report HTTP/1.1")
+    assert f"Authorization: Bearer {TOKEN}" in head
+    assert env["rev"] == "r9" and env["rows"][0]["host"] == "example.com" and "stats" in env

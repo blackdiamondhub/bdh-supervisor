@@ -22,6 +22,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # bdh_supervisor.gateway` runs from either (the supervisor image is the
 # fallback for builds without a gateway.ref, e.g. CI candidates).
 COPY supervisor/bdh_supervisor/gateway.py /opt/bdh/gateway/bdh_supervisor/gateway.py
+COPY supervisor/bdh_supervisor/egress.py /opt/bdh/gateway/bdh_supervisor/egress.py
+COPY supervisor/bdh_supervisor/egress_names.py /opt/bdh/gateway/bdh_supervisor/egress_names.py
+COPY supervisor/bdh_supervisor/dnsprobe.py /opt/bdh/gateway/bdh_supervisor/dnsprobe.py
 RUN : > /opt/bdh/gateway/bdh_supervisor/__init__.py \
     && python -m compileall -q /opt/bdh/gateway
 
