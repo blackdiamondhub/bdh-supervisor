@@ -15,6 +15,7 @@ import zoneinfo
 from datetime import datetime
 from pathlib import Path
 
+from . import rebuild_log as H
 from . import templates as T
 from .attest import AttestationError, NoVerification
 from .catalog import CatalogError, same_image
@@ -74,6 +75,9 @@ def _digest(image):
     digest = str(image or "").rsplit("@", 1)[-1]
     return digest if digest.startswith("sha256:") and len(digest) > 7 else ""
 
+
+# How long shutdown waits for the rebuild history to reach the disk.
+HISTORY_CLOSE_S = 2.0
 _ZONE_RE = re.compile(r"^[A-Za-z0-9_+\-]+(/[A-Za-z0-9_+\-]+)*$")
 
 
@@ -106,6 +110,27 @@ class StateUnknown(Exception):
     def __init__(self, app_id, why):
         super().__init__(app_id)
         self.app_id, self.why = app_id, why
+
+
+# The nightly pass's skip reasons (logged as text) as rebuild-history codes (#81).
+_SKIP_CODES = {
+    "uninstalled": "uninstalled", "outside its window": "window_closed",
+    "auto-update is off": "auto_update_off", "held after a rollback": "pinned",
+    "an install is in progress": "install_in_progress", "not installed": "not_installed",
+    "the hub wants another version": "version_change", "a newer version is available": "newer_version",
+    "already current": "already_current", "this build failed before": "failed_before",
+}
+
+
+def skip_code(reason):
+    if reason in _SKIP_CODES:
+        return _SKIP_CODES[reason]
+    for prefix, code in (("no usable time zone", "no_time_zone"), ("catalog:", "catalog_entry"),
+                         ("the new build asks for more", "blocked_permissions"),
+                         ("catalog unavailable", "catalog_unavailable")):
+        if reason.startswith(prefix):
+            return code
+    return "catalog_entry"
 
 
 class ConflictError(Exception):
@@ -239,6 +264,10 @@ class Manager:
         self._inspect_pool = concurrent.futures.ThreadPoolExecutor(INSPECT_WORKERS, "bdh-inspect")
         self._inspect_guard = threading.Lock()
         self._inspecting = 0  # inspections submitted and not finished (queued or running in a thread)
+
+        # What the nightly windows did (#81), kept across container replacements.
+        self.history = H.RebuildLog(cfg.state_dir, self.window_label())
+        self._reconcile_history()
 
     # -- Docker inspections ----------------------------------------------
 
@@ -809,19 +838,87 @@ class Manager:
         self._spawn(self._sync(app_id, restart=changed_runtime))
         return self.view(rec)
 
-    def _stage(self, rec, ref, before=None):
+    def _stage(self, rec, ref, before=None, nightly=None):
         """Admit a same-version rebuild: persist its exact target, so a restart resumes it. Whether a
-        connector may run it is decided by the record's pair, where its container is started."""
+        connector may run it is decided by the record's pair, where its container is started.
+
+        ``nightly`` (the nightly pass only) ties the staged upgrade to its
+        rebuild-history entry; an admin's rebuild has none, so it can never
+        settle a nightly entry (#81).
+        """
         now = self.clock()
+        up = {"version": ref.version, "image": ref.image, "base": ref.base, "build": ref.build,
+              "stage": "pending", "rebuild": True, "admitted_at": now}
+        if nightly:
+            up["nightly"] = nightly
         rec.update({
             "pinned": False, "rebuild_failed": None, "status": INSTALLING, "error": "",
             "rebuild_target": {"image": ref.image, "base": ref.base, "build": ref.build, "at": now},
-            "upgrade": {"version": ref.version, "image": ref.image, "base": ref.base, "build": ref.build,
-                        "stage": "pending", "rebuild": True, "admitted_at": now},
+            "upgrade": up,
         })
         if before is not None:
             self._keep_revert(rec, rec["upgrade"], before)
         self.save()
+
+    # -- rebuild history (#81) -------------------------------------------
+
+    def _close_nightly(self, rec, up, result, kind="", exc=None):
+        """Record a nightly rebuild's outcome in ``rec`` (saved by the caller's
+        terminal save) and return the history event to emit only once that
+        save has succeeded; None if ``up`` wasn't a nightly rebuild."""
+        nightly = (up or {}).get("nightly")
+        if not isinstance(nightly, dict) or not nightly.get("op"):
+            return None
+        last = {**nightly, "result": result, "kind": kind,
+                "error_class": type(exc).__name__ if exc is not None else None, "at": self.clock()}
+        rec["nightly_last"] = last
+        return {"t": "outcome", "win": nightly.get("window"), "app": rec["app_id"], "op": nightly["op"],
+                "version": nightly.get("version"), "from": nightly.get("from"), "to": nightly.get("to"),
+                "result": result, "kind": kind, "error_class": last["error_class"], "at": last["at"]}
+
+    def _reconcile_history(self):
+        """Settle history entries left ``started`` by a process that went away."""
+        pending, done = {}, {}
+        for app_id, rec in self.apps.items():
+            nightly = (rec.get("upgrade") or {}).get("nightly")
+            if isinstance(nightly, dict) and nightly.get("op"):
+                pending[nightly["op"]] = (app_id, nightly)
+            last = rec.get("nightly_last")
+            if isinstance(last, dict) and last.get("op") and last["op"] not in pending:
+                done[last["op"]] = (app_id, last)
+        try:
+            self.history.reconcile(pending, done)
+        except Exception:  # noqa: BLE001 - history must never stop the supervisor
+            log.exception("rebuild history: reconcile failed")
+
+    def _open_windows(self, now):
+        """app id -> the window that's open for it at ``now`` (installed apps only)."""
+        out = {}
+        for app_id, rec in self.apps.items():
+            if rec.get("installed_version") and rec.get("image"):
+                win = self._window_now(rec, now)
+                if win:
+                    out[app_id] = win
+        return out
+
+    def _window_now(self, rec, now):
+        return H.window_of(zone(rec.get("time_zone") or ""), now, self.cfg.rebuild_window_start,
+                           self.cfg.rebuild_window_hours)
+
+    def _emit(self, event):
+        try:
+            self.history.emit(event)
+        except Exception:  # noqa: BLE001 - history must never touch a rebuild
+            log.exception("rebuild history: emit failed")
+
+    def _emit_skip(self, app_id, win, reason, chk=None, deferred=False):
+        if win is None:
+            return
+        rec = self.apps.get(app_id) or {}
+        self._emit({"t": "skip", "win": win, "app": app_id, "version": rec.get("installed_version"),
+                    "from": rec.get("image"), "to": chk["ref"].image if chk else None,
+                    "code": skip_code(reason), "widened": (chk or {}).get("widened") or [],
+                    "deferred": deferred, "at": self.clock()})
 
     def _spawn(self, coro):
         task = asyncio.create_task(coro)
@@ -897,8 +994,13 @@ class Manager:
                         log.info("sync %s: a new build of %s is available, not applied (%s)",
                                  app_id, version, ref.image)
                     if rec.get("upgrade") or rec["status"] != INSTALLED:
+                        up = rec.get("upgrade")
+                        closed = self._close_nightly(
+                            rec, up, "rebuilt" if self._same_stage(up, rec.get("image")) else "superseded")
                         rec.update({"upgrade": None, "rebuild_target": None, "status": INSTALLED, "error": ""})
                         self.save()
+                        if closed:
+                            self._emit(closed)
                     start_after = restart and rec.get("desired") == RUNNING
                     if start_after:
                         self._want_start(rec)
@@ -918,12 +1020,18 @@ class Manager:
     async def _upgrade(self, rec, ref):
         app_id = rec["app_id"]
         up = rec.get("upgrade")
+        superseded = None
         if not self._same_stage(up, ref.image):
+            # A nightly rebuild replaced by another target (e.g. a version PUT
+            # that landed before resume) closes as superseded in this same save.
+            superseded = self._close_nightly(rec, up, "superseded")
             up = {"version": ref.version, "image": ref.image, "base": ref.base, "build": ref.build,
                   "stage": "pending"}
             rec["upgrade"] = up
         rec["status"], rec["error"] = INSTALLING, ""
         self.save()
+        if superseded:
+            self._emit(superseded)
         stopped = False
         try:
             # Early refusals, for availability (nothing pulled or stopped for a build that can't start): a
@@ -949,6 +1057,8 @@ class Manager:
         except (AttestationError, CatalogError, DriverError, OSError, UnpairedBuild) as exc:
             log.error("install %s %s failed: %s", app_id, ref.version, exc)
             revert = (rec.get("upgrade") or {}).get("revert")
+            closed = self._close_nightly(rec, up, "failed",
+                                         "verify" if isinstance(exc, AttestationError) else "download", exc)
             rec["upgrade"] = None
             if revert:
                 # The build that stays keeps the token it was paired with, never the new build's.
@@ -966,7 +1076,8 @@ class Manager:
             restart = stopped and rec.get("desired") == RUNNING
             if restart:
                 self._want_start(rec, save=False)
-            self._fail(rec, str(exc))
+            if self._fail(rec, str(exc)) and closed:
+                self._emit(closed)
             return restart
         previous = None
         if rec.get("image"):
@@ -974,6 +1085,7 @@ class Manager:
                         "image_id": rec.get("image_id", ""), "base": rec.get("base", ""),
                         "build": rec.get("build", ""), "manifest": rec.get("manifest") or {},
                         "snapshot": True}
+        closed = self._close_nightly(rec, up, "rebuilt")
         rec.update({
             "previous": previous or rec.get("previous"), "installed_version": ref.version,
             "image": ref.image, "image_id": up.get("image_id", ""), "base": ref.base, "build": ref.build,
@@ -986,6 +1098,8 @@ class Manager:
         if restart:
             self._want_start(rec, save=False)
         self.save()
+        if closed:
+            self._emit(closed)
         log.info("installed %s %s (%s)", app_id, ref.version, ref.image)
         await self._gc(app_id)
         return restart
@@ -1001,9 +1115,12 @@ class Manager:
             raise UnpairedBuild(f"{ref.image} wasn't named by the hub with its token; not installed")
 
     def _fail(self, rec, reason):
+        """Mark ``rec`` failed and save; True if it was saved (the app is still installed)."""
         if self.apps.get(rec["app_id"]) is rec:
             rec["status"], rec["error"] = FAILED, reason[:2000]
             self.save()
+            return True
+        return False
 
     async def rollback(self, app_id, expect_image=None, generation=None, token=None, op=None):
         """Go back to the previous image and the data snapshot taken before the upgrade.
@@ -1276,10 +1393,14 @@ class Manager:
 
     async def _uninstall(self, app_id, purge_data):
         await self._docker("remove", app_id, purge_data)
-        del self.apps[app_id]
+        rec = self.apps.pop(app_id)
         if purge_data:
             self.data.pop(app_id, None)
         self.save()
+        # Queue-only: the record that would carry the outcome is gone with the app.
+        closed = self._close_nightly(rec, rec.get("upgrade"), "superseded", "uninstalled")
+        if closed:
+            self._emit(closed)
         await self._gc(app_id)
 
     # -- leftover data -----------------------------------------------------
@@ -1620,31 +1741,69 @@ class Manager:
                 self._spawn(self._sync(app_id))
         self.resumed = True
 
-    async def poll_catalog(self, apply=True):
+    async def poll_catalog(self, apply=True, trigger=None):
         """Record which apps have a new build of their installed version, then
         (``apply``) rebuild the ones whose maintenance window is open.
 
         Detection never pulls; it's what ``/catalog/refresh`` runs. The apply
         pass admits one app at a time, rechecking everything under its lock.
+        Polls in an open window are recorded in the rebuild history (#81);
+        ``trigger`` (startup, refresh, scheduled) only labels them there.
         """
+        trigger = trigger or ("scheduled" if apply else "refresh")
+        polled_at = self.clock()
+        opened = self._open_windows(polled_at)
         try:
             data = await asyncio.to_thread(self.catalog.load, True)
         except (CatalogError, OSError) as exc:
             # Leave what the last poll found (stale, not cleared).
             log.warning("catalog poll: catalog unavailable: %s", exc)
             self.last_poll = self.clock()
+            self._emit_polls(opened, polled_at, trigger, "fetch_failed")
             return {"rebuild_available": self._available(), "error": str(exc)}
         fetched_at = self.clock()
-        available = self._detect(data)
+        widened = {}
+        available = self._detect(data, widened)
         self.last_poll = self.clock()
+        self._emit_detected(opened, widened)
+        # Per window: what this poll found there, then what the pass actually did there.
+        outcomes = {w["key"]: "no_changes" for w in opened.values()}
+        for app_id, win in opened.items():
+            if (self.apps.get(app_id) or {}).get("rebuild_available"):
+                outcomes[win["key"]] = "detected"
         if apply and available:
-            await self._apply_pass(data, fetched_at)
+            await self._apply_pass(data, fetched_at, opened, outcomes)
+        self._emit_polls(opened, polled_at, trigger, outcomes)
         return {"rebuild_available": self._available()}
+
+    def _emit_polls(self, opened, at, trigger, outcome):
+        """One poll record per open window; ``outcome`` is one for all, or a dict by window key."""
+        for key, win in {w["key"]: w for w in opened.values()}.items():
+            this = outcome.get(key, "no_changes") if isinstance(outcome, dict) else outcome
+            self._emit({"t": "poll", "win": win, "at": at, "trigger": trigger, "outcome": this})
+
+    def _emit_detected(self, opened, widened):
+        """What this poll's fresh catalog read found for the apps in their window."""
+        now = self.clock()
+        for app_id, win in sorted(opened.items()):
+            rec = self.apps.get(app_id)
+            if rec is None:
+                continue
+            base = {"win": win, "app": app_id, "version": rec.get("installed_version"),
+                    "from": rec.get("image"), "at": now}
+            if rec.get("rebuild_available"):
+                self._emit({**base, "t": "detected", "to": rec.get("catalog_image")})
+            elif rec.get("rebuild_blocked") == "unknown":
+                self._emit({**base, "t": "skip", "code": "catalog_entry", "to": None})
+            elif rec.get("rebuild_blocked"):
+                # Never in _available(), so the apply pass never sees it.
+                self._emit({**base, "t": "skip", "code": "blocked_permissions",
+                            "to": rec.get("catalog_image"), "widened": widened.get(app_id) or []})
 
     def _available(self):
         return sorted(a for a, rec in self.apps.items() if rec.get("rebuild_available"))
 
-    def _detect(self, data):
+    def _detect(self, data, widened=None):
         now = self.clock()
         for app_id, rec in sorted(self.apps.items()):
             if not rec.get("installed_version") or not rec.get("image"):
@@ -1656,6 +1815,8 @@ class Manager:
                 log.info("catalog poll: %s %s: %s", app_id, rec["installed_version"], exc)
                 rec.update({"rebuild_available": None, "rebuild_blocked": "unknown", "catalog_image": ""})
             else:
+                if widened is not None and chk["blocked"]:
+                    widened[app_id] = list(chk.get("widened") or [])
                 image = chk["ref"].image
                 differs = not same_image(rec["image"], image, self.cfg.accepted_prefixes)
                 rec.update({"rebuild_available": differs and not chk["blocked"],
@@ -1705,26 +1866,28 @@ class Manager:
         return ""
 
     def _admit(self, rec, data, now):
-        """``(reason, ref)``: why the nightly pass skips ``rec``, or the build to stage."""
+        """``(reason, ref, chk)``: why the nightly pass skips ``rec``, or the build
+        to stage; ``chk`` is the catalog check the decision used (None if the
+        gate refused before reading the catalog)."""
         reason = self._gate(rec, now)
         if reason:
-            return reason, None
+            return reason, None, None
         try:
             chk = self.catalog.check(data, rec["app_id"], rec["installed_version"], self.cfg.hub_api,
                                      rec.get("manifest") or {})
         except CatalogError as exc:
-            return f"catalog: {exc}", None
+            return f"catalog: {exc}", None, None
         ref = chk["ref"]
         if chk["blocked"]:
-            return f"the new build asks for more ({', '.join(chk['widened'])})", None
+            return f"the new build asks for more ({', '.join(chk['widened'])})", None, chk
         if chk["newer"]:
-            return "a newer version is available", None
+            return "a newer version is available", None, chk
         if same_image(rec["image"], ref.image, self.cfg.accepted_prefixes):
-            return "already current", None
+            return "already current", None, chk
         failed = (rec.get("rebuild_failed") or {}).get("image")
         if failed and same_image(failed, ref.image, self.cfg.accepted_prefixes):
-            return "this build failed before", None
-        return "", ref
+            return "this build failed before", None, chk
+        return "", ref, chk
 
     async def _fresh(self, data, fetched_at, app_id):
         """``(data, fetched_at)`` no older than CATALOG_FRESH_S, or None if the
@@ -1740,15 +1903,41 @@ class Manager:
             return None
         return data, self.clock()
 
-    async def _apply_pass(self, data, fetched_at):
-        for app_id in self._available():
+    async def _apply_pass(self, data, fetched_at, opened=None, outcomes=None):
+        """Rebuild what's admitted, one app at a time. Returns "stopped" if a
+        catalog re-read failed part-way (the rest wait for the next poll).
+
+        ``outcomes`` (window key -> poll outcome, for the rebuild history) is
+        raised to "applied" for a window where a rebuild was actually started
+        and to "stopped" for one whose apps a failed re-read left undone.
+        Recording only: admission is the same with or without it.
+        """
+        opened = opened or {}
+        outcomes = {} if outcomes is None else outcomes
+        apps = self._available()
+
+        def where(app_id):
+            # The window the app is in now, else the one this pass started in.
+            rec = self.apps.get(app_id)
+            return (self._window_now(rec, self.clock()) if rec else None) or opened.get(app_id)
+
+        def stop(app_id):
+            for left in (a for a in apps if a >= app_id):
+                win = where(left)
+                self._emit_skip(left, win, "catalog unavailable", deferred=True)
+                if win and win["key"] in outcomes:
+                    outcomes[win["key"]] = "stopped"
+            return "stopped"
+
+        for app_id in apps:
             reason = self._gate(self.apps.get(app_id), self.clock())
             if reason:
                 log.info("rebuild %s skipped: %s", app_id, reason)
+                self._emit_skip(app_id, where(app_id), reason)
                 continue
             fresh = await self._fresh(data, fetched_at, app_id)
             if fresh is None:
-                return
+                return stop(app_id)
             data, fetched_at = fresh
             restart = False
             async with self.lock(app_id):
@@ -1756,26 +1945,37 @@ class Manager:
                 # under the lock, so what's admitted is what the catalog says now.
                 fresh = await self._fresh(data, fetched_at, app_id)
                 if fresh is None:
-                    return
+                    return stop(app_id)
                 data, fetched_at = fresh
                 rec = self.apps.get(app_id)
                 # Everything again, now: the fetch or the lock wait may have
                 # taken us past the window, and a PUT or rollback may have landed.
-                reason, ref = self._admit(rec, data, self.clock())
+                now = self.clock()
+                reason, ref, chk = self._admit(rec, data, now)
                 if reason:
                     log.info("rebuild %s skipped: %s", app_id, reason)
+                    self._emit_skip(app_id, where(app_id), reason, chk)
                     continue
                 log.info("rebuild %s %s: %s -> %s (nightly)", app_id, ref.version, rec["image"], ref.image)
-                self._stage(rec, ref)
+                win = self._window_now(rec, now)
+                nightly = {"op": H.new_op(), "window": win, "version": ref.version, "from": rec["image"],
+                           "to": ref.image, "started": now}
+                self._stage(rec, ref, nightly=nightly)
+                self._emit({"t": "started", "win": win, "app": app_id, "op": nightly["op"],
+                            "version": ref.version, "from": nightly["from"], "to": ref.image,
+                            "started": now, "at": now})
+                if win and win["key"] in outcomes and outcomes[win["key"]] != "stopped":
+                    outcomes[win["key"]] = "applied"
                 restart = await _uncancellable(self._upgrade(rec, ref), self)
             if self.closing:
-                return  # start_pending is durable: the next boot starts it
+                return None  # start_pending is durable: the next boot starts it
             if restart:
                 await self._restart_quietly(app_id)
+        return None
 
-    async def _poll(self, apply):
+    async def _poll(self, apply, trigger=None):
         try:
-            await self.poll_catalog(apply=apply)
+            await self.poll_catalog(apply=apply, trigger=trigger)
         except Exception:  # noqa: BLE001 - the next interval retries
             log.exception("catalog poll failed")
 
@@ -1817,7 +2017,7 @@ class Manager:
                 self._polled_at is None or now - self._polled_at > self.cfg.catalog_poll_interval):
             first = self._polled_at is None
             self._polled_at = now
-            self._poll_task = self._spawn(self._poll(apply=not first))
+            self._poll_task = self._spawn(self._poll(apply=not first, trigger="startup" if first else "scheduled"))
         if self.prepared:
             await self.run_wakes()
         for app_id in list(self.apps):
@@ -1841,6 +2041,9 @@ class Manager:
             await asyncio.wait(set(self.tasks))
         # Stalled inspections are let go (their threads end on their own); nothing waits for them.
         self._inspect_pool.shutdown(wait=False, cancel_futures=True)
+        # Bounded, and the writer is a daemon thread: a stalled history
+        # write is abandoned, never waited for at exit (#81).
+        self.history.close(HISTORY_CLOSE_S)
 
     async def run_forever(self):
         while True:
