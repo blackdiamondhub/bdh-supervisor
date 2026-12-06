@@ -11,6 +11,7 @@ the hub drives (``hub_builds``: appliance connectors) are never rebuilt by the
 nightly pass, which only reports the new build.
 """
 import asyncio
+import dataclasses
 import json
 import threading
 import time
@@ -678,6 +679,56 @@ async def test_a_version_change_while_a_stage_is_pending_is_refused(manager, dri
     await settle(manager)
     assert (rec["image"], rec["token"], rec["generation"]) == (OLD, old_token, 5)  # A with A's token
     assert manager.view(rec)["paired"] is True
+
+
+ALIAS_PREFIX = "ghcr.io/blackdiamondlodge/"  # the org's old name: an accepted registry alias
+
+
+def _aliased(image):
+    return image.replace("ghcr.io/blackdiamondhub/", ALIAS_PREFIX)
+
+
+async def _retry_b_under_an_alias(manager, driver, catalog, monkeypatch):
+    """A runs paired; B is staged with its token; the hub retries B, the catalog now naming it under the
+    registry alias. B then fails. Returns A's record."""
+    rec = await installed(manager, hub_builds=True, generation=5, expect_image=OLD)
+    await manager.start("hello", wait=False)
+    await settle(manager)
+    driver.pull_error = "registry down"  # B will fail: A must be left with A's own pair
+    await manager.put("hello", request(version="2.0.0", token=NEW_TOKEN, generation=6, expect_image=V2))
+    staged = snapshot(rec["upgrade"])
+    plain = catalog.image
+    monkeypatch.setattr(catalog, "image", lambda *a, **k: (lambda r: dataclasses.replace(r, image=_aliased(r.image)))(
+        plain(*a, **k)))
+    await manager.put("hello", request(version="2.0.0", token=NEW_TOKEN, generation=6,
+                                       expect_image=_aliased(V2)))
+    return rec, staged
+
+
+async def test_an_equivalent_retry_under_a_registry_alias_leaves_the_stage_alone(
+        manager, driver, catalog, monkeypatch):
+    old_token = request()["token"]
+    rec, staged = await _retry_b_under_an_alias(manager, driver, catalog, monkeypatch)
+    assert rec["upgrade"]["image"] == staged["image"] and rec["upgrade"]["revert"] == staged["revert"]
+    await settle(manager)
+    assert (rec["image"], rec["token"], rec["generation"]) == (OLD, old_token, 5)  # A on its own pair
+    assert manager._paired(rec, OLD)
+    starts = len(tokens_started(driver))
+    await manager.stop("hello")
+    await manager.start("hello", wait=False)  # through the start gate
+    await settle(manager)
+    assert tokens_started(driver)[starts:][-1:] == [(OLD, old_token)] and "unpaired" not in rec
+
+
+async def test_negative_control_a_string_compared_stage_leaves_a_with_bs_token(
+        manager, driver, catalog, monkeypatch):
+    # The old code: the retry passed _check_stage (digest-compared), then the stage itself was compared
+    # by its reference string and replaced, without a revert (the record already held B's token).
+    monkeypatch.setattr(Manager, "_check_stage", lambda *a, **k: None)
+    monkeypatch.setattr(Manager, "_same_stage", lambda self, up, image: bool(up) and up.get("image") == image)
+    rec, _ = await _retry_b_under_an_alias(manager, driver, catalog, monkeypatch)
+    await settle(manager)
+    assert rec["image"] == OLD and rec["token"] == NEW_TOKEN  # A left with B's token
 
 
 async def test_negative_control_a_replaced_stage_leaves_a_with_bs_token(manager, driver, catalog, monkeypatch):

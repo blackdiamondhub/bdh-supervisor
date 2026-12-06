@@ -631,8 +631,8 @@ class Manager:
         up = rec.get("upgrade")
         if not up or not (hub_driven(rec) or req.get("hub_builds") or pinned):
             return
-        if up.get("version") == req["version"] and (not req.get("expect_image") or same_image(
-                up.get("image") or "", req["expect_image"], self.cfg.accepted_prefixes)):
+        if up.get("version") == req["version"] and (
+                not req.get("expect_image") or self._same_stage(up, req["expect_image"])):
             return
         raise RequestError(409, "stage_pending",
                            f"{app_id} is moving to {up.get('version')} ({up.get('image')}); nothing changed")
@@ -663,9 +663,17 @@ class Manager:
                                f"{app_id} will run {target or 'nothing'}, not {want}: its token can't be "
                                f"paired with that build; nothing changed")
 
+    def _same_stage(self, up, image):
+        """THE stage comparison (hub M2): whether the staged build ``up`` is ``image``, by name and
+        digest under the accepted registry prefixes (never by the reference string). An equivalent
+        request (a retry, or the same build under a registry alias) leaves the stage as it is: its
+        build, its progress and the running build's revert pair."""
+        return bool(up and up.get("image") and image
+                    and same_image(up["image"], image, self.cfg.accepted_prefixes))
+
     def _stage_install(self, rec, ref, before):
         up = rec.get("upgrade")
-        if not up or up.get("image") != ref.image:
+        if not self._same_stage(up, ref.image):
             up = {"version": ref.version, "image": ref.image, "base": ref.base, "build": ref.build,
                   "stage": "pending"}
             rec["upgrade"] = up
@@ -910,7 +918,7 @@ class Manager:
     async def _upgrade(self, rec, ref):
         app_id = rec["app_id"]
         up = rec.get("upgrade")
-        if not up or up.get("image") != ref.image:
+        if not self._same_stage(up, ref.image):
             up = {"version": ref.version, "image": ref.image, "base": ref.base, "build": ref.build,
                   "stage": "pending"}
             rec["upgrade"] = up
