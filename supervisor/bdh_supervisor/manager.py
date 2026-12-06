@@ -2,6 +2,7 @@
 import asyncio
 import contextvars
 import functools
+import hashlib
 import importlib.resources
 import json
 import logging
@@ -15,7 +16,7 @@ from pathlib import Path
 
 from . import templates as T
 from .attest import AttestationError, NoVerification
-from .catalog import CatalogError, same_image
+from .catalog import CatalogError, min_hub, same_image
 from .driver import DriverError
 from .models import (
     MAX_HOLD_S,
@@ -46,6 +47,11 @@ PUBLIC_FIELDS = (
 REBUILD_DEFAULTS = {"auto_update": True, "pinned": False, "rebuild_available": None, "catalog_image": "",
                     "rebuild_blocked": "", "rebuild_target": None, "rebuild_failed": None,
                     "last_catalog_poll": None}
+def level(rec):
+    """The hub level ``rec``'s hub last said it understands (0: an older hub)."""
+    return rec.get("hub_level") or 0
+
+
 # A catalog read is reused across a nightly pass while it's at most this old.
 CATALOG_FRESH_S = 60
 _ZONE_RE = re.compile(r"^[A-Za-z0-9_+\-]+(/[A-Za-z0-9_+\-]+)*$")
@@ -258,6 +264,10 @@ class Manager:
         out["previous_version"] = (rec.get("previous") or {}).get("version")
         out["rollback_available"] = bool((rec.get("previous") or {}).get("snapshot"))
         out["upgrade_stage"] = (rec.get("upgrade") or {}).get("stage")
+        out["hub_level"] = level(rec)
+        # Which token the containers run, without the token: the hub's swap
+        # fence matches it to a generation.
+        out["token_id"] = hashlib.sha256(rec["token"].encode()).hexdigest()[:16] if rec.get("token") else None
         if state is not None:
             out["running"] = state.running
             out["container_status"] = state.status
@@ -326,6 +336,9 @@ class Manager:
             rec.setdefault("time_zone", "")
         if req.get("auto_update") is not None:
             rec["auto_update"] = bool(req["auto_update"])
+        # Every request says it (an older hub by leaving it out: 0), so a hub
+        # downgrade lowers it and the next start, rebuild or rollback refuses.
+        rec["hub_level"] = req.get("hub_level") or 0
         return changed
 
     def _installed(self, app_id):
@@ -379,7 +392,7 @@ class Manager:
                 raise RequestError(503, "catalog_unavailable", f"catalog: {exc}") from exc
             try:
                 chk = self.catalog.check(data, app_id, rec["installed_version"], self.cfg.hub_api,
-                                         rec.get("manifest") or {})
+                                         rec.get("manifest") or {}, hub_level=req.get("hub_level") or 0)
             except CatalogError as exc:
                 raise RequestError(409, "not_in_catalog", str(exc)) from exc
             ref = chk["ref"]
@@ -461,7 +474,8 @@ class Manager:
                 if staged:
                     ref = ImageRef(up["version"], up["image"], up["base"], up.get("build", ""))
                 else:
-                    ref = await asyncio.to_thread(self.catalog.image, app_id, version, self.cfg.hub_api, force)
+                    ref = await asyncio.to_thread(self.catalog.image, app_id, version, self.cfg.hub_api, force,
+                                                  level(rec))
             except (CatalogError, OSError) as exc:
                 if rec.get("installed_version") == version and rec.get("image"):
                     # Offline (or the catalog dropped it): keep running what we have.
@@ -523,6 +537,9 @@ class Manager:
                 self.save()
             if up["stage"] == "verified":
                 result = await self._docker("pull", app_id, ref)
+                if min_hub(result["manifest"]) > level(rec):
+                    # The image itself says so (a staged build, or an entry that left it out).
+                    raise CatalogError(f"{app_id} {ref.version} needs a newer hub")
                 up.update(manifest=result["manifest"], image_id=result["image_id"], stage="pulled")
                 self.save()
             if up["stage"] == "pulled":
@@ -584,6 +601,8 @@ class Manager:
                 raise ConflictError(f"{app_id} is being upgraded")
             if not prev or not prev.get("snapshot"):
                 raise ConflictError(f"{app_id} has no previous version with a data snapshot")
+            if min_hub(prev.get("manifest")) > level(rec):
+                raise ConflictError(f"{app_id} {prev.get('version')} needs a newer hub")
             # The restore and the record that says so finish together.
             restart = await _uncancellable(self._roll_back(rec, prev), self)
         if restart:
@@ -630,6 +649,13 @@ class Manager:
         on the next reconcile. Returns the error text, or `None`.
         """
         now = self.clock()
+        if min_hub(rec.get("manifest")) > level(rec):
+            # A cached image the hub (now) can't police: never start it.
+            msg = f"{rec['app_id']} {rec.get('installed_version')} needs a newer hub"
+            rec["start_pending"] = False
+            self._record_failure(rec, msg)  # with backoff: the reconcile loop retries it
+            self.save()
+            return msg
         rec.update({"desired": RUNNING, "start_pending": True, "last_start": now, "next_start": 0})
         self.save()
         try:
@@ -1050,7 +1076,7 @@ class Manager:
                 continue
             try:
                 chk = self.catalog.check(data, app_id, rec["installed_version"], self.cfg.hub_api,
-                                         rec.get("manifest") or {})
+                                         rec.get("manifest") or {}, hub_level=level(rec))
             except CatalogError as exc:
                 log.info("catalog poll: %s %s: %s", app_id, rec["installed_version"], exc)
                 rec.update({"rebuild_available": None, "rebuild_blocked": "unknown", "catalog_image": ""})
@@ -1106,7 +1132,7 @@ class Manager:
             return reason, None
         try:
             chk = self.catalog.check(data, rec["app_id"], rec["installed_version"], self.cfg.hub_api,
-                                     rec.get("manifest") or {})
+                                     rec.get("manifest") or {}, hub_level=level(rec))
         except CatalogError as exc:
             return f"catalog: {exc}", None
         ref = chk["ref"]

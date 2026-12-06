@@ -122,8 +122,28 @@ def image_ref(entry, app_id, prefix):
     )
 
 
-def find_version(catalog, app_id, version, hub_api, prefix):
-    """The :class:`ImageRef` of ``app_id`` ``version``."""
+# The largest min_hub a well-formed entry or manifest can state.
+MAX_HUB_LEVEL = 10_000
+
+
+def min_hub(doc):
+    """The hub level ``doc`` (a catalog entry or an app manifest) needs: 0 when
+    it says nothing, and more than any hub has when the value is malformed, so
+    a bad value refuses rather than admits."""
+    level = (doc or {}).get("min_hub", 0) if isinstance(doc, dict) else 0
+    if level is None:
+        return 0
+    if not isinstance(level, int) or isinstance(level, bool) or not 0 <= level <= MAX_HUB_LEVEL:
+        return MAX_HUB_LEVEL + 1
+    return level
+
+
+def find_version(catalog, app_id, version, hub_api, prefix, hub_level=0):
+    """The :class:`ImageRef` of ``app_id`` ``version``.
+
+    ``hub_level`` is what the hub said it understands (an older hub says
+    nothing: 0); an entry whose ``min_hub`` is above it is refused.
+    """
     if not isinstance(catalog, dict) or catalog.get("schema") != SCHEMA:
         raise CatalogError(f"unknown catalog schema {catalog.get('schema') if isinstance(catalog, dict) else None!r}")
     apps = catalog.get("apps")
@@ -138,6 +158,8 @@ def find_version(catalog, app_id, version, hub_api, prefix):
         if entry.get("hub_api") != hub_api:
             raise CatalogError(f"{app_id} {version} targets hub API {entry.get('hub_api')}, "
                                f"this supervisor runs {hub_api}")
+        if min_hub(entry) > hub_level:
+            raise CatalogError(f"{app_id} {version} needs a newer hub")
         return image_ref(entry, app_id, prefix)
     raise CatalogError(f"{app_id} {version} is not in the catalog")
 
@@ -188,7 +210,7 @@ def widened(manifest, entry):
     return out
 
 
-def rebuild_check(catalog, app_id, version, hub_api, prefix, manifest):
+def rebuild_check(catalog, app_id, version, hub_api, prefix, manifest, hub_level=0):
     """What the catalog has for the installed ``version``, for a same-version rebuild.
 
     Returns ``{"ref", "newer", "blocked", "widened"}``: ``newer`` is True when a
@@ -197,14 +219,15 @@ def rebuild_check(catalog, app_id, version, hub_api, prefix, manifest):
     entry asks for more than the installed manifest. Raises CatalogError when
     the version can't be run (missing, yanked, another hub API, bad pin).
     """
-    ref = find_version(catalog, app_id, version, hub_api, prefix)
+    ref = find_version(catalog, app_id, version, hub_api, prefix, hub_level)
     entries = _entries(catalog, app_id)
     entry = next(e for e in entries if e.get("version") == version)
     rank = CHANNEL_RANK.get(entry.get("channel") or "stable", 1)
     current = _parse(version)
     newer = False
     for e in entries:
-        if e.get("yanked") or e.get("kind") != "image" or e.get("hub_api") != hub_api:
+        if (e.get("yanked") or e.get("kind") != "image" or e.get("hub_api") != hub_api
+                or min_hub(e) > hub_level):  # the hub can't offer one it can't take
             continue
         v = _parse(e.get("version"))
         if current is None or v is None or v <= current:
@@ -246,9 +269,9 @@ class Catalog:
         self._cached, self._fetched = data, time.monotonic()
         return data
 
-    def image(self, app_id, version, hub_api, force=True):
-        return find_version(self.load(force=force), app_id, version, hub_api, self.prefix)
+    def image(self, app_id, version, hub_api, force=True, hub_level=0):
+        return find_version(self.load(force=force), app_id, version, hub_api, self.prefix, hub_level)
 
-    def check(self, data, app_id, version, hub_api, manifest):
+    def check(self, data, app_id, version, hub_api, manifest, hub_level=0):
         """:func:`rebuild_check` on ``data`` from :meth:`load` (no fetch)."""
-        return rebuild_check(data, app_id, version, hub_api, self.prefix, manifest)
+        return rebuild_check(data, app_id, version, hub_api, self.prefix, manifest, hub_level)

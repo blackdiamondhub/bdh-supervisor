@@ -68,7 +68,7 @@ class RegistryCatalog:
         self.images = images
         self.build = 0
 
-    def image(self, app_id, version, hub_api, force=True):
+    def image(self, app_id, version, hub_api, force=True, hub_level=0):
         from bdh_supervisor.models import ImageRef
 
         assert app_id == APP and version == self.images["version"] and hub_api == 2
@@ -77,7 +77,7 @@ class RegistryCatalog:
     def load(self, force=False):
         return {"build": self.build}
 
-    def check(self, data, app_id, version, hub_api, manifest):
+    def check(self, data, app_id, version, hub_api, manifest, hub_level=0):
         return {"ref": self.image(app_id, version, hub_api), "newer": False, "blocked": "", "widened": []}
 
 

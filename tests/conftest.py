@@ -4,6 +4,7 @@ from datetime import datetime
 import pytest
 
 from bdh_supervisor import templates as T
+from bdh_supervisor.catalog import CatalogError
 from bdh_supervisor.config import Config
 from bdh_supervisor.driver import ContainerState, DriverError, RuntimeDriver
 from bdh_supervisor.manager import zone
@@ -41,11 +42,17 @@ class FakeCatalog:
         self.newer = set()  # apps with a newer version that wins over a rebuild
         self.widen = {}  # app -> what its new build asks for beyond the installed manifest
         self.checked = []  # (app, read number) per check
+        self.min_hub = {}  # (app, version) -> the entry's min_hub
 
-    def image(self, app_id, version, hub_api, force=True):
+    def _needs_hub(self, app_id, version, hub_level):
+        if self.min_hub.get((app_id, version), 0) > hub_level:
+            raise CatalogError(f"{app_id} {version} needs a newer hub")
+
+    def image(self, app_id, version, hub_api, force=True, hub_level=0):
         self.calls.append((app_id, version, hub_api))
         if self.error:
             raise self.error
+        self._needs_hub(app_id, version, hub_level)
         build = self.builds.get(app_id, "")
         return ImageRef(version, image_for(app_id, version, build), BASE, build)
 
@@ -58,17 +65,18 @@ class FakeCatalog:
         # A snapshot: a check against this read sees the catalog as it was then.
         return {"read": self.loads, "builds": dict(self.builds), "newer": set(self.newer)}
 
-    def check(self, data, app_id, version, hub_api, manifest):
+    def check(self, data, app_id, version, hub_api, manifest, hub_level=0):
         assert data and "read" in data
         self.checked.append((app_id, data["read"]))
         if getattr(self.image, "__func__", None) is FakeCatalog.image:
             self.calls.append((app_id, version, hub_api))
             if self.error:
                 raise self.error
+            self._needs_hub(app_id, version, hub_level)
             build = data["builds"].get(app_id, "")
             ref = ImageRef(version, image_for(app_id, version, build), BASE, build)
         else:  # a test replaced image(): follow it
-            ref = self.image(app_id, version, hub_api, False)
+            ref = self.image(app_id, version, hub_api, False, hub_level)
         wider = list(self.widen.get(app_id) or [])
         return {"ref": ref, "newer": app_id in data["newer"], "blocked": "needs_approval" if wider else "",
                 "widened": wider}

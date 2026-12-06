@@ -191,10 +191,10 @@ async def test_the_hub_wanting_another_version_blocks_the_rebuild(manager, drive
     await rebuilt(manager, catalog)
     real = catalog.image
 
-    def no_110(app_id, version, hub_api, force=True):
+    def no_110(app_id, version, hub_api, force=True, hub_level=0):
         if version == "1.1.0":
             raise CatalogError("hello 1.1.0 is not in the catalog")
-        return real(app_id, version, hub_api, force)
+        return real(app_id, version, hub_api, force, hub_level)
 
     catalog.image = no_110
     rec = await installed(manager, version="1.1.0")

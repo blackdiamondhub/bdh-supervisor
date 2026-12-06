@@ -598,8 +598,8 @@ def moved(catalog, image=True, base=True, prefix=NEW_PREFIX):
     """Rewrite the catalog so the same digests are named under ``prefix`` (an org rename)."""
     original = catalog.image
 
-    def image_(app_id, version, hub_api, force=True):
-        ref = original(app_id, version, hub_api, force)
+    def image_(app_id, version, hub_api, force=True, hub_level=0):
+        ref = original(app_id, version, hub_api, force, hub_level)
         swap = lambda name: prefix + name[len(PREFIX):]  # noqa: E731
         return ImageRef(ref.version, swap(ref.image) if image else ref.image,
                         swap(ref.base) if base else ref.base, ref.build)
@@ -670,8 +670,8 @@ async def test_any_prefix_only_catalog_rewrite_is_a_no_op_for_every_installed_ap
         driver.calls.clear()
         verifier.verified.clear()
 
-        def image_(app_id, version, hub_api, force=True, combo=combo, round_=round_):
-            ref = original(app_id, version, hub_api, force)
+        def image_(app_id, version, hub_api, force=True, hub_level=0, combo=combo, round_=round_):
+            ref = original(app_id, version, hub_api, force, hub_level)
             i = (list(apps).index(app_id) + round_) % len(combos)
             img_p, base_p = combos[i] if app_id != "hello" else combo
             return ImageRef(ref.version, img_p + ref.image[len(PREFIX):], base_p + ref.base[len(PREFIX):],
