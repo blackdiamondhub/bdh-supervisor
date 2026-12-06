@@ -614,17 +614,17 @@ async def test_a_rebuild_of_a_build_the_hub_did_not_check_is_refused(manager, dr
     before = json.loads(json.dumps(rec))
     with pytest.raises(RequestError) as err:
         await manager.put("hello", request(mode="rebuild", expect_image=NEW))
-    assert (err.value.status, err.value.kind) == (409, "digest_changed")
+    assert (err.value.status, err.value.kind) == (409, "image_mismatch")
     assert manager.apps["hello"] == before
     await settle(manager)
     assert NEW not in pulls(driver)
     # Reviewer #505 delta item 2: the newer build also asks for more access. It's
-    # still another build than the hub checked: digest_changed, not needs_approval
+    # still another build than the hub checked: image_mismatch, not needs_approval
     # (which the hub would record against the build it did check).
     catalog.widen["hello"] = ["permissions"]
     with pytest.raises(RequestError) as err:
         await manager.put("hello", request(mode="rebuild", expect_image=NEW))
-    assert (err.value.status, err.value.kind) == (409, "digest_changed")
+    assert (err.value.status, err.value.kind) == (409, "image_mismatch")
     assert manager.apps["hello"] == before
     # Without a checked build named, the approval result is what's reported.
     with pytest.raises(RequestError) as err:

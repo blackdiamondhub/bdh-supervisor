@@ -234,6 +234,20 @@ def test_dispatch_over_the_api(client, driver, catalog):
     assert client.post("/apps/nope/dispatch", json=dispatch_body()).status_code == 404
 
 
+def test_dispatch_with_inspections_backed_up_is_503_app_state_unknown(client, driver, catalog):
+    installed_via_api(client, catalog)
+    m = client.manager
+    with m._inspect_guard:
+        m._inspecting = 2  # both inspection threads busy (stalled Docker)
+    try:
+        r = client.post("/apps/hello/dispatch", json=dispatch_body())
+    finally:
+        with m._inspect_guard:
+            m._inspecting = 0
+    assert r.status_code == 503 and r.json()["error"] == "app_state_unknown", r.text
+    assert forwards(driver) == []
+
+
 def test_dispatch_needs_the_supervisor_token(client, catalog):
     installed_via_api(client, catalog)
     r = client.post("/apps/hello/dispatch", json=dispatch_body(), headers={"Authorization": "Bearer x"})

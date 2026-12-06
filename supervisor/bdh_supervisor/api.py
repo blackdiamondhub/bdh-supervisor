@@ -28,6 +28,9 @@ MAX_BRAND_BYTES = 4096
 MAX_LOG_LINES = 1000
 
 
+# A digest-pinned image reference; the registry host may carry a port (`localhost:5000/...`).
+IMAGE_PIN = r"^[a-z0-9][a-z0-9.:/_-]*@sha256:[0-9a-f]{64}$"
+
 class InstallRequest(BaseModel):
     model_config = {"extra": "forbid"}
 
@@ -44,14 +47,21 @@ class InstallRequest(BaseModel):
                                "(version ignored); rebuild: the live version's current catalog build.")
     auto_update: bool | None = Field(None, description="Nightly rebuilds on/off; None keeps the stored value.")
     expect_image: str | None = Field(
-        None, max_length=512, pattern=r"^[a-z0-9][a-z0-9./_-]*@sha256:[0-9a-f]{64}$",
-        description="rebuild only: the catalog build the hub checked. Compared, never pulled: the "
-                    "supervisor refuses with digest_changed when the catalog now names another.")
+        None, max_length=512, pattern=IMAGE_PIN,
+        description="install and rebuild: the build the hub checked and minted the request's token for. "
+                    "Resolved and compared before anything changes, never pulled by this name: a "
+                    "mismatch is refused with image_mismatch.")
+    generation: int | None = Field(None, ge=1, le=2 ** 31 - 1,
+                                   description="The hub's token generation for the token sent (recorded).")
+    hub_builds: bool | None = Field(
+        None, description="The hub drives this app's builds (an appliance connector): the nightly pass "
+                          "only reports a new build, and every build change must name expect_image. "
+                          "None keeps the stored value.")
 
     @model_validator(mode="after")
-    def _expect_image_only_for_rebuild(self):
-        if self.expect_image is not None and self.mode != "rebuild":
-            raise ValueError("expect_image is only for mode=rebuild")
+    def _expect_image_not_for_settings(self):
+        if self.expect_image is not None and self.mode == "settings":
+            raise ValueError("expect_image is for mode=install or mode=rebuild")
         return self
 
     @field_validator("version")
@@ -152,6 +162,22 @@ def _dns_summary(info):
     return {"state": dns.get("state", "unknown"), "checked": dns.get("checked")}
 
 
+class RollbackRequest(BaseModel):
+    """Hub M2: the previous build the hub paired ``token`` with; the token is switched with the image."""
+    model_config = {"extra": "forbid"}
+
+    expect_image: str = Field(max_length=512, pattern=IMAGE_PIN)
+    token: str
+    generation: int | None = Field(None, ge=1, le=2 ** 31 - 1)
+
+    @field_validator("token")
+    @classmethod
+    def _token(cls, v):
+        if not TOKEN_RE.match(v):
+            raise ValueError("token must be 64 lowercase hex characters")
+        return v
+
+
 def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
     catalog = catalog or Catalog(cfg.catalog_url, cfg.accepted_prefixes, cfg.allow_http)
     manager = Manager(cfg, driver, catalog, verifier or attest.from_config(cfg))
@@ -232,7 +258,9 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
                 "rebuild_window": 1, "rebuild_window_hours": manager.window_label(),
                 "dns_isolation": _dns_summary(await manager.gateway_info()),
                 # Capability flag (hub M2): POST /apps/{id}/dispatch.
-                "dispatch": 1}
+                "dispatch": 1,
+                # Capability flag (hub M2): expect_image/generation on install and rollback, hub_builds.
+                "paired_builds": 1}
 
     @app.get("/gateway")
     async def gateway():
@@ -333,8 +361,10 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
         return {"app_id": app_id, **await asyncio.to_thread(driver.stats, app_id)}
 
     @app.post("/apps/{app_id}/rollback")
-    async def rollback(app_id: str = Depends(app_id_param)):
-        return await manager.rollback(app_id)
+    async def rollback(body: RollbackRequest | None = None, app_id: str = Depends(app_id_param)):
+        if body is None:
+            return await manager.rollback(app_id)
+        return await manager.rollback(app_id, body.expect_image, body.generation, body.token)
 
     @app.post("/catalog/refresh")
     async def refresh():

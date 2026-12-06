@@ -191,9 +191,57 @@ REBUILT = image_for("hello", "1.0.0", "rebuilt")
 
 @pytest.mark.parametrize("bad", [
     {"expect_image": "alpine"}, {"expect_image": "evil@sha256:" + "0" * 63},
-    {"mode": "install", "expect_image": REBUILT}, {"mode": "settings", "expect_image": REBUILT},
+    {"mode": "settings", "expect_image": REBUILT},
+    {"generation": 0}, {"generation": 2 ** 31}, {"hub_builds": "maybe"},
 ])
-def test_expect_image_is_a_digest_and_only_for_a_rebuild(client, bad):
+def test_expect_image_is_a_digest_and_not_for_settings(client, bad):
     """The hub names a build to compare against; it can never choose what is pulled."""
     assert client.put("/apps/hello", json=body(**bad)).status_code == 422
+
+
+PORTED = "localhost:5000/blackdiamondhub/bdh-app-hello@sha256:" + "a" * 64
+
+
+def test_every_image_pin_accepts_a_registry_with_a_port():
+    """Class check: every digest-pinned field of the API takes the same pattern, so an image from a
+    registry with a port (``localhost:5000/...``, as a local registry is) is never refused by one
+    route and accepted by another (the handoff rehearsal found the first version refusing it)."""
+    import re
+
+    import pydantic
+
+    from bdh_supervisor import api
+
+    pins = []
+    for model in vars(api).values():
+        if isinstance(model, type) and issubclass(model, pydantic.BaseModel) and model is not pydantic.BaseModel:
+            for name, field in model.model_fields.items():
+                for meta in field.metadata:
+                    pattern = getattr(meta, "pattern", None)
+                    if pattern and "sha256" in pattern:
+                        pins.append((model.__name__, name, pattern))
+    assert {(m, n) for m, n, _p in pins} >= {("InstallRequest", "expect_image"), ("RollbackRequest", "expect_image")}
+    for model, name, pattern in pins:
+        assert pattern == api.IMAGE_PIN, f"{model}.{name} has its own image pattern"
+    assert re.match(api.IMAGE_PIN, PORTED)
+    for bad in ("localhost:5000/hello:1.0", "hello@sha256:" + "a" * 63, "Hello@sha256:" + "a" * 64, ""):
+        assert not re.match(api.IMAGE_PIN, bad), bad
+
+
+def test_a_ported_registry_pin_reaches_the_manager(client):
+    """Through HTTP: not a 422 (the catalog decides whether it is the build it lists)."""
+    assert client.put("/apps/hello", json=body(expect_image=PORTED)).status_code != 422
+    assert client.post("/apps/hello/rollback", json={"expect_image": PORTED, "token": "ab" * 32}).status_code != 422
+
+
+def test_healthz_says_builds_are_paired(client):
+    assert client.get("/healthz").json()["paired_builds"] == 1
+
+
+@pytest.mark.parametrize("bad", [
+    {"expect_image": "alpine", "token": "ab" * 32}, {"expect_image": REBUILT, "token": "nope"},
+    {"expect_image": REBUILT}, {"expect_image": REBUILT, "token": "ab" * 32, "image": REBUILT},
+])
+def test_rollback_body_is_checked(client, bad):
+    assert client.post("/apps/hello/rollback", json=bad).status_code == 422
 
