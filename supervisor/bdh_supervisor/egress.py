@@ -856,6 +856,10 @@ async def _read_to_eof(reader):
 
 _HEX = frozenset(b"0123456789abcdefABCDEF")
 MAX_TRAILERS = 4096  # bytes of trailer section after the last chunk
+# RFC 9110 5.6.2 tchar (a field name is a token) and 5.5 field-value bytes:
+# visible ASCII, obs-text, SP and HTAB; no NUL, bare CR, bare LF or other controls.
+_TCHAR = b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_VCHAR = bytes(range(0x21, 0x7F)) + bytes(range(0x80, 0x100)) + b" \t"
 
 
 async def _read_trailers(reader):
@@ -871,8 +875,8 @@ async def _read_trailers(reader):
             return False
         if line == b"\r\n":
             return True
-        name, colon, _ = line[:-2].partition(b":")
-        if not colon or not name or name != name.strip() or b" " in name or b"\t" in name:
+        name, colon, value = line[:-2].partition(b":")
+        if not colon or not name or name.strip(_TCHAR) or value.strip(_VCHAR):
             return False
 
 
