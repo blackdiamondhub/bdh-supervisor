@@ -255,6 +255,8 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
                 "apps": len(manager.apps),
                 # Capability flag (#505): PUT modes, auto_update, nightly rebuild window.
                 "rebuild_window": 1, "rebuild_window_hours": manager.window_label(),
+                # What the last nightly window did (#81); details at /rebuilds.
+                "last_rebuild_window": manager.history.summary(),
                 "dns_isolation": _dns_summary(await manager.gateway_info()),
                 # Capability flag (hub M2): POST /apps/{id}/dispatch.
                 "dispatch": 1,
@@ -280,6 +282,11 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
         if not OP_RE.match(op):
             raise HTTPException(422, "bad op")
         return manager.op_dead(op)
+
+    @app.get("/rebuilds")
+    async def rebuilds():
+        """The last nightly rebuild windows, newest first (#81). Read-only."""
+        return manager.history.view()
 
     @app.get("/gateway")
     async def gateway():
