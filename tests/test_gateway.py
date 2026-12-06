@@ -414,7 +414,8 @@ def test_idle_apps_are_swept_so_the_table_stays_bounded():
     assert set(a.apps) == {"busy", "other"}
 
 
-async def test_a_throttled_app_gets_503_before_anything_is_read(monkeypatch):
+@pytest.mark.parametrize("listener", ["listener", "stream"])
+async def test_a_throttled_app_gets_503_before_anything_is_read(monkeypatch, listener):
     clock = _Clock()
     gw = G.Gateway("127.0.0.1:1", "10.213", [443],
                    admission=G.AppAdmission(rate=1, burst=1, cap=10, monotonic=clock))
@@ -425,18 +426,37 @@ async def test_a_throttled_app_gets_503_before_anything_is_read(monkeypatch):
         raise G.Denied(502, "unresolved", "unresolved")
     monkeypatch.setattr(G, "proxy_allowed_from", lambda local, prefix: True)
     monkeypatch.setattr(G, "open_vetted", vetted)
-    server, port = await _serve(gw, gw.proxy)
-    async with server:
+    admitted = []
+    inner = gw.proxy_admitted
+
+    async def counting(reader, writer, local):
+        admitted.append(local)
+        await inner(reader, writer, local)
+    gw.proxy_admitted = counting
+    if listener == "listener":  # what serve() runs
+        server = G.ProxyListener(gw, "127.0.0.1", 0)
+        port = server.sock.getsockname()[1]
+    else:
+        server, port = await _serve(gw, gw.proxy)
+    try:
         first = await _request(port, b"CONNECT a.example.com:443 HTTP/1.1\r\n\r\n")
         # No request is sent: the refusal can't depend on reading one.
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         second = await asyncio.wait_for(reader.read(), 5)
         writer.close()
+    finally:
+        server.close()
+        await server.wait_closed()
     assert first.startswith(b"HTTP/1.1 502") and second.startswith(b"HTTP/1.1 503")
     assert opened == ["a.example.com"] and gw.apps.throttled == 1
     assert (gw.active, gw.rejected, gw.stats()["throttled"]) == (0, 0, 1)
     assert gw.apps.apps["127.0.0.1"][1] == 0, "a finished connection still counts against its app"
-    assert b"Retry-After: 1\r\n" in second
+    assert b"Retry-After: 1\r\n" in second and second == G.THROTTLED_REPLY
+    assert admitted == ["127.0.0.1"], "a throttled connection reached the proxy handler"
+    throttled = [r for r in _rows(gw) if r["outcome"] == "throttled"]
+    assert [(r["kind"], r["host"], r["sni"], r["port"], r["conns"]) for r in throttled] == [
+        ("proxy", "(other)", "(other)", 0, 1)], "the app's refusal is one count, never a name"
+
 
 async def _ctl(gw, method, path, body=None, token=TOKEN):
     server, port = await _serve(gw, gw.control)

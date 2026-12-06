@@ -1479,7 +1479,9 @@ async def test_gateway_resource_gate(env):
         posts = [p for p in _Recorder.posts[start:] if p["ok"]]
         rows = [r for p in posts for r in p["body"].get("rows", [])
                 if r["host"] in ("one.one.one.one", "(other)") or r["host"].endswith(".m4gate.invalid")]
-        return sum(r["conns"] for r in rows) + sum((p["body"].get("spill") or {}).get("conns", 0) for p in posts)
+        slowed = sum(r["conns"] for r in rows if r["outcome"] == "throttled")
+        return (sum(r["conns"] for r in rows)
+                + sum((p["body"].get("spill") or {}).get("conns", 0) for p in posts)), slowed
 
     def merge(outs):
         seen = collections.Counter()
@@ -1532,12 +1534,14 @@ async def test_gateway_resource_gate(env):
         refused = sum(1 for p in _Recorder.posts[start:] if not p["ok"])
         _Recorder.outage = False
         seen = fill + hold
-        answered = sum(n for k, n in seen.items() if k.startswith(("hold_", "name_")))
+        # Every answer, and every rate-limit refusal (503 + Retry-After), is one count;
+        # a full pool's 503 is a gateway stat, not a row.
+        answered = sum(n for k, n in seen.items() if k.startswith(("hold_", "name_"))) + seen["busy_rate"]
         deadline = time.monotonic() + 120
-        while time.monotonic() < deadline and ours() < answered:
+        while time.monotonic() < deadline and ours()[0] < answered:
             await asyncio.sleep(2)
         await asyncio.sleep(5)  # a duplicate delivery would land now
-        got = ours()
+        got, slowed = ours()
         overflow = sum(p["body"].get("overflow", 0) for p in _Recorder.posts[start:] if p["ok"])
 
         def used(a, b):
@@ -1547,7 +1551,7 @@ async def test_gateway_resource_gate(env):
               f"app cpu (hold) {used(app0, app1)}; relay baseline {_summary(base['lat'])}; "
               f"relay under load (untouched client) {_summary(relay['lat'])} errs {relay['errs']}; "
               f"relay from inside an app {_summary(inside['lat'])} errs {inside['errs']}; "
-              f"refused posts {refused}; answered {answered} reported {got}")
+              f"refused posts {refused}; answered {answered} reported {got}; slowed {slowed}")
         assert overflow > 0, "the outage load never reached the table's key cap"
         # The load asked for more than the gateway admits (its pool or its rate limits).
         assert peaks["rejected"] + peaks["throttled"] + peaks["throttled_total"] > 0, peaks
@@ -1556,6 +1560,8 @@ async def test_gateway_resource_gate(env):
         assert _p99(relay["lat"]) < 250, relay
         assert not [k for k in seen if k.startswith("error_")], seen
         assert got == answered, (got, answered)
+        # Refusals land on each app's throttled row (or in spill past the key cap).
+        assert 0 < slowed <= seen["busy_rate"], (slowed, seen)
     finally:
         _Recorder.outage, _Recorder.retry_after = False, 2
         driver.stop(APP)

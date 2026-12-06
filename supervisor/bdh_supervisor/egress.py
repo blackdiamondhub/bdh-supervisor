@@ -30,8 +30,11 @@ from . import egress_names as N
 
 log = logging.getLogger("bdh.gateway.egress")
 
-KINDS = ("connect", "http")
-OUTCOMES = ("ok", "refused_none", "blocked_port", "unresolved", "private_addr", "connect_failed", "bad_request")
+# `proxy` + `throttled`: refused by a rate limit before the request was read,
+# so neither the kind nor the destination is known (host/sni `(other)`, port 0).
+KINDS = ("connect", "http", "proxy")
+OUTCOMES = ("ok", "refused_none", "blocked_port", "unresolved", "private_addr", "connect_failed", "bad_request",
+            "throttled")
 UNMAPPED = "(unmapped)"
 MAX_HELLO = 16 * 1024
 HELLO_TIMEOUT = 10.0
@@ -377,18 +380,30 @@ class Recorder:
     def flow(self, ident, kind, host, port, addr, sni=None, mism=False):
         return Flow(self, ident, kind, host, port, addr, sni, mism)
 
+    @staticmethod
+    def _out(key, r):
+        hour, app, install, version, digest, kind, host, sni, port, outcome = key
+        return {"hour": hour, "app": app, "install": install, "version": version, "digest": digest,
+                "kind": kind, "host": host, "sni": sni, "port": port, "outcome": outcome,
+                "addrs": sorted(r["addrs"]), "conns": r["conns"], "up": r["up"], "down": r["down"],
+                "first": r["first"], "last": r["last"], "mismatch": r["mismatch"], "ech": r["ech"]}
+
+    def take_totals(self):
+        """(overflow, spill), zeroed in the table."""
+        overflow, self.overflow = self.overflow, 0
+        spill, self.spill = self.spill, _new_row(0)
+        return overflow, {"conns": spill["conns"], "up": spill["up"], "down": spill["down"]}
+
+    def pop(self, key):
+        """One row out of the table (None if it is gone)."""
+        r = self.table.pop(key, None)
+        return None if r is None else self._out(key, r)
+
     def take(self):
         """(rows, overflow, spill) and an empty table."""
         rows, self.table = self.table, {}
-        overflow, self.overflow = self.overflow, 0
-        spill, self.spill = self.spill, _new_row(0)
-        out = []
-        for (hour, app, install, version, digest, kind, host, sni, port, outcome), r in rows.items():
-            out.append({"hour": hour, "app": app, "install": install, "version": version, "digest": digest,
-                        "kind": kind, "host": host, "sni": sni, "port": port, "outcome": outcome,
-                        "addrs": sorted(r["addrs"]), "conns": r["conns"], "up": r["up"], "down": r["down"],
-                        "first": r["first"], "last": r["last"], "mismatch": r["mismatch"], "ech": r["ech"]})
-        return out, overflow, {"conns": spill["conns"], "up": spill["up"], "down": spill["down"]}
+        overflow, spill = self.take_totals()
+        return [self._out(k, r) for k, r in rows.items()], overflow, spill
 
     def restore(self, rows, overflow=0, spill=None):
         """Put rows that were taken but not sealed back (merging with anything
@@ -485,6 +500,11 @@ def _dumps(obj):
     return json.dumps(obj, separators=(",", ":"), sort_keys=True).encode()
 
 
+SEAL_SLICE = 256  # rows encoded between event-loop turns while sealing
+_ROWS_MARK = "\x00rows\x00"  # stands in for the rows while the envelope is encoded
+_ROWS_SLOT = b'"rows":' + _dumps(_ROWS_MARK)
+
+
 class Reporter:
     """Seal the live table into immutable chunks; deliver them in order.
 
@@ -545,56 +565,108 @@ class Reporter:
                        "overflow": overflow, "spill": spill, "lost": lost, "stats": self.stats(),
                        "paused": self.paused, "rows": rows})
 
+    def _frame(self, overflow, spill, lost, now, seq):
+        """The envelope around its rows: (before, after). Rows are encoded
+        once, as they leave the table, and spliced in between, so the body is
+        byte-for-byte ``_envelope`` with those rows."""
+        body = self._envelope(_ROWS_MARK, overflow, spill, lost, now, seq)
+        before, mark, after = body.partition(_ROWS_SLOT)
+        if not mark:
+            raise RuntimeError("the rows marker is missing from the envelope")
+        return before + b'"rows":', after
+
     def seal(self, force=False):
         """Seal the live table into chunks, row by row while the outbox has
         room. An empty table is sealed as a heartbeat every
         HEARTBEAT_INTERVAL, or when forced. Returns the number of chunks made."""
+        for _ in self._sealing(force):
+            pass
+        return self._made
+
+    async def seal_async(self, force=False):
+        """``seal`` that lets the event loop run every SEAL_SLICE rows, so a
+        full table (thousands of rows, ~100 ms of encoding on the gateway's
+        CPU share) never stalls the relays it shares the loop with."""
+        steps = self._sealing(force)
+        try:
+            for _ in steps:
+                await asyncio.sleep(0)
+        finally:
+            steps.close()  # cancelled mid-seal: the rows it held go back to the table
+        return self._made
+
+    def _sealing(self, force):
+        """The seal, as a generator that yields between slices. Rows leave
+        the table one at a time, only as far as the outbox has room, so a
+        full outbox costs one row, not the table. A row taken but not sealed
+        (no room, or the seal was interrupted) goes back to the table."""
+        self._made = 0
         now = self.clock()
         self.rec.paused = self.paused
         if not self.rec.table and not force and not self.lost and now - self.last_seal < HEARTBEAT_INTERVAL:
-            return 0
+            return
         room = self.outbox_cap - self.pending_bytes()
         if room <= 0:
-            return 0
-        rows, overflow, spill = self.rec.take()
-        encoded = sorted((_dumps(r), r) for r in rows)
-        made, i = 0, 0
-        while True:
-            lost = self.lost if made == 0 else []
-            first = made == 0
-            head = len(self._envelope([], overflow if first else 0, spill if first else {}, lost, now,
-                                      self.seq + 1)) + 2
-            limit = min(self.max_chunk, room)
-            batch, size = [], head
-            while i < len(encoded) and len(batch) < MAX_CHUNK_ROWS:
-                raw = encoded[i][0]
-                if size + len(raw) + 1 > limit:
+            return
+        rec = self.rec
+        overflow, spill = rec.take_totals()
+        keys = list(rec.table)
+        pos = 0
+        held = []  # taken rows not yet in a chunk: [(raw, row)]
+        made = 0
+        try:
+            while True:
+                first = made == 0
+                lost = self.lost if first else []
+                before, after = self._frame(overflow if first else 0, spill if first else {}, lost, now,
+                                            self.seq + 1)
+                limit = min(self.max_chunk, room)
+                size = len(before) + len(after) + 4
+                n = 0  # rows of ``held`` in this chunk
+                while n < MAX_CHUNK_ROWS:
+                    if n == len(held):
+                        if pos >= len(keys):
+                            break
+                        key = keys[pos]
+                        pos += 1
+                        row = rec.pop(key)
+                        if row is not None:
+                            held.append((_dumps(row), row))
+                        if pos % SEAL_SLICE == 0:
+                            yield  # only with every taken row in ``held``
+                        if row is None:
+                            continue
+                    raw = held[n][0]
+                    if size + len(raw) + 1 > limit:
+                        break
+                    size += len(raw) + 1
+                    n += 1
+                if size > limit or (n == 0 and (held or not first)):
+                    break  # not even one row (or the envelope) fits, or nothing is left: keep the rest live
+                batch = held[:n]
+                body = before + b"[" + b",".join(raw for raw, _ in batch) + b"]" + after
+                if len(body) > room:
                     break
-                batch.append(encoded[i][1])
-                size += len(raw) + 1
-                i += 1
-            if size > limit or (not batch and i < len(encoded)):
-                break  # not even one row (or the envelope) fits: keep the rest live
-            body = self._envelope(batch, overflow if first else 0, spill if first else {}, lost, now, self.seq + 1)
-            if len(body) > room:
-                i -= len(batch)
-                break
-            self.seq += 1
-            if first:
-                self.lost = []
-            self.outbox.append(Chunk(self.seq, body, now, len(batch), sum(r["conns"] for r in batch),
-                                     min([r["first"] for r in batch] or [int(now)]),
-                                     max([r["last"] for r in batch] or [int(now)])))
-            room -= len(body)
-            made += 1
-            if i >= len(encoded):
-                break
-        if i < len(encoded) or not made:
-            self.rec.restore([r for _, r in encoded[i:]], 0 if made else overflow, None if made else spill)
-        if made:
-            self.last_seal = now
-            self.wake.set()
-        return made
+                del held[:n]
+                self.seq += 1
+                if first:
+                    self.lost = []
+                rows = [r for _, r in batch]
+                self.outbox.append(Chunk(self.seq, body, now, len(rows), sum(r["conns"] for r in rows),
+                                         min([r["first"] for r in rows] or [int(now)]),
+                                         max([r["last"] for r in rows] or [int(now)])))
+                room -= len(body)
+                made += 1
+                self._made = made
+                if not held and pos >= len(keys):
+                    break
+        finally:
+            self._made = made
+            if held or not made:
+                rec.restore([r for _, r in held], 0 if made else overflow, None if made else spill)
+            if made:
+                self.last_seal = now
+                self.wake.set()
 
     async def deliver_once(self):
         """Try the oldest chunk. Returns seconds to wait before the next try
@@ -664,7 +736,7 @@ class Reporter:
         """One pass of the run loop; returns how long to wait before the next."""
         now = self.clock()
         if now >= self.next_seal:
-            self.seal()
+            await self.seal_async()
             self.next_seal = self._next_after(now)
         if self.outbox and self.clock() >= self.retry_at:
             delay = await self.deliver_once()

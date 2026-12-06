@@ -325,6 +325,106 @@ class AppAdmission:
         for k in idle:
             del self.apps[k]
 
+def _reply_bytes(status, reason, retry_after=None):
+    body = (reason + "\n").encode()
+    extra = f"Retry-After: {retry_after}\r\n" if retry_after else ""
+    return (f"HTTP/1.1 {status} Denied\r\nContent-Type: text/plain\r\n{extra}"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
+
+
+THROTTLED_REPLY = _reply_bytes(503, "too many new connections", retry_after=1)
+
+
+class ProxyListener:
+    """The proxy's listening socket, accepted here rather than by an asyncio
+    server, so a rate-limit refusal costs one ``accept``, one ``send`` of a
+    fixed reply and a ``close``: no transport, stream, task or read (lead
+    ruling: refuse at the protocol level). Admitted sockets become streams
+    running ``Gateway.proxy_admitted``.
+
+    Duck-types the ``asyncio.Server`` calls ``_close`` makes.
+    """
+
+    ACCEPT_BATCH = 64
+    BACKLOG = 1024
+
+    def __init__(self, gateway, host, port):
+        self.gateway = gateway
+        self.loop = asyncio.get_running_loop()
+        self.sock = socket.create_server((host, port), backlog=self.BACKLOG, reuse_port=False)
+        self.sock.setblocking(False)
+        self.sockets = [self.sock]
+        self.writers = set()
+        self.tasks = set()
+        self.closed = False
+        self.loop.add_reader(self.sock.fileno(), self._accept)
+
+    def _accept(self):
+        for _ in range(self.ACCEPT_BATCH):
+            try:
+                conn, _addr = self.sock.accept()
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError as exc:  # out of descriptors: back off like asyncio does
+                log.warning("proxy accept failed: %s", exc.strerror or exc)
+                self.loop.remove_reader(self.sock.fileno())
+                self.loop.call_later(1.0, self._resume)
+                return
+            try:
+                local = conn.getsockname()[0]
+            except OSError:
+                conn.close()
+                continue
+            if not self.gateway.admit_app(local):
+                try:
+                    conn.setblocking(False)
+                    conn.send(THROTTLED_REPLY)
+                except OSError:
+                    pass
+                conn.close()
+                continue
+            conn.setblocking(False)
+            task = self.loop.create_task(self._serve(conn, local))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+
+    def _resume(self):
+        if not self.closed:
+            self.loop.add_reader(self.sock.fileno(), self._accept)
+
+    async def _serve(self, conn, local):
+        try:
+            reader, writer = await asyncio.open_connection(sock=conn, limit=MAX_HEAD)
+        except OSError:
+            conn.close()
+            self.gateway.apps.release(local)
+            return
+        self.writers.add(writer)
+        try:
+            await self.gateway.proxy_admitted(reader, writer, local)
+        finally:
+            self.writers.discard(writer)
+            writer.close()
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.loop.remove_reader(self.sock.fileno())
+            self.sock.close()
+
+    def close_clients(self):
+        for writer in list(self.writers):
+            writer.close()
+
+    def abort_clients(self):
+        for writer in list(self.writers):
+            writer.transport.abort()
+
+    async def wait_closed(self):
+        if self.tasks:
+            await asyncio.wait(set(self.tasks))
+
+
 class Gateway:
     def __init__(self, broker_target, prefix, egress_ports, control_net=None, rev="", token="",
                  slotmap=None, clock=time.time, report_path=REPORT_PATH, admission=None):
@@ -469,12 +569,24 @@ class Gateway:
 
     # -- proxy ---------------------------------------------------------------
 
+    def admit_app(self, local):
+        """The rate limits; a refusal is one count on the app's `throttled` row (no name)."""
+        if self.apps.admit(local):
+            return True
+        self.rec.event(self.map.lookup(local) or E.unmapped(), "proxy", N.OTHER, N.OTHER, 0, "throttled")
+        return False
+
     async def proxy(self, reader, writer):
+        """The proxy on a stream server (tests); ``serve`` uses ``ProxyListener``."""
         local = (writer.get_extra_info("sockname") or ("",))[0]
-        # Cheap refusals first: no read, no parse, no lookup.
-        if not self.apps.admit(local):
-            await self._reply(writer, 503, "too many new connections", retry_after=1)
+        if not self.admit_app(local):
+            writer.write(THROTTLED_REPLY)
+            writer.close()
             return
+        await self.proxy_admitted(reader, writer, local)
+
+    async def proxy_admitted(self, reader, writer, local):
+        """A connection its app's (and the gateway's) rate limits let in."""
         try:
             if not self._admit():
                 await self._reply(writer, 503, "the gateway is busy")
@@ -578,10 +690,8 @@ class Gateway:
 
     @staticmethod
     async def _reply(writer, status, reason, retry_after=None):
-        body = (reason + "\n").encode()
-        extra = f"Retry-After: {retry_after}\r\n" if retry_after else ""
-        writer.write(f"HTTP/1.1 {status} Denied\r\nContent-Type: text/plain\r\n{extra}"
-                     f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+        writer.write(_reply_bytes(status, reason, retry_after))
+
         try:
             await writer.drain()
         except ConnectionError:
@@ -592,7 +702,7 @@ class Gateway:
 
 async def serve(relay_port, proxy_port, gateway, control_port=3129):
     relay = await asyncio.start_server(gateway.relay, "0.0.0.0", relay_port)
-    proxy = await asyncio.start_server(gateway.proxy, "0.0.0.0", proxy_port, limit=MAX_HEAD)
+    proxy = ProxyListener(gateway, "0.0.0.0", proxy_port)
     control = await asyncio.start_server(gateway.control, "0.0.0.0", control_port, limit=MAX_HEAD)
     log.info("gateway %s: relay :%s -> %s:%s, proxy :%s (ports %s), control :%s (%s), report %s",
              gateway.rev or "dev", relay_port, *gateway.broker, proxy_port, sorted(gateway.egress_ports),

@@ -608,6 +608,94 @@ def test_an_envelope_that_cannot_fit_keeps_everything_live():
     assert rep.seal() == 0 and len(rec.table) == 1 and not rep.outbox
 
 
+def _fill(rec, n, prefix="host"):
+    for i in range(n):
+        flow = rec.flow(IDENT, "connect", f"{prefix}{i}.example.com", 443, "1.2.3.4", sni=N.NONE)
+        flow.add(up=i, down=1)
+
+
+def test_a_spliced_body_is_the_envelope_byte_for_byte():
+    clock, hub = Clock(), Hub()
+    rec, rep = _reporter(hub, clock)
+    _fill(rec, 30)
+    rec.overflow = 2
+    assert rep.seal() == 1
+    (chunk,) = rep.outbox
+    env = json.loads(chunk.body)
+    assert chunk.body == rep._envelope(env["rows"], 2, env["spill"], [], clock(), 1)
+    assert len(env["rows"]) == 30 and env["overflow"] == 2
+
+
+def test_a_seal_lets_the_event_loop_run_between_slices():
+    """Sealing thousands of rows must not stall the relays that share the
+    loop: other tasks run while a full table is encoded."""
+    clock, hub = Clock(), Hub()
+    rec, rep = _reporter(hub, clock)
+    _fill(rec, 4 * E.SEAL_SLICE)
+
+    async def go():
+        ticks = 0
+        done = False
+
+        async def ticker():
+            nonlocal ticks
+            while not done:
+                ticks += 1
+                await asyncio.sleep(0)
+        task = asyncio.create_task(ticker())
+        await asyncio.sleep(0)
+        start = ticks
+        made = await rep.seal_async()
+        done = True
+        await task
+        return made, ticks - start
+    made, ticks = run(go())
+    assert made >= 1 and ticks >= 4
+    assert sum(len(json.loads(c.body)["rows"]) for c in rep.outbox) == 4 * E.SEAL_SLICE and not rec.table
+
+
+def test_a_seal_cancelled_midway_loses_nothing():
+    clock, hub = Clock(), Hub()
+    rec, rep = _reporter(hub, clock, max_chunk=4096)
+    _fill(rec, 3 * E.SEAL_SLICE)
+    want = sum(r["conns"] for r in rec.table.values())
+
+    async def go():
+        task = asyncio.create_task(rep.seal_async())
+        for _ in range(2):
+            await asyncio.sleep(0)
+        # Recording goes on while the seal is suspended.
+        rec.event(IDENT, "connect", "late.example.com", 443, N.NONE, "unresolved")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    run(go())
+    sealed = sum(r["conns"] for c in rep.outbox for r in json.loads(c.body)["rows"])
+    assert rep.outbox and rec.table, "the seal should have been cut off partway"
+    assert sealed + sum(r["conns"] for r in rec.table.values()) == want + 1
+    assert [c.seq for c in rep.outbox] == list(range(1, len(rep.outbox) + 1))
+
+
+def test_a_full_outbox_costs_one_row_not_the_table():
+    """With almost no room the seal takes one row and puts it back; the rest
+    of the table is never touched (a full outbox during an outage used to
+    encode and restore every row, every minute)."""
+    clock, hub = Clock(), Hub()
+    rec, rep = _reporter(hub, clock, outbox_bytes=1500)
+    rec.event(IDENT, "connect", "example.com", 443, N.NONE, "unresolved")
+    assert rep.seal() == 1
+    rep.outbox_cap = rep.pending_bytes() + 400
+    _fill(rec, 500)
+    popped = []
+    real = rec.pop
+
+    def counting(key):
+        popped.append(key)
+        return real(key)
+    rec.pop = counting
+    assert rep.seal() == 0 and len(popped) == 1 and len(rec.table) == 500
+
+
 def test_sustained_backpressure_conserves_every_count():
     """The hub is down for hours with a small outbox: the outbox stays under
     its cap, the live table under its key cap, and when the hub comes back
