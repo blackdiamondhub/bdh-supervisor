@@ -986,27 +986,54 @@ class Manager:
         # so a call the hub has given up on is never sent late (DockerDriver.forward checks it again
         # just before connecting and before sending).
         deadline = time.monotonic() + timeout
-        async with self.lock(app_id):
-            rec = self.get(app_id)
-            want = _digest(image)
-            if not want or _digest(rec.get("image")) != want or rec.get("upgrade") \
-                    or not rec.get("installed_version") or rec.get("start_pending"):
-                raise RequestError(409, "image_mismatch", f"{app_id} doesn't run the build asked for")
-            state = await asyncio.to_thread(self.driver.state, app_id)
-            if not state.running:
-                raise RequestError(409, "not_running", f"{app_id} isn't running")
-            if not rec.get("image_id") or state.image_id != rec["image_id"]:
-                raise RequestError(409, "image_mismatch", f"{app_id}'s container isn't the build asked for")
-            if time.monotonic() >= deadline:
-                raise DriverError(f"{app_id}: no answer within {timeout:g} s (nothing sent)")
-            rec["last_activity"] = self.clock()
-            status, content_type, data = await _uncancellable(asyncio.to_thread(
-                self.driver.forward, self.plan(rec), method, path, headers, body, timeout, deadline), self)
-            # The identity of the container that answered, checked above under the lock it is still held
-            # by: its build and the fingerprint of the token it runs. The hub commits the answer only if
-            # both are the ones it approved.
-            return {"status": status, "content_type": content_type, "body": data, "image": rec["image"],
-                    "token_fp": state.token_fp}
+
+        def budget(what):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise DriverError(f"{app_id}: no answer within {timeout:g} s ({what}; nothing sent)")
+            return left
+
+        # Nothing dispatch waits on outlives the budget: not the app's lock (a container change holding it),
+        # nor Docker's answer about the container (asked under the lock, so a stalled inspect would keep
+        # stop, update and uninstall out). Past the deadline the lock is let go and nothing is sent; a
+        # stalled inspect's thread finishes on its own and its answer is dropped.
+        lock = self.lock(app_id)
+        try:
+            await asyncio.wait_for(lock.acquire(), budget("waiting for the app's lock"))
+        except TimeoutError:
+            raise DriverError(f"{app_id}: no answer within {timeout:g} s (the app is busy; nothing sent)") from None
+        try:
+            return await self._dispatch_locked(app_id, image, method, path, headers, body, timeout, deadline,
+                                               budget)
+        finally:
+            lock.release()
+
+    async def _dispatch_locked(self, app_id, image, method, path, headers, body, timeout, deadline, budget):
+        """:meth:`dispatch` with the app's lock held: the checks and the call, all within ``deadline``."""
+        rec = self.get(app_id)
+        want = _digest(image)
+        if not want or _digest(rec.get("image")) != want or rec.get("upgrade") \
+                or not rec.get("installed_version") or rec.get("start_pending"):
+            raise RequestError(409, "image_mismatch", f"{app_id} doesn't run the build asked for")
+        try:
+            state = await asyncio.wait_for(asyncio.to_thread(self.driver.state, app_id),
+                                           budget("before asking Docker"))
+        except TimeoutError:
+            raise DriverError(f"{app_id}: Docker didn't answer within {timeout:g} s (nothing sent)") from None
+        if not state.running:
+            raise RequestError(409, "not_running", f"{app_id} isn't running")
+        if not rec.get("image_id") or state.image_id != rec["image_id"]:
+            raise RequestError(409, "image_mismatch", f"{app_id}'s container isn't the build asked for")
+        if time.monotonic() >= deadline:
+            raise DriverError(f"{app_id}: no answer within {timeout:g} s (nothing sent)")
+        rec["last_activity"] = self.clock()
+        status, content_type, data = await _uncancellable(asyncio.to_thread(
+            self.driver.forward, self.plan(rec), method, path, headers, body, timeout, deadline), self)
+        # The identity of the container that answered, checked above under the lock it is still held
+        # by: its build and the fingerprint of the token it runs. The hub commits the answer only if
+        # both are the ones it approved.
+        return {"status": status, "content_type": content_type, "body": data, "image": rec["image"],
+                "token_fp": state.token_fp}
 
     def _record_failure(self, rec, reason):
         rec["failures"] = rec.get("failures", 0) + 1

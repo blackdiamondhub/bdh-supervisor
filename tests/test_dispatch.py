@@ -458,3 +458,71 @@ async def test_a_slow_drip_releases_the_apps_lock_by_the_deadline(manager, drive
     assert time.monotonic() - start < 2.5
     assert not manager.lock("hello").locked()
     assert _Drip.closed.wait(3)
+
+
+class _StalledInspect:
+    """``driver.state`` whose first call (dispatch's, under the app's lock) hangs until released."""
+
+    def __init__(self, driver):
+        self.real, self.armed = driver.state, True
+        self.entered, self.go, self.done = threading.Event(), threading.Event(), threading.Event()
+
+    def __call__(self, app_id, plan=None):
+        if self.armed:
+            self.armed = False
+            self.entered.set()
+            self.go.wait(10)
+            out = self.real(app_id, plan)
+            self.done.set()
+            return out
+        return self.real(app_id, plan)
+
+
+@pytest.mark.parametrize("change", ["stop", "update", "uninstall"])
+async def test_a_stalled_inspect_lets_container_changes_through_by_the_deadline(
+        manager, driver, catalog, clock, change):
+    """Docker's answer about the container is asked under the app's lock: a stalled inspect is bounded
+    by the call's budget, so stop, update and uninstall get the lock once the deadline passes, and
+    the call sends nothing, then or when the inspect finally answers."""
+    await rebuilt(manager, catalog)
+    stalled = _StalledInspect(driver)
+    driver.state = stalled
+    start = time.monotonic()
+    with pytest.raises(DriverError, match="nothing sent"):
+        await manager.dispatch("hello", OLD, "POST", "/x", SIGNED, b"", 1)
+    assert stalled.entered.is_set() and not stalled.done.is_set()  # still stalled
+    assert time.monotonic() - start < 1.5
+    assert not manager.lock("hello").locked()
+    if change == "stop":
+        await asyncio.wait_for(manager.stop("hello"), 5)
+        assert not driver.containers["hello"]["running"]
+    elif change == "update":
+        await asyncio.wait_for(night(manager, clock), 5)
+        assert manager.apps["hello"]["image"] == NEW
+    else:
+        await asyncio.wait_for(manager.delete("hello"), 5)
+        assert "hello" not in manager.apps
+    stalled.go.set()
+    assert await asyncio.to_thread(stalled.done.wait, 5)
+    await asyncio.sleep(0.1)
+    assert forwards(driver) == []
+
+
+async def test_negative_control_an_unbounded_inspect_holds_the_lock(manager, driver, catalog, monkeypatch):
+    """Without the bound (the inspect waited for in full), the lock stays held past the deadline."""
+    await rebuilt(manager, catalog)
+    stalled = _StalledInspect(driver)
+    driver.state = stalled
+    real_wait_for = asyncio.wait_for
+
+    async def unbounded(aw, timeout):
+        return await real_wait_for(aw, None)
+
+    monkeypatch.setattr("bdh_supervisor.manager.asyncio.wait_for", unbounded)
+    call_task = asyncio.create_task(manager.dispatch("hello", OLD, "POST", "/x", SIGNED, b"", 1))
+    await asyncio.sleep(1.5)  # past the deadline
+    assert manager.lock("hello").locked() and not call_task.done()
+    stalled.go.set()
+    with pytest.raises(DriverError, match="nothing sent"):
+        await call_task
+    assert forwards(driver) == []
