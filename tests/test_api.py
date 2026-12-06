@@ -235,7 +235,7 @@ def test_a_ported_registry_pin_reaches_the_manager(client):
 
 
 def test_healthz_says_builds_are_paired(client):
-    assert client.get("/healthz").json()["paired_builds"] == 2
+    assert client.get("/healthz").json()["paired_builds"] == 3
 
 
 def test_a_settings_write_may_name_its_build(client):

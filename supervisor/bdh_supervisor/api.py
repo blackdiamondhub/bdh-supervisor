@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, field_validator
 from . import attest
 from .catalog import Catalog
 from .driver import DriverError
-from .manager import ConflictError, DataError, Manager, NotFoundError, RequestError, StateUnknown
+from .manager import OP_RE, ConflictError, DataError, Manager, NotFoundError, RequestError, StateUnknown
 from .models import HOLD_KEY_RE, MAX_REASON, MAX_SLOT, NETWORKS, TOKEN_RE, valid_app_id, valid_version
 
 TZ_RE = re.compile(r"^[A-Za-z0-9_+\-/]{1,64}$")
@@ -58,6 +58,8 @@ class InstallRequest(BaseModel):
         None, description="The hub drives this app's builds (an appliance connector): the nightly pass "
                           "only reports a new build, and every build change must name expect_image. "
                           "None keeps the stored value.")
+    op: str | None = Field(None, pattern=r"^[A-Za-z0-9_-]{8,64}$",
+                           description="The hub's operation id (hub M2): its outcome is kept, GET /ops/{op}.")
 
     @field_validator("version")
     @classmethod
@@ -164,6 +166,8 @@ class RollbackRequest(BaseModel):
     expect_image: str = Field(max_length=512, pattern=IMAGE_PIN)
     token: str
     generation: int | None = Field(None, ge=1, le=2 ** 31 - 1)
+    op: str | None = Field(None, pattern=r"^[A-Za-z0-9_-]{8,64}$",
+                           description="The hub's operation id (hub M2): its outcome is kept, GET /ops/{op}.")
 
     @field_validator("token")
     @classmethod
@@ -256,8 +260,26 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
                 "dispatch": 1,
                 # Capability flag (hub M2): 1 = expect_image/generation on install and rollback, hub_builds;
                 # 2 = also on settings (a token write names its build), and a connector refuses any
-                # image or token write that doesn't name its build and generation.
-                "paired_builds": 2}
+                # image or token write that doesn't name its build and generation;
+                # 3 = a connector's container starts only with the token paired with its build, a
+                # version change waits for a pending stage (409 stage_pending), and every write
+                # carries an operation id whose outcome GET /ops/{op} tells (POST .../dead gives one up).
+                "paired_builds": 3}
+
+    @app.get("/ops/{op}")
+    async def op_status(op: str):
+        """What became of a hub operation: applied, refused, unknown, pending, dead or not_seen."""
+        if not OP_RE.match(op):
+            raise HTTPException(422, "bad op")
+        return manager.op_status(op)
+
+    @app.post("/ops/{op}/dead")
+    async def op_dead(op: str):
+        """Give up an operation the supervisor never saw: a late arrival of it is refused (op_dead).
+        One it did see keeps its outcome, which is returned."""
+        if not OP_RE.match(op):
+            raise HTTPException(422, "bad op")
+        return manager.op_dead(op)
 
     @app.get("/gateway")
     async def gateway():
@@ -361,7 +383,7 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
     async def rollback(body: RollbackRequest | None = None, app_id: str = Depends(app_id_param)):
         if body is None:
             return await manager.rollback(app_id)
-        return await manager.rollback(app_id, body.expect_image, body.generation, body.token)
+        return await manager.rollback(app_id, body.expect_image, body.generation, body.token, body.op)
 
     @app.post("/catalog/refresh")
     async def refresh():

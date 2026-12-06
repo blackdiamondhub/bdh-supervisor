@@ -291,6 +291,16 @@ async def test_an_unsynced_connector_is_hub_driven_from_first_load(cfg, driver, 
     manager = Manager(cfg, driver, catalog, verifier, clock=clock)
     rec = manager.apps["hello"]
     assert rec["hub_builds"] is True
+    # Its build was never paired with its token by the hub: THE start gate refuses it until the hub
+    # re-pairs it (a running container keeps running; nothing is created).
+    starts = len(driver.started())
+    with pytest.raises(RequestError) as err:
+        await manager.start("hello", wait=False)
+    assert err.value.kind == "image_mismatch" and len(driver.started()) == starts
+    assert manager.view(rec)["paired"] is False
+    await manager.put("hello", request(mode="settings", generation=5, expect_image=OLD))
+    assert manager.view(rec)["paired"] is True
+    await settle(manager)
     await manager.start("hello", wait=False)
     catalog.builds["hello"] = "rebuilt"
     starts = len(driver.started())
@@ -537,3 +547,234 @@ async def test_a_settled_read_of_an_app_that_stays_busy_is_unknown(manager, driv
         lock.release()
     assert (await manager.status("hello", settled=True))["settled"] is True
     assert "settled" not in await manager.status("hello")
+
+
+# -- round 25, item 1: ONE start gate, on the build's own manifest ----------------------------------
+
+def _no_early_refusal(monkeypatch):
+    """Take away the early (availability-only) refusals in _upgrade, so what's left is THE gate."""
+    monkeypatch.setattr(Manager, "_refuse_unpaired", lambda self, rec, ref, up: None)
+
+
+def _connector_started(driver):
+    return [p for p in driver.started() if p.app_id == "hello"]
+
+
+async def test_the_gate_stops_an_install_only_the_manifest_reveals(manager, driver, catalog, monkeypatch):
+    _no_early_refusal(monkeypatch)
+    driver.manifest_for("hello", lifecycle="always", **CONNECTOR)
+    await manager.put("hello", request())  # no pin, no hub_builds, the catalog says nothing
+    await settle(manager)
+    rec = manager.apps["hello"]
+    assert rec["image"] and _connector_started(driver) == []
+    assert rec.get("unpaired") is True and "isn't the build its token was paired" in rec["error"]
+
+
+async def test_the_gate_stops_an_upgrade_only_the_manifest_reveals(manager, driver, catalog, monkeypatch):
+    rec = await installed(manager)
+    await manager.start("hello", wait=False)
+    starts = len(_connector_started(driver))
+    _no_early_refusal(monkeypatch)
+    driver.manifest_for("hello", lifecycle="always", **CONNECTOR)  # 2.0.0 turns out to be a connector
+    await manager.put("hello", request(version="2.0.0"))
+    await settle(manager)
+    assert rec["image"] == V2 and len(_connector_started(driver)) == starts
+
+
+async def test_the_gate_stops_a_rebuild_only_the_manifest_reveals(manager, driver, catalog, clock, monkeypatch):
+    rec = await rebuilt(manager, catalog)
+    starts = len(_connector_started(driver))
+    _no_early_refusal(monkeypatch)
+    driver.manifest_for("hello", lifecycle="always", **CONNECTOR)
+    await night(manager, clock)
+    assert rec["image"] == NEW and len(_connector_started(driver)) == starts
+
+
+async def test_the_gate_stops_a_rollback_to_a_build_only_its_manifest_reveals(manager, driver, catalog):
+    """The current build isn't a connector, the previous one is (its own manifest says so). A rollback
+    without the hub's pairing is refused up front; one that gets past that check (here: called below
+    it) still never starts the previous build."""
+    rec = await rolled_forward(manager, catalog)
+    rec["previous"]["manifest"] = {**rec["previous"]["manifest"], **CONNECTOR, "lifecycle": "always"}
+    with pytest.raises(RequestError) as err:
+        await manager.rollback("hello")
+    assert (err.value.status, err.value.kind) == (400, "expect_image_required") and rec["image"] == NEW
+    starts = len(_connector_started(driver))
+    async with manager.lock("hello"):
+        restart = await manager._roll_back(rec, rec["previous"])
+    assert restart and rec["image"] == OLD
+    with pytest.raises(RequestError) as err:
+        await manager.start("hello", wait=False)
+    assert err.value.kind == "image_mismatch" and len(_connector_started(driver)) == starts
+
+
+async def test_negative_control_without_the_gate_an_unpaired_connector_starts(manager, driver, catalog, monkeypatch):
+    _no_early_refusal(monkeypatch)
+    monkeypatch.setattr(Manager, "_check_start", lambda self, rec, plan: None)
+    driver.manifest_for("hello", lifecycle="always", **CONNECTOR)
+    await manager.put("hello", request())
+    await settle(manager)
+    assert _connector_started(driver)  # the connector ran a token the hub never paired with it
+
+
+@pytest.mark.parametrize("drift", ["token", "generation", "image"])
+async def test_the_gate_wants_the_whole_pair_current(manager, driver, catalog, drift):
+    rec = await installed(manager, hub_builds=True, generation=5, expect_image=OLD)
+    await manager.start("hello", wait=False)
+    starts = len(_connector_started(driver))
+    if drift == "token":
+        rec["token"] = NEW_TOKEN
+    elif drift == "generation":
+        rec["generation"] = 6
+    else:
+        rec["pair"]["image"] = NEW
+    with pytest.raises(RequestError) as err:
+        await manager.start("hello", wait=False)
+    assert err.value.kind == "image_mismatch" and len(_connector_started(driver)) == starts
+
+
+async def test_a_refused_start_leaves_a_running_container_alone(manager, driver, catalog):
+    """The gate runs before anything is stopped or recreated: the reconcile loop's recreate of an
+    outdated container that isn't paired leaves the one that runs."""
+    rec = await installed(manager, hub_builds=True, generation=5, expect_image=OLD)
+    await manager.start("hello", wait=False)
+    assert driver.containers["hello"]["running"]
+    rec["pair"] = None
+    calls = len(driver.calls)
+    with pytest.raises(RequestError):
+        await manager.start("hello", wait=False)
+    assert driver.containers["hello"]["running"] and not [c for c in driver.calls[calls:] if c[0] != "state"]
+
+
+async def test_the_hubs_re_pairing_starts_a_refused_connector(manager, driver, catalog):
+    rec = await installed(manager, hub_builds=True, generation=5, expect_image=OLD)
+    rec["pair"] = None
+    with pytest.raises(RequestError):
+        await manager.start("hello", wait=False)
+    starts = len(_connector_started(driver))
+    await manager.put("hello", request(mode="settings", generation=5, expect_image=OLD))
+    await settle(manager)
+    assert len(_connector_started(driver)) == starts + 1 and "unpaired" not in rec
+
+
+# -- round 25, item 2: no stage replacement while one is pending ------------------------------------
+
+async def test_a_version_change_while_a_stage_is_pending_is_refused(manager, driver, catalog):
+    """B is staged (its sync hasn't taken the app's lock yet, or the supervisor restarted before
+    resuming it); the hub asks for C: refused, B's stage and token untouched."""
+    old_token = request()["token"]
+    rec = await installed(manager, hub_builds=True, generation=5, expect_image=OLD)
+    driver.pull_error = "registry down"  # B will fail: A must be left with A's own token
+    await manager.put("hello", request(version="2.0.0", token=NEW_TOKEN, generation=6, expect_image=V2))
+    assert rec["upgrade"]["image"] == V2
+    before = snapshot(rec)
+    v3 = image_for("hello", "3.0.0")
+    with pytest.raises(RequestError) as err:
+        await manager.put("hello", request(version="3.0.0", token="ef" * 32, generation=7, expect_image=v3))
+    assert (err.value.status, err.value.kind) == (409, "stage_pending")
+    assert snapshot(rec) == before  # B's stage, B's token: untouched
+    # The same request again (a retry of B) is not a replacement.
+    await manager.put("hello", request(version="2.0.0", token=NEW_TOKEN, generation=6, expect_image=V2))
+    await settle(manager)
+    assert (rec["image"], rec["token"], rec["generation"]) == (OLD, old_token, 5)  # A with A's token
+    assert manager.view(rec)["paired"] is True
+
+
+async def test_negative_control_a_replaced_stage_leaves_a_with_bs_token(manager, driver, catalog, monkeypatch):
+    monkeypatch.setattr(Manager, "_check_stage", lambda *a, **k: None)
+    rec = await installed(manager, hub_builds=True, generation=5, expect_image=OLD)
+    driver.pull_error = "registry down"
+    await manager.put("hello", request(version="2.0.0", token=NEW_TOKEN, generation=6, expect_image=V2))
+    v3 = image_for("hello", "3.0.0")
+    await manager.put("hello", request(version="3.0.0", token="ef" * 32, generation=7, expect_image=v3))
+    await settle(manager)
+    assert rec["image"] == OLD and rec["token"] == NEW_TOKEN  # A left with B's token
+
+
+# -- round 25, item 3: hub operation ids -----------------------------------------------------------
+
+OP = "op-0123456789abcdef"
+
+
+async def test_an_ops_outcome_is_kept_and_a_replay_is_refused(manager, driver, catalog):
+    await manager.put("hello", request(hub_builds=True, generation=5, expect_image=OLD, op=OP))
+    await settle(manager)
+    assert manager.op_status(OP) == {"op": OP, "app": "hello", "outcome": "applied"}
+    with pytest.raises(RequestError) as err:
+        await manager.put("hello", request(hub_builds=True, generation=5, expect_image=OLD, op=OP))
+    assert (err.value.status, err.value.kind) == (409, "op_replayed")
+    bad = "op-refused-000001"
+    with pytest.raises(RequestError):
+        await manager.put("hello", request(token=NEW_TOKEN, generation=6, expect_image=NEW, op=bad))
+    assert manager.op_status(bad)["outcome"] == "refused"
+    await settle(manager)
+
+
+async def test_a_get_that_overtakes_the_post_then_a_late_post_is_refused(manager, driver, catalog):
+    """The hub's request is delayed in flight; its GET arrives first: not_seen. The hub gives it up
+    (dead); the request arriving late changes nothing."""
+    rec = await installed(manager, hub_builds=True, generation=5, expect_image=OLD)
+    before = snapshot(rec)
+    op = "op-late-0000000001"
+    assert manager.op_status(op)["outcome"] == "not_seen"
+    assert manager.op_dead(op)["outcome"] == "dead"
+    with pytest.raises(RequestError) as err:
+        await manager.put("hello", request(mode="settings", token=NEW_TOKEN, generation=6, expect_image=OLD,
+                                           op=op))
+    assert (err.value.status, err.value.kind) == (409, "op_dead")
+    assert snapshot(rec) == before
+    assert manager.op_status(op)["outcome"] == "dead"
+
+
+async def test_negative_control_without_ops_a_late_post_lands_after_the_undo(manager, driver, catalog):
+    rec = await installed(manager, hub_builds=True, generation=5, expect_image=OLD)
+    await manager.put("hello", request(mode="settings", token=NEW_TOKEN, generation=6, expect_image=OLD))
+    assert rec["token"] == NEW_TOKEN  # what a hub that already undid its mint would never learn
+
+
+async def test_an_op_in_flight_is_pending_and_dead_cannot_overtake_it(manager, driver, catalog):
+    rec = await installed(manager, hub_builds=True, generation=5, expect_image=OLD)
+    op = "op-inflight-000001"
+    lock = manager.lock("hello")
+    await lock.acquire()
+    task = asyncio.create_task(manager.put(
+        "hello", request(mode="settings", token=NEW_TOKEN, generation=6, expect_image=OLD, op=op)))
+    await asyncio.sleep(0.05)
+    assert manager.op_status(op)["outcome"] == "pending"
+    assert manager.op_dead(op)["outcome"] == "pending"  # seen: never marked dead
+    lock.release()
+    await task
+    assert manager.op_status(op)["outcome"] == "applied" and rec["token"] == NEW_TOKEN
+
+
+async def test_a_rollbacks_op_outcome(manager, driver, catalog):
+    old_token = request()["token"]
+    await rolled_forward(manager, catalog, hub_builds=True)
+    refused, applied = "op-rb-refused-01", "op-rb-applied-01"
+    with pytest.raises(RequestError):
+        await manager.rollback("hello", NEW, 5, old_token, refused)
+    assert manager.op_status(refused)["outcome"] == "refused"
+    await manager.rollback("hello", OLD, 5, old_token, applied)
+    assert manager.op_status(applied)["outcome"] == "applied"
+    await settle(manager)
+
+
+async def test_ops_survive_a_restart_and_a_pending_one_becomes_unknown(cfg, driver, catalog, verifier, clock):
+    first = Manager(cfg, driver, catalog, verifier, clock=clock)
+    await installed(first, hub_builds=True, generation=5, expect_image=OLD, op=OP)
+    first.ops["op-cutoff-000001"] = {"app": "hello", "outcome": "pending", "at": clock()}
+    first.op_dead("op-dead-00000001")
+    first.save()
+    again = Manager(cfg, driver, catalog, verifier, clock=clock)
+    assert again.op_status(OP)["outcome"] == "applied"
+    assert again.op_status("op-cutoff-000001")["outcome"] == "unknown"
+    assert again.op_status("op-dead-00000001")["outcome"] == "dead"
+    clock.advance(48 * 3600 + 1)
+    again.op_dead("op-other-0000001")  # prunes
+    assert again.op_status(OP)["outcome"] == "not_seen"
+
+
+async def test_a_bad_op_id_is_refused(manager):
+    with pytest.raises(RequestError) as err:
+        await manager.put("hello", request(op="x"))
+    assert err.value.kind == "bad_op" and "hello" not in manager.apps

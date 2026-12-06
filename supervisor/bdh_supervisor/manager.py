@@ -18,7 +18,7 @@ from pathlib import Path
 from . import templates as T
 from .attest import AttestationError, NoVerification
 from .catalog import CatalogError, same_image
-from .driver import DriverError
+from .driver import DriverError, token_fingerprint
 from .models import (
     MAX_HOLD_S,
     MAX_HOLDS,
@@ -63,6 +63,10 @@ SETTLE_TIMEOUT = 20.0
 CATALOG_FRESH_S = 60
 # The longest a forwarded hub → app call (Manager.dispatch) may hold an app's lock.
 DISPATCH_MAX_TIMEOUT = 30.0
+# Hub operation ids (hub M2): the outcome of every image- or token-changing request the hub sends is kept
+# at least this long, so the hub can ask what became of one whose reply it lost (GET /ops/<id>).
+OP_KEEP_S = 48 * 3600
+OP_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 
 def _digest(image):
@@ -214,6 +218,7 @@ class Manager:
         self.clock = clock
         self.path = Path(cfg.state_dir) / "apps.json"
         self.apps, self.data = self._load()
+        self.ops = self._load_ops()
         # Activity isn't persisted, so give each app a full idle window after a
         # restart instead of stopping every on-demand app on the first pass.
         for rec in self.apps.values():
@@ -290,21 +295,144 @@ class Manager:
             # Records from before #505 have none of these; old code keeps them as-is.
             for key, default in REBUILD_DEFAULTS.items():
                 rec.setdefault(key, default)
+            if isinstance(rec.get("upgrade"), dict):
+                # A stage's own "paired" mark is never trusted (hub M2): only the record's pair, checked
+                # where a container is started, says which build the token belongs to.
+                rec["upgrade"].pop("paired", None)
             if not rec.get("hub_builds") and reports_appliances(rec.get("manifest")):
                 # First contact after this supervisor is deployed: a connector the hub hasn't flagged
                 # yet (its periodic sync hasn't run) is hub-driven from now on, never swapped by us.
                 rec["hub_builds"] = True
         return apps, claims
 
+    def _load_ops(self):
+        """The hub operations recorded (hub M2). One still ``pending`` was cut off by a restart: its
+        outcome is ``unknown`` (it may or may not have taken effect)."""
+        try:
+            data = json.loads(self.path.read_text())
+        except (FileNotFoundError, ValueError):
+            return {}
+        ops = data.get("ops") if isinstance(data, dict) else None
+        if not isinstance(ops, dict):
+            return {}
+        out = {}
+        for op, entry in ops.items():
+            if isinstance(entry, dict) and OP_RE.match(str(op)):
+                if entry.get("outcome") == "pending":
+                    entry["outcome"] = "unknown"
+                out[op] = entry
+        return out
+
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as fh:
-            json.dump({"apps": self.apps, "data": self.data}, fh, indent=1, sort_keys=True)
+            state = {"apps": self.apps, "data": self.data}
+            if getattr(self, "ops", None):
+                state["ops"] = self.ops  # only once the hub sent one: the file stays as before otherwise
+            json.dump(state, fh, indent=1, sort_keys=True)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, self.path)
+
+    # -- hub operations (hub M2) -------------------------------------------
+    # Every image- or token-changing request from the hub (install, update, rebuild, settings, rollback)
+    # carries an operation id. Its outcome is kept (at least OP_KEEP_S), so a hub that lost the reply
+    # asks what became of it instead of guessing: ``applied`` (it took effect), ``refused`` (nothing
+    # changed), ``unknown`` (cut off: may or may not have), ``pending`` (still running), ``not_seen``.
+    # The hub may mark an op it never saw ``dead``; a request with that op arriving late is refused, so
+    # "not seen, now dead" is as final as "refused".
+
+    def _prune_ops(self):
+        cutoff = self.clock() - OP_KEEP_S
+        for op in [o for o, e in self.ops.items() if e.get("at", 0) < cutoff]:
+            del self.ops[op]
+
+    def _op_begin(self, op, app_id):
+        """Claim ``op`` for a request (synchronously: nothing awaits between the check and the claim).
+        Refused (409) if it is dead or was seen before: a request is applied at most once."""
+        if not op:
+            return
+        if not OP_RE.match(str(op)):
+            raise RequestError(400, "bad_op", "op must be 8-64 letters, digits, '-' or '_'")
+        self._prune_ops()
+        entry = self.ops.get(op)
+        if entry is not None:
+            if entry.get("outcome") == "dead":
+                raise RequestError(409, "op_dead", f"operation {op} was given up by the hub; nothing changed")
+            raise RequestError(409, "op_replayed", f"operation {op} was received before "
+                                                   f"({entry.get('outcome')}); nothing changed")
+        self.ops[op] = {"app": app_id, "outcome": "pending", "at": self.clock()}
+        self.save()
+
+    def _op_end(self, op, outcome):
+        entry = self.ops.get(op) if op else None
+        if entry is not None and entry.get("outcome") == "pending":
+            entry.update(outcome=outcome, done_at=self.clock())
+            self.save()
+
+    async def _as_op(self, op, app_id, call):
+        """Run ``call()`` as hub operation ``op``, recording its outcome."""
+        self._op_begin(op, app_id)
+        try:
+            out = await call()
+        except (RequestError, ConflictError, NotFoundError):
+            self._op_end(op, "refused")  # checked before anything changed
+            raise
+        except BaseException:
+            self._op_end(op, "unknown")
+            raise
+        self._op_end(op, "applied")
+        return out
+
+    def op_status(self, op):
+        entry = self.ops.get(op)
+        if entry is None:
+            return {"op": op, "app": None, "outcome": "not_seen"}
+        return {"op": op, "app": entry.get("app"), "outcome": entry.get("outcome")}
+
+    def op_dead(self, op):
+        """Mark ``op`` dead if it was never seen (a late arrival is then refused); else its outcome."""
+        if not OP_RE.match(str(op)):
+            raise RequestError(400, "bad_op", "op must be 8-64 letters, digits, '-' or '_'")
+        if op not in self.ops:
+            self._prune_ops()
+            self.ops[op] = {"app": None, "outcome": "dead", "at": self.clock()}
+            self.save()
+        return self.op_status(op)
+
+    # -- the build/token pair (hub M2) ---------------------------------------
+
+    @staticmethod
+    def _pair(rec, image, generation, token):
+        """Record that the hub named ``image`` as the build its ``token`` (``generation``) is for."""
+        rec["pair"] = {"image": image, "generation": generation, "token_fp": token_fingerprint(token)}
+
+    def _paired(self, rec, image):
+        """True when ``image`` is the build the hub paired ``rec``'s current token and generation with."""
+        pair = rec.get("pair") or {}
+        return bool(image and rec.get("token") and rec.get("generation") is not None and pair.get("image")
+                    and same_image(pair["image"], image, self.cfg.accepted_prefixes)
+                    and pair.get("generation") == rec.get("generation")
+                    and pair.get("token_fp") == token_fingerprint(rec.get("token")))
+
+    def _target(self, rec):
+        """The build ``rec`` will run: the staged one, else the installed one."""
+        up = rec.get("upgrade")
+        return up["image"] if up and up.get("image") else rec.get("image")
+
+    @staticmethod
+    def _named(rec, version):
+        """The build a same-version request for ``version`` is about: that version's staged build (a
+        rebuild), else the installed one."""
+        up = rec.get("upgrade")
+        return up["image"] if up and up.get("version") == version and up.get("image") else rec.get("image")
+
+    @staticmethod
+    def _before(rec):
+        """What a staged build's failure puts back: the running build's token, generation and pair."""
+        return {"token": rec.get("token"), "generation": rec.get("generation"), "pair": rec.get("pair")}
 
     def lock(self, app_id):
         return self.locks.setdefault(app_id, asyncio.Lock())
@@ -369,6 +497,9 @@ class Manager:
         out["previous_image"] = (rec.get("previous") or {}).get("image")
         out["rollback_available"] = bool((rec.get("previous") or {}).get("snapshot"))
         out["upgrade_stage"] = (rec.get("upgrade") or {}).get("stage")
+        # Hub M2: whether the build that will run is the one the current token was paired with (the hub
+        # re-pairs a connector that isn't: its container can't start otherwise).
+        out["paired"] = self._paired(rec, self._target(rec))
         if state is not None:
             out["running"] = state.running
             out["container_status"] = state.status
@@ -387,7 +518,12 @@ class Manager:
           is ignored, so the rollback pin and the live version stay.
         * ``rebuild``: an admin's update of the live version to the catalog's
           current build; staged and saved before this returns.
+
+        ``req["op"]`` (hub M2): the hub's operation id; its outcome is kept (:meth:`op_status`).
         """
+        return await self._as_op(req.get("op"), app_id, lambda: self._put(app_id, req))
+
+    async def _put(self, app_id, req):
         for other_id, other in self.apps.items():
             if other_id != app_id and other["slot"] == req["slot"]:
                 raise ConflictError(f"slot {req['slot']} is used by {other_id}")
@@ -407,6 +543,8 @@ class Manager:
                        **REBUILD_DEFAULTS}
             version_changed = rec.get("installed_version") != req["version"]
             pinned = bool(req.get("expect_image")) and req.get("generation") is not None
+            if not fresh and version_changed:
+                self._check_stage(app_id, rec, req, pinned)
             if not pinned and (fresh or version_changed) \
                     and (hub_driven(rec) or req.get("hub_builds")
                          or await self._catalog_says_connector(app_id, req["version"])):
@@ -421,7 +559,7 @@ class Manager:
             # The build the hub minted the request's token for (hub M2): resolved and compared before
             # anything is recorded, created or started; a mismatch changes nothing (409 image_mismatch).
             ref = await self._expected(app_id, rec, req, version_changed) if req.get("expect_image") else None
-            before = (rec.get("token"), rec.get("generation"))
+            before = self._before(rec)
             changed_runtime = self._apply_settings(rec, req) and not fresh
             rec["version"] = req["version"]
             if version_changed:
@@ -439,6 +577,11 @@ class Manager:
                 # Exactly the build checked: staged now, under the lock, so the sync installs it and
                 # never resolves the catalog again, and nothing starts the old build meanwhile.
                 self._stage_install(rec, ref, before)
+            if pinned:
+                # The token and generation just recorded are for this build (checked above): the staged
+                # one, or the one that runs. Only this pair lets a connector's container start.
+                self._pair(rec, ref.image if ref is not None else self._named(rec, req["version"]),
+                           req["generation"], req["token"])
             self.save()
         self._spawn(self._sync(app_id, restart=changed_runtime))
         return self.view(rec)
@@ -449,9 +592,8 @@ class Manager:
         itself). Raises :class:`RequestError` (``image_mismatch``, ``catalog_unavailable``) before the
         request changes anything."""
         want, prefixes = req["expect_image"], self.cfg.accepted_prefixes
-        up = rec.get("upgrade")
         if not version_changed and rec.get("image"):
-            running = up["image"] if up and up.get("version") == req["version"] else rec["image"]
+            running = self._named(rec, req["version"])
             if not same_image(running, want, prefixes):
                 raise RequestError(409, "image_mismatch",
                                    f"{app_id} {req['version']} runs {running}, not {want}; nothing changed")
@@ -480,6 +622,20 @@ class Manager:
         except (CatalogError, OSError, AttributeError, TypeError) as exc:
             log.info("put %s: catalog not read (%s); the pulled manifest decides", app_id, exc)
         return False
+
+    def _check_stage(self, app_id, rec, req, pinned):
+        """A version change while another build is staged (and its token with it) is refused (409
+        ``stage_pending``): replacing the stage would record the staged build's token as the revert of
+        the new one, so a failure would leave the running build with a token minted for another. The
+        hub settles the pending stage first. The same request again (a retry) is not a replacement."""
+        up = rec.get("upgrade")
+        if not up or not (hub_driven(rec) or req.get("hub_builds") or pinned):
+            return
+        if up.get("version") == req["version"] and (not req.get("expect_image") or same_image(
+                up.get("image") or "", req["expect_image"], self.cfg.accepted_prefixes)):
+            return
+        raise RequestError(409, "stage_pending",
+                           f"{app_id} is moving to {up.get('version')} ({up.get('image')}); nothing changed")
 
     def _check_token_write(self, app_id, rec, req, version_changed=False):
         """A hub-driven app's token or generation changes only with the build it is for (hub M2): the
@@ -513,16 +669,16 @@ class Manager:
             up = {"version": ref.version, "image": ref.image, "base": ref.base, "build": ref.build,
                   "stage": "pending"}
             rec["upgrade"] = up
-        up["paired"] = True  # named by the hub, with the generation it minted for this build
         self._keep_revert(rec, up, before)
 
     @staticmethod
     def _keep_revert(rec, up, before):
-        """A staged build that comes with a new token: remember the token the running build has, so a
-        failed install puts it back with the build it belongs to (a build never runs another's token)."""
-        token, generation = before
-        if rec.get("image") and token and token != rec.get("token") and "revert" not in up:
-            up["revert"] = {"token": token, "generation": generation}
+        """A staged build that comes with a new token: remember the token the running build has (and its
+        pair), so a failed install puts them back with the build they belong to (a build never runs
+        another's token)."""
+        if rec.get("image") and before.get("token") and "revert" not in up and (
+                (before["token"], before.get("generation")) != (rec.get("token"), rec.get("generation"))):
+            up["revert"] = dict(before)
 
     def _apply_settings(self, rec, req):
         """Store the request's runtime settings; True if the containers must be recreated."""
@@ -557,8 +713,14 @@ class Manager:
             rec = self._installed(app_id)
             # Before anything changes: a token for another build than the one that will run is refused.
             self._check_token_write(app_id, rec, req)
-            before = (rec.get("token"), rec.get("generation"))
+            before = self._before(rec)
+            unpaired = rec.get("unpaired")
             changed = self._apply_settings(rec, req)
+            if req.get("expect_image") and req.get("generation") is not None:
+                target = self._target(rec)
+                if target and same_image(target, req["expect_image"], self.cfg.accepted_prefixes):
+                    # The token and generation are for the build that will run (checked above).
+                    self._pair(rec, target, req["generation"], req["token"])
             if rec.get("upgrade"):
                 # The new token is the staged build's: if that build fails, the running one gets its own back.
                 self._keep_revert(rec, rec["upgrade"], before)
@@ -571,6 +733,10 @@ class Manager:
                     rec["failed_version"] = rec.get("version")
                 rec["status"], rec["error"] = INSTALLED, ""
             restart = changed and rec.get("desired") == RUNNING and not rec.get("upgrade")
+            if unpaired and rec.get("desired") == RUNNING and not rec.get("upgrade") \
+                    and self._paired(rec, rec.get("image")):
+                # A start the gate refused (its build wasn't paired yet) goes ahead now that it is.
+                restart = True
             if restart:
                 self._want_start(rec, save=False)
             self.save()
@@ -624,23 +790,26 @@ class Manager:
                                    f"{app_id}'s new build asks for more: {', '.join(chk['widened'])}")
             if same_image(rec["image"], ref.image, self.cfg.accepted_prefixes):
                 raise RequestError(409, "current", f"{app_id} already runs the catalog's build")
-            before = (rec.get("token"), rec.get("generation"))
+            before = self._before(rec)
             changed_runtime = self._apply_settings(rec, req)
             rec["version"] = req["version"]
-            self._stage(rec, ref, before, paired=bool(req.get("expect_image")))
+            self._stage(rec, ref, before)
+            if req.get("expect_image") and req.get("generation") is not None:
+                self._pair(rec, ref.image, req["generation"], req["token"])  # checked equal above
+                self.save()
             log.info("rebuild %s %s: %s -> %s (admin)", app_id, ref.version, rec["image"], ref.image)
         self._spawn(self._sync(app_id, restart=changed_runtime))
         return self.view(rec)
 
-    def _stage(self, rec, ref, before=None, paired=False):
-        """Admit a same-version rebuild: persist its exact target, so a restart resumes it. ``paired``:
-        the hub named this build with the generation it minted for it (required for a hub-driven app)."""
+    def _stage(self, rec, ref, before=None):
+        """Admit a same-version rebuild: persist its exact target, so a restart resumes it. Whether a
+        connector may run it is decided by the record's pair, where its container is started."""
         now = self.clock()
         rec.update({
             "pinned": False, "rebuild_failed": None, "status": INSTALLING, "error": "",
             "rebuild_target": {"image": ref.image, "base": ref.base, "build": ref.build, "at": now},
             "upgrade": {"version": ref.version, "image": ref.image, "base": ref.base, "build": ref.build,
-                        "stage": "pending", "rebuild": True, "admitted_at": now, "paired": bool(paired)},
+                        "stage": "pending", "rebuild": True, "admitted_at": now},
         })
         if before is not None:
             self._keep_revert(rec, rec["upgrade"], before)
@@ -749,12 +918,10 @@ class Manager:
         self.save()
         stopped = False
         try:
-            # THE gate every build change passes (install, version change, rebuild, nightly, resume): a
-            # hub-driven app (a connector) never moves to a build the hub didn't name with the token
-            # generation it minted for it. Checked before the pull, and again on the pulled manifest
-            # (a connector neither the record nor the catalog showed), before anything is stopped.
-            if not up.get("paired") and hub_driven(rec):
-                raise UnpairedBuild(f"{ref.image} wasn't named by the hub with its token; not installed")
+            # Early refusals, for availability (nothing pulled or stopped for a build that can't start): a
+            # connector moves only to the build the hub paired its current token with, checked on the
+            # record and again on the pulled manifest. THE gate is in _start, where a container is made.
+            self._refuse_unpaired(rec, ref, up)
             if up["stage"] == "pending":
                 await asyncio.to_thread(self.verifier.verify, ref)
                 up["stage"] = "verified"
@@ -763,10 +930,7 @@ class Manager:
                 result = await self._docker("pull", app_id, ref)
                 up.update(manifest=result["manifest"], image_id=result["image_id"], stage="pulled")
                 self.save()
-            if not up.get("paired") and reports_appliances(up.get("manifest")):
-                rec["hub_builds"] = True
-                raise UnpairedBuild(f"{ref.image} is a connector the hub didn't name with its token; "
-                                    f"not installed")
+            self._refuse_unpaired(rec, ref, up)
             if up["stage"] == "pulled":
                 if rec.get("image"):
                     await self._docker("stop", app_id)
@@ -781,6 +945,8 @@ class Manager:
             if revert:
                 # The build that stays keeps the token it was paired with, never the new build's.
                 rec["token"], rec["generation"] = revert["token"], revert.get("generation")
+                if "pair" in revert:
+                    rec["pair"] = revert["pair"]
             if rec.get("image") and ref.version == rec.get("installed_version"):
                 # A failed build of the running version: nightly passes skip
                 # this exact build until the catalog has another one.
@@ -816,18 +982,32 @@ class Manager:
         await self._gc(app_id)
         return restart
 
+    def _refuse_unpaired(self, rec, ref, up):
+        """An early refusal, for availability only (nothing is pulled or stopped for a build that can't
+        start): a connector, by its record or by the pulled manifest, moves only to the build the hub
+        paired its current token with. THE gate is :meth:`_check_start`."""
+        connector = reports_appliances(up.get("manifest"))
+        if (hub_driven(rec) or connector) and not self._paired(rec, ref.image):
+            if connector:
+                rec["hub_builds"] = True
+            raise UnpairedBuild(f"{ref.image} wasn't named by the hub with its token; not installed")
+
     def _fail(self, rec, reason):
         if self.apps.get(rec["app_id"]) is rec:
             rec["status"], rec["error"] = FAILED, reason[:2000]
             self.save()
 
-    async def rollback(self, app_id, expect_image=None, generation=None, token=None):
+    async def rollback(self, app_id, expect_image=None, generation=None, token=None, op=None):
         """Go back to the previous image and the data snapshot taken before the upgrade.
 
         ``expect_image`` (hub M2): the previous build the hub paired ``token`` (its ``generation``) with;
         refused (409 ``image_mismatch``) unless it is the previous build. The token is switched with the
         image, in the same record write, so the restored build never runs the newer build's token. An
-        app whose builds the hub drives is rolled back only that way (409 ``expect_image_required``)."""
+        app whose builds the hub drives, or whose previous build is a connector, is rolled back only that
+        way (400 ``expect_image_required``). ``op``: the hub's operation id (:meth:`op_status`)."""
+        return await self._as_op(op, app_id, lambda: self._rollback(app_id, expect_image, generation, token))
+
+    async def _rollback(self, app_id, expect_image, generation, token):
         async with self.lock(app_id):
             rec = self.get(app_id)
             prev = rec.get("previous")
@@ -835,7 +1015,8 @@ class Manager:
                 raise ConflictError(f"{app_id} is being upgraded")
             if not prev or not prev.get("snapshot"):
                 raise ConflictError(f"{app_id} has no previous version with a data snapshot")
-            if hub_driven(rec) and not (expect_image and token and generation is not None):
+            if (hub_driven(rec) or reports_appliances(prev.get("manifest"))) \
+                    and not (expect_image and token and generation is not None):
                 raise RequestError(400, "expect_image_required",
                                    f"{app_id}'s builds are paired with its token by the hub; roll it back "
                                    f"from the hub (expect_image, token and generation)")
@@ -860,6 +1041,7 @@ class Manager:
                    "snapshot": False}
         if paired:
             rec.update(paired)
+            self._pair(rec, prev["image"], paired["generation"], paired["token"])
         rec.update({
             "version": prev["version"], "installed_version": prev["version"], "image": prev["image"],
             "image_id": prev.get("image_id", ""), "base": prev.get("base", ""),
@@ -888,9 +1070,18 @@ class Manager:
     async def _start(self, rec, plan):
         """Start (or recreate) the app's containers; the outcome is saved with it.
 
+        THE start gate (hub M2), the one place every container of an app is created: when the build
+        being started is a connector by its OWN manifest (``rec["manifest"]`` is the manifest of
+        ``plan.image``: after an install, upgrade or rebuild the pulled one, after a rollback the
+        previous build's), or the hub drives its builds, it starts only with the token the hub paired
+        with exactly that build (``rec["pair"]``: build, generation and token fingerprint, all current).
+        Otherwise :class:`UnpairedBuild`, before anything is saved, stopped or created: a container
+        that runs keeps running. No staging flag is trusted here.
+
         The intent is saved first, so a supervisor killed mid-start finishes it
         on the next reconcile. Returns the error text, or `None`.
         """
+        self._check_start(rec, plan)
         now = self.clock()
         rec.update({"desired": RUNNING, "start_pending": True, "last_start": now, "next_start": 0})
         self.save()
@@ -902,13 +1093,33 @@ class Manager:
             self.save()
             return str(exc)
         rec["start_pending"] = False
+        rec.pop("unpaired", None)
         self.save()
         return None
+
+    def _check_start(self, rec, plan):
+        """THE start gate (see :meth:`_start`): raises :class:`UnpairedBuild`, recorded on ``rec``."""
+        if hub_driven(rec) and not self._paired(rec, plan.image):
+            reason = (f"{rec['app_id']}: {plan.image or 'no build'} isn't the build its token was paired "
+                      f"with by the hub; not started")
+            # Still wanted running: the hub's re-pairing (or a later pass, with backoff) starts it.
+            rec["unpaired"], rec["start_pending"], rec["desired"] = True, False, RUNNING
+            self._record_failure(rec, reason)
+            self.save()
+            raise UnpairedBuild(reason)
+
+    async def _start_gated(self, rec, plan):
+        """:meth:`_start` for the reconcile loop: a refused start is logged (and retried with backoff)."""
+        try:
+            return await _uncancellable(self._start(rec, plan), self)
+        except UnpairedBuild as exc:
+            log.warning("%s", exc)
+            return str(exc)
 
     async def _restart_quietly(self, app_id):
         try:
             await self.start(app_id, wait=False)
-        except (ConflictError, DriverError, NotFoundError) as exc:
+        except (ConflictError, DriverError, NotFoundError, RequestError) as exc:
             log.warning("start %s failed: %s", app_id, exc)
 
     # -- lifecycle -------------------------------------------------------
@@ -923,7 +1134,10 @@ class Manager:
             rec["last_activity"] = self.clock()
             plan = self.plan(rec)
             # The start and the state that records it finish together.
-            error = await _uncancellable(self._start(rec, plan), self)
+            try:
+                error = await _uncancellable(self._start(rec, plan), self)
+            except UnpairedBuild as exc:
+                raise RequestError(409, "image_mismatch", str(exc)) from None
             if error is not None:
                 raise DriverError(error)
         healthy = await self.wait_healthy(plan) if wait else None
@@ -1341,7 +1555,7 @@ class Manager:
                 # A start (after an install, upgrade, rollback, wake or runtime
                 # change) was cut short by a cancel or a restart: finish it.
                 log.info("%s: finishing an interrupted start", app_id)
-                await _uncancellable(self._start(rec, plan), self)
+                await self._start_gated(rec, plan)
                 return
             try:
                 # Under the app's lock: bounded, and skipped while inspections are backed up, so a
@@ -1368,7 +1582,7 @@ class Manager:
                         log.info("%s: newer %s image; restarting", app_id, ", ".join(state.stale_companions))
                     if state.outdated:
                         log.info("%s: %s spec changed; restarting", app_id, ", ".join(state.outdated))
-                    await _uncancellable(self._start(rec, plan), self)
+                    await self._start_gated(rec, plan)
                     return
                 if rec.get("failures") and now - rec.get("last_start", 0) > self.cfg.stable_after:
                     rec["failures"], rec["error"] = 0, ""
@@ -1388,7 +1602,7 @@ class Manager:
                 return
             if now < rec["next_start"]:
                 return
-            await _uncancellable(self._start(rec, plan), self)
+            await self._start_gated(rec, plan)
 
     async def resume(self):
         """Finish upgrades a restart interrupted (Watchtower may restart us mid-way)."""
