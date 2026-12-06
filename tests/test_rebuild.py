@@ -711,7 +711,8 @@ async def test_a_night_of_thirty_rebuilds(cfg, driver, catalog, verifier, clock)
 
     admitted = []
     stage = manager._stage
-    manager._stage = lambda rec, ref: (admitted.append((rec["app_id"], clock())), stage(rec, ref))[1]
+    manager._stage = lambda rec, ref, *a, **k: (admitted.append((rec["app_id"], clock())),
+                                                stage(rec, ref, *a, **k))[1]
     driver.clock = catalog.clock = clock
     driver.pull_seconds, catalog.load_delay = 30, 15
     driver.pull_delay["a03"] = 600

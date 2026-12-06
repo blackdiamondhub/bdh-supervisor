@@ -22,6 +22,7 @@ import pytest
 from bdh_supervisor.catalog import CatalogError
 from bdh_supervisor.driver import DriverError
 from bdh_supervisor.manager import (
+    INSPECT_SLOT_WAIT,
     INSPECT_WORKERS,
     INSTALLED,
     ConflictError,
@@ -438,13 +439,14 @@ async def test_stalled_inspections_never_starve_stop_update_or_uninstall(
             with pytest.raises(DriverError, match="nothing sent"):
                 await manager.dispatch("hello", OLD, "POST", "/x", SIGNED, b"", 1)
         assert stall.entered == INSPECT_WORKERS and manager.inspections_full()
-        # The pool is full of stalled inspections: the next call fails fast, never queued.
-        start = time.monotonic()
-        for _ in range(5):
+        # The pool is full of stalled inspections: the next call fails fast (within the slot wait),
+        # never queued behind them.
+        for _ in range(3):
+            start = time.monotonic()
             with pytest.raises(StateUnknown) as err:
                 await manager.dispatch("hello", OLD, "POST", "/x", SIGNED, b"", 5)
             assert "backed up" in err.value.why
-        assert time.monotonic() - start < 0.5
+            assert time.monotonic() - start < INSPECT_SLOT_WAIT + 0.5
         start = time.monotonic()
         if change == "stop":
             await asyncio.wait_for(manager.stop("hello"), 3)
