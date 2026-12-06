@@ -2,6 +2,7 @@
 import ipaddress
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 def _int(name, default):
@@ -26,6 +27,15 @@ def _unique(*values):
 # signer identity is accepted forever.
 OLD_ORG, NEW_ORG = "blackdiamondlodge", "blackdiamondhub"
 CATALOG_WORKFLOW = "https://github.com/{}/bdh-app-catalog/.github/workflows/build.yml@refs/heads/main"
+# The bdh-gateway image released with this supervisor (publish.yml bakes it in).
+GATEWAY_REF_FILE = "/opt/bdh/gateway.ref"
+
+
+def _gateway_ref():
+    try:
+        return Path(GATEWAY_REF_FILE).read_text().strip()
+    except OSError:
+        return ""
 
 
 @dataclass(frozen=True)
@@ -51,6 +61,10 @@ class Config:
     attestation_identity: str = ""
     github_token: str = field(default="", repr=False)
     supervisor_image: str = f"ghcr.io/{NEW_ORG}/bdh-supervisor:latest"
+    # name@sha256:... of the gateway image. Empty (builds without a baked-in
+    # ref) runs the gateway from supervisor_image, as before the split.
+    # BDH_GATEWAY_IMAGE overrides it for tests and builder rehearsals only.
+    gateway_image: str = ""
     go2rtc_image: str = f"ghcr.io/{NEW_ORG}/go2rtc-nack:latest"
     aec_image: str = f"ghcr.io/{NEW_ORG}/bdh-aec:latest"
     hub_api: int = 2
@@ -91,6 +105,8 @@ class Config:
     pids_limit: int = 128
     cpus: float = 1.0
     egress_ports: tuple = (80, 443)
+    # The DNS isolation self-check (at start, then every 24 h). Off in unit tests.
+    dns_check: bool = True
     labels: dict = field(default_factory=dict, hash=False)
 
     @classmethod
@@ -109,6 +125,7 @@ class Config:
             attestation_identities=_list("BDH_ATTESTATION_IDENTITIES", cls.attestation_identities),
             github_token=os.environ.get("BDH_GITHUB_TOKEN", ""),
             supervisor_image=os.environ.get("BDH_SUPERVISOR_IMAGE", cls.supervisor_image),
+            gateway_image=os.environ.get("BDH_GATEWAY_IMAGE") or _gateway_ref(),
             go2rtc_image=os.environ.get("BDH_GO2RTC_IMAGE", cls.go2rtc_image),
             aec_image=os.environ.get("BDH_AEC_IMAGE", cls.aec_image),
             hub_api=_int("BDH_HUB_API", cls.hub_api),
@@ -116,6 +133,7 @@ class Config:
             broker_host=os.environ.get("BDH_BROKER_HOST", cls.broker_host),
             broker_port=_int("BDH_BROKER_PORT", cls.broker_port),
             broker_path=os.environ.get("BDH_BROKER_PATH", cls.broker_path),
+            dns_check=os.environ.get("BDH_DNS_CHECK", "1") != "0",
             lan_port_base=_int("BDH_LAN_PORT_BASE", cls.lan_port_base),
             lan_go2rtc_port_base=_int("BDH_LAN_GO2RTC_PORT_BASE", cls.lan_go2rtc_port_base),
             go2rtc_webrtc_port=_int("BDH_GO2RTC_WEBRTC_PORT", cls.go2rtc_webrtc_port),
@@ -169,6 +187,11 @@ class Config:
     def accepted_identities(self):
         """Signer identities (workflow URIs) an attestation may come from."""
         return _unique(*self.attestation_identities, self.attestation_identity)
+
+    @property
+    def gateway_ref(self):
+        """The image the gateway runs."""
+        return self.gateway_image or self.supervisor_image
 
     @property
     def apps_cidr(self):

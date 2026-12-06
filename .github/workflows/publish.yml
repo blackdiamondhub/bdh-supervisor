@@ -15,6 +15,11 @@ concurrency:
   group: publish
   cancel-in-progress: false
 
+env:
+  # Dependency audit of the runtime base's lock: warn until the exit gate in
+  # bdh-sdk builder/README.md, then fail.
+  RUNTIME_AUDIT_MODE: warn
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -48,6 +53,19 @@ jobs:
             [ "$prerelease" = true ] || echo "$img:hub-api-$api"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: blackdiamondhub/bdh-sdk
+          ref: v0
+          path: .sdk
+      - name: Audit the runtime lock
+        # runtime/requirements.txt is the base's locked set. Audited here,
+        # before anything is pushed, so publication waits on it: in fail mode a
+        # finding (or a scan that can't run) publishes nothing; in warn mode it
+        # annotates and the run goes on (scripts/audit_gate.sh).
+        run: |
+          set -euo pipefail
+          bash scripts/audit_gate.sh .sdk runtime/requirements.txt runtime "$RUNTIME_AUDIT_MODE" build
       - name: bdh-app-runtime
         id: runtime
         uses: docker/build-push-action@v6
@@ -77,19 +95,75 @@ jobs:
             echo "${{ steps.tags.outputs.tags }}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Gateway rev
+        # The gateway image is identified by a hash of its inputs
+        # (gateway/sources.txt). An unchanged rev reuses the published image,
+        # so the supervisor released below names the same digest and the hubs
+        # keep their running gateway (no recreate on a supervisor-only release).
+        id: gw
+        run: |
+          rev=$(python3 scripts/gateway_rev.py)
+          img=ghcr.io/blackdiamondhub/bdh-gateway
+          tag="$img:rev-${rev:0:12}"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if digest=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' 2>/dev/null | jq -er .digest); then
+            label=$(docker buildx imagetools inspect "$tag" --format '{{json .Image}}' \
+              | jq -r '.config.Labels["org.blackdiamondhub.bdh.gateway_rev"] // ""')
+            if [ "$label" != "$rev" ]; then
+              echo "::error::$tag is labelled rev '$label', not $rev"; exit 1
+            fi
+            echo "reuse=true" >> "$GITHUB_OUTPUT"
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          else
+            echo "reuse=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: bdh-gateway
+        id: gwbuild
+        if: steps.gw.outputs.reuse != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: gateway/Dockerfile
+          push: true
+          build-args: GATEWAY_REV=${{ steps.gw.outputs.rev }}
+          tags: |
+            ${{ steps.gw.outputs.tag }}
+            ghcr.io/blackdiamondhub/bdh-gateway:sha-${{ github.sha }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+      - uses: actions/attest-build-provenance@v2
+        if: steps.gw.outputs.reuse != 'true'
+        with:
+          subject-name: ghcr.io/blackdiamondhub/bdh-gateway
+          subject-digest: ${{ steps.gwbuild.outputs.digest }}
+          push-to-registry: true
+      - name: Gateway ref
+        id: gwref
+        run: |
+          digest="${{ steps.gwbuild.outputs.digest || steps.gw.outputs.digest }}"
+          case "$digest" in sha256:*) ;; *) echo "::error::no gateway digest"; exit 1;; esac
+          ref="ghcr.io/blackdiamondhub/bdh-gateway@$digest"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "### bdh-gateway: \`$ref\` (rev ${{ steps.gw.outputs.rev }}, reused: ${{ steps.gw.outputs.reuse }})" >> "$GITHUB_STEP_SUMMARY"
       - name: bdh-supervisor
+        # Built against the gateway digest above (/opt/bdh/gateway.ref). The
+        # sha- tag is pushed and attested before latest moves, so Watchtower
+        # never sees a supervisor whose gateway isn't published yet.
         id: supervisor
         uses: docker/build-push-action@v6
         with:
           context: .
           file: supervisor/Dockerfile
           push: true
-          tags: |
-            ghcr.io/blackdiamondhub/bdh-supervisor:latest
-            ghcr.io/blackdiamondhub/bdh-supervisor:sha-${{ github.sha }}
+          build-args: GATEWAY_REF=${{ steps.gwref.outputs.ref }}
+          tags: ghcr.io/blackdiamondhub/bdh-supervisor:sha-${{ github.sha }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
       - uses: actions/attest-build-provenance@v2
         with:
           subject-name: ghcr.io/blackdiamondhub/bdh-supervisor
           subject-digest: ${{ steps.supervisor.outputs.digest }}
           push-to-registry: true
+      - name: Move latest
+        run: |
+          docker buildx imagetools create -t ghcr.io/blackdiamondhub/bdh-supervisor:latest \
+            "ghcr.io/blackdiamondhub/bdh-supervisor@${{ steps.supervisor.outputs.digest }}"

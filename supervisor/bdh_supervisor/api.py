@@ -102,6 +102,12 @@ class DataDeleteRequest(BaseModel):
                             description="The generation from GET /data the user confirmed.")
 
 
+def _dns_summary(info):
+    """The DNS isolation check for /healthz: state and when, no detail."""
+    dns = (info or {}).get("dns_isolation") or {}
+    return {"state": dns.get("state", "unknown"), "checked": dns.get("checked")}
+
+
 def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
     catalog = catalog or Catalog(cfg.catalog_url, cfg.accepted_prefixes, cfg.allow_http)
     manager = Manager(cfg, driver, catalog, verifier or attest.from_config(cfg))
@@ -157,10 +163,22 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
     async def healthz():
         return {"ok": True, "prepared": manager.prepared, "error": manager.prepare_error,
                 "firewall": manager.prepare_info.get("firewall"), "hub_api": cfg.hub_api,
+                "gateway": manager.prepare_info.get("gateway") or {},
                 "attestation": cfg.attestation, "last_catalog_poll": manager.last_poll,
                 "apps": len(manager.apps),
                 # Capability flag (#505): PUT modes, auto_update, nightly rebuild window.
-                "rebuild_window": 1, "rebuild_window_hours": manager.window_label()}
+                "rebuild_window": 1, "rebuild_window_hours": manager.window_label(),
+                "dns_isolation": _dns_summary(await manager.gateway_info())}
+
+    @app.get("/gateway")
+    async def gateway():
+        """The gateway's verifier (sha256 of its token, never the token),
+        epoch, address, image and the DNS isolation check (M4)."""
+        return await manager.gateway_info()
+
+    @app.post("/gateway/rotate")
+    async def gateway_rotate():
+        return await manager.rotate_gateway_token()
 
     @app.get("/apps")
     async def list_apps():

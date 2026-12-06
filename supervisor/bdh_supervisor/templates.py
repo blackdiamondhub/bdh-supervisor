@@ -33,7 +33,27 @@ UID = "10001:10001"
 APP_PORT = 8000
 GATEWAY_RELAY_PORT = 8099
 GATEWAY_PROXY_PORT = 3128
+GATEWAY_CONTROL_PORT = 3129
 GATEWAY_NAME = "bdh-gateway"
+# A replacement gateway is started under this name at the spare egress
+# address, checked, then renamed and moved to .254 (DockerDriver._replace_gateway).
+GATEWAY_NEXT_NAME = "bdh-gateway-next"
+GATEWAY_HOST = 254
+GATEWAY_SPARE_HOST = 250
+GATEWAY_REV_LABEL = "org.blackdiamondhub.bdh.gateway_rev"
+# sha256 of the gateway's token (not secret): rotation and crash recovery compare it.
+TOKEN_VERIFIER_LABEL = "bdh.gateway.token_verifier"  # noqa: S105 - a label name
+GATEWAY_TOKEN_ENV = "BDH_GATEWAY_TOKEN"  # noqa: S105 - a variable name
+# App images built FROM a runtime carrying this label get no DNS at all on
+# none/outbound networks (dns=127.0.0.1: the embedded resolver forwards to a
+# closed port in the app's own namespace). Keyed on the image so a supervisor
+# release changes no installed app's spec; each app picks it up with its
+# rebuild on that runtime.
+DNS_LABEL = "org.blackdiamondhub.bdh.dns"
+DNS_ISOLATED = "isolated"
+DNS_ISOLATED_SERVERS = ["127.0.0.1"]
+# The DNS self-check's throwaway networks: slot 254 is never an app slot (MAX_SLOT 253).
+DNSPROBE_SLOT = 254
 EGRESS_NETWORK = "bdh-egress"
 MANAGED = "bdh.managed"
 SPEC_LABEL = "bdh.spec"
@@ -152,6 +172,10 @@ def spec_hash(spec):
     recreated by the reconcile loop.
     """
     clean = dict(spec, labels={k: v for k, v in (spec.get("labels") or {}).items() if k != SPEC_LABEL})
+    env = spec.get("environment")
+    if isinstance(env, dict) and GATEWAY_TOKEN_ENV in env:
+        # The token itself is never hashed; its verifier label stands for it.
+        clean["environment"] = {k: v for k, v in env.items() if k != GATEWAY_TOKEN_ENV}
     raw = json.dumps(clean, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
@@ -242,7 +266,19 @@ def app_env(cfg, plan):
     return env
 
 
-def app_container(cfg, plan):
+def isolate_dns(spec, plan, dns_isolated):
+    """Add ``dns=127.0.0.1`` to a none/outbound app's container (see DNS_LABEL).
+    Without it the spec is exactly what it was, so its stamp doesn't change."""
+    if dns_isolated and plan.network != NETWORK_LAN and spec["host_config"].get("network_mode") != "host":
+        spec["host_config"] = {**spec["host_config"], "dns": list(DNS_ISOLATED_SERVERS)}
+    return spec
+
+
+def app_container(cfg, plan, dns_isolated=False):
+    return isolate_dns(_app_container(cfg, plan), plan, dns_isolated)
+
+
+def _app_container(cfg, plan):
     lan = plan.network == NETWORK_LAN
     return {
         "name": container_name(plan.app_id),
@@ -324,7 +360,11 @@ def companion_image(cfg, name):
     return {"go2rtc": cfg.go2rtc_image, "aec": cfg.aec_image}[name]
 
 
-def companion_container(cfg, plan, name):
+def companion_container(cfg, plan, name, dns_isolated=False):
+    return isolate_dns(_companion_container(cfg, plan, name), plan, dns_isolated)
+
+
+def _companion_container(cfg, plan, name):
     if name == "aec":
         return aec_container(cfg, plan)
     if name != "go2rtc":
@@ -405,26 +445,41 @@ def manifest_probe(app_id, image):
     }
 
 
-def gateway_container(cfg, image):
+def token_verifier(token):
+    return hashlib.sha256(token.encode()).hexdigest() if token else ""
+
+
+def gateway_container(cfg, image, candidate=False, token=""):
+    """The gateway's spec. ``candidate`` is the same container under the
+    replacement name at the spare egress address; it is stamped with the
+    final spec's hash (see DockerDriver._replace_gateway), so the stamp
+    survives the rename and move."""
     env = {
         "BDH_GATEWAY_RELAY_PORT": str(GATEWAY_RELAY_PORT),
         "BDH_GATEWAY_PROXY_PORT": str(GATEWAY_PROXY_PORT),
+        "BDH_GATEWAY_CONTROL_PORT": str(GATEWAY_CONTROL_PORT),
+        "BDH_GATEWAY_CONTROL_NET": cfg.egress_cidr,
         "BDH_BROKER_TARGET": f"{cfg.broker_host}:{cfg.broker_port}",
         "BDH_SUBNET_PREFIX": cfg.subnet_prefix,
         "BDH_EGRESS_PORTS": ",".join(str(p) for p in cfg.egress_ports),
     }
+    extra = {}
+    if token:
+        env[GATEWAY_TOKEN_ENV] = token
+        env["BDH_GATEWAY_REPORT_PATH"] = f"{cfg.broker_path}/rpc/gateway.egress_report"
+        extra[TOKEN_VERIFIER_LABEL] = token_verifier(token)
     return {
-        "name": GATEWAY_NAME,
+        "name": GATEWAY_NEXT_NAME if candidate else GATEWAY_NAME,
         "image": image,
         "entrypoint": ["python", "-m", "bdh_supervisor.gateway"],
         "command": None,
         "user": UID,
         "environment": env,
-        "labels": labels(None, "gateway"),
+        "labels": labels(None, "gateway", extra),
         "host_config": {**_hardened(64, 64, 8, EGRESS_NETWORK, 0.5), "restart_policy": {"Name": "unless-stopped"}},
         "mounts": [],
         "network": EGRESS_NETWORK,
-        "ipv4_address": host_ip(cfg, 255, 254),
+        "ipv4_address": host_ip(cfg, 255, GATEWAY_SPARE_HOST if candidate else GATEWAY_HOST),
     }
 
 
@@ -456,3 +511,70 @@ def firewall_container(cfg, image, action="apply"):
         "network": None,
         "ipv4_address": None,
     }
+
+
+# -- DNS self-check (bdh_supervisor.dnsprobe) ---------------------------------------
+# Two throwaway networks in slot 254 (never an app's): an internal one shaped
+# exactly like an app network for the subjects, and an ordinary bridge for
+# the known-answer resolver and its control.
+
+DNSPROBE_NET = "bdh-dnsprobe"
+DNSPROBE_SUBJECT_NET = "bdh-dnsprobe-subject"
+
+
+def dnsprobe_networks(cfg):
+    base = f"{cfg.subnet_prefix}.{DNSPROBE_SLOT}"
+    fixture = {"name": DNSPROBE_NET, "driver": "bridge", "internal": False, "subnet": f"{base}.128/25",
+               "labels": labels(None, "dnsprobe"), "options": {}}
+    shape = network_spec(cfg, _probe_plan(cfg, NETWORK_OUTBOUND))
+    subject = dict(shape, name=DNSPROBE_SUBJECT_NET, subnet=f"{base}.0/25", labels=labels(None, "dnsprobe"))
+    return fixture, subject
+
+
+def dnsprobe_fixture_ip(cfg):
+    return f"{cfg.subnet_prefix}.{DNSPROBE_SLOT}.130"
+
+
+def _probe_plan(cfg, network):
+    from .models import AppPlan
+    return AppPlan(app_id="dnsprobe", version="0", image=cfg.supervisor_image, slot=DNSPROBE_SLOT,
+                   network=network, memory_mb=48, token="0" * 64)
+
+
+def _probe(name, image, command, network, host_config, ipv4=None, user=UID):
+    return {"name": name, "image": image, "entrypoint": ["python", "-m", "bdh_supervisor.dnsprobe"],
+            "command": command, "user": user, "environment": {}, "labels": labels(None, "dnsprobe"),
+            "healthcheck": NO_HEALTHCHECK, "host_config": host_config, "mounts": [], "network": network,
+            "ipv4_address": ipv4}
+
+
+def dnsprobe_resolver(cfg, image, nonce):
+    host = _hardened(HELPER_MEMORY_MB, 32, 8, DNSPROBE_NET, 0.5)
+    host["sysctls"] = {"net.ipv4.ip_unprivileged_port_start": "53"}
+    return _probe("bdh-dnsprobe-resolver", image, ["serve", "--nonce", nonce], DNSPROBE_NET, host,
+                  dnsprobe_fixture_ip(cfg))
+
+
+def dnsprobe_sniffer(image, nonce, tags, seconds):
+    """Host network, NET_RAW only: sees a probe name on any interface."""
+    host = {**_hardened(HELPER_MEMORY_MB, 32, 8, "host", 0.5), "cap_add": ["NET_RAW"]}
+    return _probe("bdh-dnsprobe-sniffer", image,
+                  ["sniff", "--nonce", nonce, "--tags", ",".join(tags), "--seconds", str(seconds)],
+                  None, host, user="0:0")
+
+
+def dnsprobe_control(cfg, image, nonce):
+    host = {**_hardened(HELPER_MEMORY_MB, 32, 8, DNSPROBE_NET, 0.5), "dns": [dnsprobe_fixture_ip(cfg)]}
+    return _probe("bdh-dnsprobe-control", image, ["ask", "--nonce", nonce, "--tag", "ctl", "--no-embedded"],
+                  DNSPROBE_NET, host)
+
+
+def dnsprobe_subject(cfg, image, nonce, tag, network, dns_isolated=False, dns=None, net=DNSPROBE_SUBJECT_NET):
+    """The real app template for a ``network`` app, running the probe instead
+    of the app: same host config (limits, caps, dns), on the probe network."""
+    spec = app_container(cfg, _probe_plan(cfg, network), dns_isolated)
+    host = {**spec["host_config"], "network_mode": net}
+    if dns is not None:
+        host["dns"] = list(dns)
+    return _probe(f"bdh-dnsprobe-{tag}", image,
+                  ["ask", "--nonce", nonce, "--tag", tag, "--fixture", dnsprobe_fixture_ip(cfg)], net, host)

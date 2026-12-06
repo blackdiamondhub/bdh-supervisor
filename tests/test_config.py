@@ -51,3 +51,18 @@ def test_validate(kw, match):
     with pytest.raises(ValueError, match=match):
         Config(token="t" * 32, **kw).validate()
     Config(token="t" * 32, attestation="off", **{k: v for k, v in kw.items() if k != "image_prefixes"}).validate()
+
+
+def test_gateway_image_comes_from_the_release_then_falls_back_to_the_supervisor(monkeypatch, tmp_path):
+    from bdh_supervisor import config as C
+
+    monkeypatch.delenv("BDH_GATEWAY_IMAGE", raising=False)
+    ref = tmp_path / "gateway.ref"
+    monkeypatch.setattr(C, "GATEWAY_REF_FILE", str(ref))
+    cfg = C.Config.from_env()
+    assert cfg.gateway_image == "" and cfg.gateway_ref == cfg.supervisor_image
+    ref.write_text("ghcr.io/blackdiamondhub/bdh-gateway@sha256:" + "a" * 64 + "\n")
+    cfg = C.Config.from_env()
+    assert cfg.gateway_ref == "ghcr.io/blackdiamondhub/bdh-gateway@sha256:" + "a" * 64
+    monkeypatch.setenv("BDH_GATEWAY_IMAGE", "bdh-gateway:test")
+    assert C.Config.from_env().gateway_ref == "bdh-gateway:test"

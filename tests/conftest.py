@@ -282,7 +282,7 @@ class Clock:
 @pytest.fixture
 def cfg(tmp_path):
     return Config(token=SUP_TOKEN, state_dir=str(tmp_path / "state"), catalog_url="https://example.test/c.json",
-                  start_timeout=2, reconcile_interval=1)
+                  start_timeout=2, reconcile_interval=1, dns_check=False)
 
 
 @pytest.fixture

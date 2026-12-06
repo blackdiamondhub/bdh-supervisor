@@ -25,6 +25,7 @@ def all_specs(cfg):
     specs.append(T.data_copy_container("hello", IMAGE, "restore"))
     specs.append(T.manifest_probe("hello", IMAGE))
     specs.append(T.gateway_container(cfg, "supervisor"))
+    specs.append(T.gateway_container(cfg, "supervisor", candidate=True))
     return specs
 
 
@@ -216,3 +217,64 @@ def test_unknown_companion_is_refused(cfg):
 
 def test_labels_opt_out_of_watchtower():
     assert T.labels("hello")["com.centurylinklabs.watchtower.enable"] == "false"
+
+
+def test_gateway_candidate_differs_only_in_name_and_address(cfg):
+    final = T.gateway_container(cfg, "gw@sha256:" + "a" * 64)
+    cand = T.gateway_container(cfg, "gw@sha256:" + "a" * 64, candidate=True)
+    assert (final["name"], final["ipv4_address"]) == (T.GATEWAY_NAME, f"{cfg.subnet_prefix}.255.254")
+    assert (cand["name"], cand["ipv4_address"]) == (T.GATEWAY_NEXT_NAME, f"{cfg.subnet_prefix}.255.250")
+    same = {k: v for k, v in cand.items() if k not in ("name", "ipv4_address")}
+    assert same == {k: v for k, v in final.items() if k not in ("name", "ipv4_address")}
+    env = final["environment"]
+    assert env["BDH_GATEWAY_CONTROL_PORT"] == str(T.GATEWAY_CONTROL_PORT)
+    assert env["BDH_GATEWAY_CONTROL_NET"] == cfg.egress_cidr
+
+
+# -- DNS isolation (M4) ----------------------------------------------------------------
+
+@pytest.mark.parametrize("network", ["none", "outbound", "lan"])
+def test_an_unlabelled_image_keeps_its_exact_spec(cfg, network):
+    p = plan(network, companions=("go2rtc",))
+    assert T.app_container(cfg, p) == T._app_container(cfg, p)
+    assert T.spec_hash(T.app_container(cfg, p, dns_isolated=False)) == T.spec_hash(T._app_container(cfg, p))
+    assert T.companion_container(cfg, p, "go2rtc") == T._companion_container(cfg, p, "go2rtc")
+
+
+@pytest.mark.parametrize("network", ["none", "outbound"])
+def test_a_labelled_image_gets_no_resolver(cfg, network):
+    p = plan(network, companions=("go2rtc",))
+    for spec in (T.app_container(cfg, p, dns_isolated=True), T.companion_container(cfg, p, "go2rtc", True)):
+        assert spec["host_config"]["dns"] == ["127.0.0.1"], spec["name"]
+
+
+def test_lan_apps_are_never_isolated(cfg):
+    p = plan("lan", companions=("go2rtc", "aec"))
+    assert "dns" not in T.app_container(cfg, p, dns_isolated=True)["host_config"]
+    assert "dns" not in T.companion_container(cfg, p, "aec", True)["host_config"]
+
+
+def test_the_dns_probe_subject_is_an_app_container(cfg):
+    """The check runs the real app host config, so it tests what apps get."""
+    for network, isolated in (("none", False), ("outbound", False), ("outbound", True)):
+        subject = T.dnsprobe_subject(cfg, "img", "n" * 12, "sx", network, isolated, None, T.DNSPROBE_SUBJECT_NET)
+        app = T.app_container(cfg, plan(network), dns_isolated=isolated)["host_config"]
+        for key in ("read_only", "cap_drop", "security_opt", "dns"):
+            assert subject["host_config"].get(key) == app.get(key), key
+        assert subject["network"] == T.DNSPROBE_SUBJECT_NET and subject["user"] == "10001:10001"
+
+
+def test_the_dns_probe_networks(cfg):
+    probe, subject = T.dnsprobe_networks(cfg)
+    assert probe["internal"] is False and subject["internal"] is True
+    assert T.dnsprobe_fixture_ip(cfg).startswith(cfg.subnet_prefix + ".254.")
+
+
+def test_the_gateway_token_is_in_env_but_not_in_the_stamp(cfg):
+    a = T.gateway_container(cfg, "img", token="bdhgw1_" + "a" * 43)
+    assert a["environment"][T.GATEWAY_TOKEN_ENV] == "bdhgw1_" + "a" * 43
+    assert a["labels"][T.TOKEN_VERIFIER_LABEL] == T.token_verifier("bdhgw1_" + "a" * 43)
+    assert "bdhgw1_" not in json.dumps(a["labels"])
+    assert "bdhgw1_" + "a" * 43 not in T.spec_hash(a)
+    no_token = T.gateway_container(cfg, "img")
+    assert T.GATEWAY_TOKEN_ENV not in no_token["environment"] and T.TOKEN_VERIFIER_LABEL not in no_token["labels"]

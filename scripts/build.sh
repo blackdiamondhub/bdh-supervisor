@@ -20,6 +20,8 @@ runtime=${RUNTIME_IMAGE:-bdh-app-runtime:test}
 
 docker build -q -f runtime/Dockerfile -t "$runtime" . >/dev/null
 docker build -q -f supervisor/Dockerfile -t "${SUPERVISOR_IMAGE:-bdh-supervisor:test}" . >/dev/null
+docker build -q -f gateway/Dockerfile --build-arg "GATEWAY_REV=$(python3 scripts/gateway_rev.py)" \
+    -t "${GATEWAY_IMAGE:-bdh-gateway:test}" . >/dev/null
 
 if ! docker inspect bdh-test-registry >/dev/null 2>&1; then
     docker run -d --name bdh-test-registry -p 127.0.0.1:5000:5000 registry:2 >/dev/null

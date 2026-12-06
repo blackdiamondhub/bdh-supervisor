@@ -28,7 +28,10 @@ from .test_manager import installed, request, settle
 
 TRACKED = MUTATING_DRIVER_CALLS | SHARED_DRIVER_CALLS
 # Driver calls that only read.
-READ_ONLY_DRIVER_CALLS = frozenset({"state", "logs", "stats", "health", "data_volumes", "volumes_in_use"})
+READ_ONLY_DRIVER_CALLS = frozenset({"state", "logs", "stats", "health", "data_volumes", "volumes_in_use",
+                                    "gateway_info"})
+# Shared calls the API makes (not the loop).
+API_SHARED_CALLS = frozenset({"rotate_gateway_token"})
 PACKAGE = Path(manager_module.__file__).parent
 
 
@@ -198,7 +201,7 @@ PARAMS = pytest.mark.parametrize(("setup", "method", "expect"), [(s, m, e) for _
 
 def test_every_changing_call_is_exercised():
     assert {method for _, _, method, _ in CASES} == MUTATING_DRIVER_CALLS
-    assert {method for method, _ in LOOP_CASES} == SHARED_DRIVER_CALLS
+    assert {method for method, _ in LOOP_CASES} == SHARED_DRIVER_CALLS - API_SHARED_CALLS
 
 
 def hold_up(driver, method, entered, release, on_return=None):
@@ -329,8 +332,14 @@ def _refresh_tick(manager):
     manager._refreshed_at = float("-inf")
 
 
+def _gateway_tick(manager):
+    manager.prepared = manager.resumed = True
+    manager._last_prepare = manager._refreshed_at = time.monotonic()
+
+
 # (the shared Docker call to hold up, how to make the loop's next tick make it)
-LOOP_CASES = [("prepare", _first_tick), ("refresh_companions", _refresh_tick)]
+LOOP_CASES = [("prepare", _first_tick), ("refresh_companions", _refresh_tick),
+              ("gateway_tick", _gateway_tick)]
 
 
 @pytest.mark.parametrize(("method", "setup"), LOOP_CASES, ids=[m for m, _ in LOOP_CASES])

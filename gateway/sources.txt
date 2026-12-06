@@ -1,0 +1,7 @@
+# Files whose content defines the gateway image (its rev). Every COPY source
+# in gateway/Dockerfile must be listed here (tests/test_gateway_image.py).
+gateway/Dockerfile
+supervisor/bdh_supervisor/gateway.py
+supervisor/bdh_supervisor/egress.py
+supervisor/bdh_supervisor/egress_names.py
+supervisor/bdh_supervisor/dnsprobe.py

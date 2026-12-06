@@ -57,6 +57,22 @@ jobs:
           name: rss
           path: dist/rss.json
           if-no-files-found: ignore
+  runtime-audit:
+    # The app runtime base's lock against OSV with the SDK's audit (the same
+    # one app CI runs). Warn mode: it annotates and summarises, never fails.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: blackdiamondhub/bdh-sdk
+          ref: v0
+          path: .sdk
+      - name: Audit runtime/requirements.txt
+        run: |
+          set -euo pipefail
+          bash scripts/audit_gate.sh .sdk runtime/requirements.txt runtime warn build
+
   candidate-images:
     runs-on: ubuntu-latest
     steps:
@@ -80,7 +96,7 @@ jobs:
     # These images with the hub, SDK and fixture apps pinned by the hub's
     # stack.lock.json, end to end (BlackDiamondHub tests/e2e).
     needs: candidate-images
-    uses: blackdiamondhub/BlackDiamondHub/.github/workflows/stack-e2e.yml@b106d68367b10e64228bc0573728b9ade58760ef
+    uses: blackdiamondhub/BlackDiamondHub/.github/workflows/stack-e2e.yml@b85324dc1f755e331c67486eca60c0fa968d2986
     with:
       supervisor_image: bdh-supervisor:candidate
       runtime_image: bdh-app-runtime:candidate

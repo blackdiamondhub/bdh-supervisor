@@ -45,6 +45,23 @@ class RuntimeDriver(ABC):
         companions on an older image then show up in `state().stale_companions`."""
         return None
 
+    def gateway_tick(self):
+        """Retry a failed gateway update once its backoff has passed (called
+        every reconcile pass; cheap when nothing is due). Returns the gateway's
+        health, ``{"state": "ok"|"stale"|"degraded"|"down"|"unknown", ...}``,
+        or ``{}`` for drivers without a gateway."""
+        return {}
+
+    def gateway_info(self):
+        """What the hub needs to authenticate gateway reports: the token's
+        sha256 (never the token), its epoch, the gateway's address, image and
+        rev, its state and the DNS isolation check. ``{}`` without a gateway."""
+        return {}
+
+    def rotate_gateway_token(self):
+        """Move the gateway to a new token (verify-first swap); ``{"epoch": n}``."""
+        raise DriverError("this driver has no gateway")
+
     @abstractmethod
     def pull(self, app_id, ref):
         """Pull ``ref`` (an :class:`~bdh_supervisor.models.ImageRef`) by digest and

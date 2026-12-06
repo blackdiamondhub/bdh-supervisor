@@ -11,6 +11,7 @@ It changes the host firewall (and removes its rules again), so run it on a
 throwaway host or CI runner.
 """
 import asyncio
+import collections
 import json
 import os
 import re
@@ -50,6 +51,29 @@ class _Recorder(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self):  # noqa: N802 - the gateway's connection reports
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        cls = type(self)
+        cls.posts.append({"path": self.path, "auth": self.headers.get("Authorization", ""),
+                          "ok": not cls.outage, "body": json.loads(body or b"{}")})
+        if cls.outage:
+            self.send_response(503)
+            self.send_header("Retry-After", str(cls.retry_after))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        # The hub's broker envelope; the gateway dequeues only on its own seq.
+        reply = json.dumps({"ok": True, "result": {"ack": cls.posts[-1]["body"].get("seq")}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+
+    posts = []
+    outage = False
+    retry_after = 2
 
     def log_message(self, *args):
         pass
@@ -98,6 +122,7 @@ def env(tmp_path_factory):
         image_prefix=PREFIX,
         attestation="off",
         supervisor_image=os.environ.get("BDH_TEST_SUPERVISOR_IMAGE", "bdh-supervisor:test"),
+        gateway_image=os.environ.get("BDH_TEST_GATEWAY_IMAGE", ""),
         broker_host=BROKER_HOST,
         broker_port=BROKER_PORT,
         firewall="required",
@@ -112,12 +137,18 @@ def env(tmp_path_factory):
     try:
         info = driver.prepare()
         assert info["firewall"], "the firewall helper failed; see the supervisor log"
+        assert info["gateway"]["state"] == "ok", info["gateway"]
         yield {"cfg": cfg, "driver": driver, "client": client, "catalog": catalog, "images": images, "T": T,
                "manager": Manager(cfg, driver, catalog)}
     finally:
         broker.shutdown()
         probe.shutdown()
         _teardown(cfg, driver, client)
+        # Every report this gateway sent, as sent: the hub's contract test
+        # (BlackDiamondHub egress/tests) replays them against its ingest.
+        dump = os.environ.get("BDH_TEST_POSTS_DUMP", "dist/egress_posts.json")
+        if dump:
+            Path(dump).write_text(json.dumps([p["body"] for p in _Recorder.posts]))
 
 
 def _teardown(cfg, driver, client):
@@ -129,6 +160,7 @@ def _teardown(cfg, driver, client):
                  lambda: client.volumes.get(T.snapshot_volume(APP)).remove(force=True),
                  lambda: driver.gc(APP, set()),
                  lambda: client.containers.get(T.GATEWAY_NAME).remove(force=True),
+                 lambda: client.containers.get(T.GATEWAY_NEXT_NAME).remove(force=True),
                  lambda: driver._run_once(T.firewall_container(cfg, cfg.supervisor_image, "remove"), 60),
                  lambda: client.networks.get(T.EGRESS_NETWORK).remove()):
         try:
@@ -453,6 +485,142 @@ async def test_quick_restarts_reopen_the_database(env):
                 driver.stop(APP)
     finally:
         driver.stop(APP)
+
+
+# Opens a connection to the gateway's broker relay, holds it for {hold}s
+# (while the test changes the supervisor), then uses it.
+HELD_SESSION = """
+import socket, time
+s = socket.create_connection(("{host}", 8099), timeout=5)
+time.sleep({hold})
+try:
+    s.sendall(b"GET /_broker/ping HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n")
+    s.settimeout(10)
+    print(s.recv(64).decode("latin-1").splitlines()[0])
+except OSError as exc:
+    print("DROPPED", exc)
+"""
+
+
+def _derived_image(client, base, tag, label):
+    """A new image ID from ``base`` (one more label): a new release of it."""
+    import io as _io
+    client.images.build(fileobj=_io.BytesIO(f"FROM {base}\nLABEL org.blackdiamondhub.test={label}\n".encode()),
+                        tag=tag, rm=True)
+    return client.images.get(tag).id
+
+
+async def test_gateway_lifecycle(env):
+    """The gateway runs its own image: a supervisor-only release keeps the
+    container (and a live session through it); a new gateway image replaces it
+    exactly once, verify-first at the spare address and then moved to .254;
+    rolling back is one more swap; an interrupted swap is finished on the next
+    pass, adopting the candidate if the old gateway is already gone."""
+    import dataclasses
+
+    import docker
+
+    from bdh_supervisor.docker_driver import DockerDriver
+    from bdh_supervisor.models import AppPlan
+
+    cfg, client, T = env["cfg"], env["client"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE (scripts/build.sh builds it)")
+    driver = env["driver"]
+    plan = AppPlan(app_id=APP, version=env["images"]["version"], image=env["images"]["hello"][0], slot=SLOT,
+                   network="outbound", memory_mb=96, token=TOKEN)
+    await asyncio.to_thread(driver.start, plan)
+    gw_ip = T.gateway_ip(cfg, SLOT, "outbound")
+
+    def gateway():
+        return client.containers.get(T.GATEWAY_NAME)
+
+    def ping():
+        app = client.containers.get(T.container_name(APP))
+        return _exec_py(app, FETCH.format(url=f"http://{gw_ip}:8099/_broker/ping"))[1]
+
+    def check(drv, image_id):
+        gw = gateway()
+        assert gw.attrs["Image"] == image_id
+        nets = gw.attrs["NetworkSettings"]["Networks"]
+        assert nets[T.EGRESS_NETWORK]["IPAddress"] == T.host_ip(cfg, 255, T.GATEWAY_HOST), nets
+        assert nets[T.app_network(APP)]["IPAddress"] == gw_ip, nets
+        assert drv._missing_attachments() == []
+        assert drv.gateway_health()["state"] == "ok", drv.gateway_health()
+        with pytest.raises(docker.errors.NotFound):
+            client.containers.get(T.GATEWAY_NEXT_NAME)
+        assert ping().startswith("HTTP 200")
+        return gw.id
+
+    try:
+        for _ in range(120):
+            if driver.health(plan):
+                break
+            time.sleep(0.5)
+        else:
+            raise AssertionError(driver.logs(APP, 100))
+        gw_image = client.images.get(cfg.gateway_image).id
+        first = check(driver, gw_image)
+        assert driver.gateway_health()["rev"], "the gateway image carries no rev label"
+
+        # 1. A supervisor-only release (new supervisor image, same gateway ref,
+        #    new process): no recreate, and a session open across it survives.
+        sup_next = "bdh-supervisor:test-next"
+        _derived_image(client, cfg.supervisor_image, sup_next, "sup-next")
+        app = client.containers.get(T.container_name(APP))
+        held = {}
+        t = threading.Thread(target=lambda: held.setdefault(
+            "out", _exec_py(app, HELD_SESSION.format(host=gw_ip, hold=6))[1]))
+        t.start()
+        time.sleep(1)
+        released = DockerDriver(dataclasses.replace(cfg, supervisor_image=sup_next), client)
+        info = await asyncio.to_thread(released.prepare)
+        assert info["firewall"] and info["gateway"]["state"] == "ok", info
+        t.join(20)
+        assert gateway().id == first, "a supervisor-only release recreated the gateway"
+        assert re.match(r"HTTP/1\.[01] 200", held.get("out", "")), held
+
+        # 2. A new gateway image: exactly one swap, verify-first, moved to .254.
+        gw_next = "bdh-gateway:test-next"
+        next_id = _derived_image(client, cfg.gateway_image, gw_next, "gw-next")
+        upgraded_cfg = dataclasses.replace(cfg, gateway_image=gw_next)
+        upgraded = DockerDriver(upgraded_cfg, client)
+        await asyncio.to_thread(upgraded.prepare)
+        second = check(upgraded, next_id)
+        assert second != first
+        await asyncio.to_thread(upgraded.prepare)  # idempotent
+        assert gateway().id == second, "an unchanged gateway was recreated"
+
+        # 3. Rollback to the previous image: one more swap.
+        await asyncio.to_thread(driver.prepare)
+        third = check(driver, gw_image)
+        assert third != second
+
+        # 4. Interrupted swap, supervisor gone after starting the candidate:
+        #    the next pass replaces the stale candidate and swaps once.
+        token = driver.gateway_token()
+        cand = T.gateway_container(upgraded_cfg, gw_next, candidate=True, token=token)
+        upgraded._create(cand, start=True,
+                         stamp=T.spec_hash(T.gateway_container(upgraded_cfg, gw_next, token=token)))
+        await asyncio.to_thread(upgraded.prepare)
+        fourth = check(upgraded, next_id)
+        assert fourth not in (third,)
+
+        # 5. Interrupted after removing the old gateway, before the rename:
+        #    the candidate is adopted, not replaced.
+        upgraded._create(T.gateway_container(cfg, cfg.gateway_image, candidate=True, token=token), start=True,
+                         stamp=T.spec_hash(T.gateway_container(cfg, cfg.gateway_image, token=token)))
+        cand_id = client.containers.get(T.GATEWAY_NEXT_NAME).id
+        gateway().remove(force=True)
+        await asyncio.to_thread(driver.prepare)
+        assert check(driver, gw_image) == cand_id, "the interrupted swap's candidate was not adopted"
+    finally:
+        driver.stop(APP)
+        for tag in ("bdh-supervisor:test-next", "bdh-gateway:test-next"):
+            try:
+                client.images.remove(tag, force=True)
+            except Exception:  # noqa: BLE001 - the gateway may still use it; the runner is throwaway
+                pass
 
 
 def _send(url, path, headers):
@@ -877,3 +1045,939 @@ async def test_leftover_data_an_error_reply_with_the_volume_gone_is_unknown(env)
         driver.__dict__.pop("remove_volume", None)
         _scratch_cleanup(client, [app_id])
         manager.data.pop(app_id, None)
+
+
+# --- M4: connection reports, the control port and DNS isolation --------------
+
+LOAD = """
+import asyncio, collections
+async def one(host, hold):
+    try:
+        r, w = await asyncio.wait_for(asyncio.open_connection({gw!r}, 3128), 5)
+        w.write(("CONNECT %s:443 HTTP/1.1\\r\\nHost: %s:443\\r\\n\\r\\n" % (host, host)).encode())
+        await w.drain()
+        line = await asyncio.wait_for(r.readline(), 15)
+        if hold and line.startswith(b"HTTP/1.1 200"):
+            await asyncio.sleep(hold)
+        w.close()
+        return line[:12].decode("latin-1").strip()
+    except Exception as e:
+        return type(e).__name__
+async def main():
+    jobs = [one("h%d.m4load.invalid" % i, 0) for i in range(380)]
+    jobs += [one("1.1.1.1", 4) for _ in range(100)]
+    print(dict(collections.Counter(await asyncio.gather(*jobs))))
+asyncio.run(main())
+"""
+
+CONTROL_PROBE = """
+import socket
+try:
+    s = socket.create_connection(({host!r}, 3129), timeout=3)
+    s.sendall(b"GET /stats HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n")
+    s.settimeout(3)
+    print("ANSWER", s.recv(64))
+except OSError as e:
+    print("NONE", type(e).__name__)
+"""
+
+def _cgroup(container, name):
+    """A cgroup file of ``container``, read from outside it.
+
+    The tests run with ``--pid host``, so the container's own view of its
+    cgroup is at /proc/<pid>/root. Reading it this way starts no process in
+    the container: an exec'd ``python -c`` lands in the gateway's cgroup and
+    adds its own interpreter (several MiB) to memory.current and memory.peak.
+    """
+    container.reload()
+    with open(f"/proc/{container.attrs['State']['Pid']}/root/sys/fs/cgroup/{name}") as f:
+        return f.read()
+
+
+def _cgroup_stat(container, name):
+    return {k: int(v) for k, v in (line.split() for line in _cgroup(container, name).splitlines())}
+
+
+def _gateway_peak(gw):
+    return int(_cgroup(gw, "memory.peak").strip())
+
+
+def _delivered(host, since=0):
+    rows = []
+    for post in _Recorder.posts[since:]:
+        if post["ok"]:
+            rows += [r for r in post["body"].get("rows", []) if r.get("host") == host]
+    return rows
+
+
+async def _outbound(env, network="outbound", app_id=APP, slot=SLOT):
+    from bdh_supervisor.models import AppPlan
+
+    driver, client, T = env["driver"], env["client"], env["T"]
+    plan = AppPlan(app_id=app_id, version=env["images"]["version"], image=env["images"]["hello"][0], slot=slot,
+                   network=network, memory_mb=96, token=TOKEN)
+    await asyncio.to_thread(driver.start, plan)
+    for _ in range(120):
+        if driver.health(plan):
+            return client.containers.get(T.container_name(app_id))
+        time.sleep(0.5)
+    # One attempt, no retry. A SQLite "disk I/O error" here has meant the
+    # Docker host ran out of disk (SQLITE_IOERR_SHMSIZE in WAL recovery):
+    # check `df` before anything else.
+    raise AssertionError(driver.logs(app_id, 100))
+
+
+async def test_connection_reports_survive_a_broker_outage(env):
+    """What an outbound app connects to reaches the broker op with the gateway's
+    token, attributed to the app, with the SNI and byte counts; while the hub
+    answers 503 nothing is lost or counted twice."""
+    cfg, driver = env["cfg"], env["driver"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    app = await _outbound(env)
+    try:
+        assert await asyncio.to_thread(driver.push_slots)
+        token = driver.gateway_token()
+        start = len(_Recorder.posts)
+        _, out = _exec_py(app, FETCH.format(url="https://api.github.com/zen"))
+        assert re.match(r"(HTTP|ERROR) \d{3}\b", out), out
+        deadline = time.monotonic() + 150
+        while not _delivered("api.github.com", start) and time.monotonic() < deadline:
+            await asyncio.sleep(2)
+        (row, *_) = _delivered("api.github.com", start) or [None]
+        assert row, [p["path"] for p in _Recorder.posts[start:]]
+        post = next(p for p in _Recorder.posts[start:] if row in p["body"].get("rows", []))
+        assert post["path"] == "/_broker/rpc/gateway.egress_report"
+        assert post["auth"] == f"Bearer {token}", "the report was not sent with the gateway token"
+        assert (row["app"], row["version"], row["port"], row["sni"], row["mismatch"]) == (
+            APP, env["images"]["version"], 443, "api.github.com", False), row
+        assert row["up"] > 0 and row["down"] > 0 and row["conns"] >= 1 and row["addrs"], row
+        assert row["install"] and row["outcome"] == "ok", row
+
+        # Outage: connections made while the hub answers 503 arrive once, after.
+        _Recorder.outage = True
+        start = len(_Recorder.posts)
+        hosts = [f"o{i}.m4outage.invalid" for i in range(5)]
+        for host in hosts:
+            _exec_py(app, FETCH.format(url=f"https://{host}/"))
+        deadline = time.monotonic() + 150
+        while time.monotonic() < deadline and not any(
+                r.get("host") in hosts for p in _Recorder.posts[start:] for r in p["body"].get("rows", [])):
+            await asyncio.sleep(2)
+        refused = [p for p in _Recorder.posts[start:] if not p["ok"]]
+        assert refused, "no report was attempted during the outage"
+        _Recorder.outage = False
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and sum(len(_delivered(h, start)) for h in hosts) < len(hosts):
+            await asyncio.sleep(1)
+        await asyncio.sleep(5)  # a duplicate delivery would land now
+        counts = {h: sum(r["conns"] for r in _delivered(h, start)) for h in hosts}
+        assert counts == dict.fromkeys(hosts, 1), counts
+        seqs = [p["body"]["seq"] for p in _Recorder.posts[start:] if p["ok"]]
+        assert len(seqs) == len(set(seqs)), seqs
+        print("outage: refused posts", len(refused), "delivered", len(seqs))
+    finally:
+        _Recorder.outage = False
+        driver.stop(APP)
+
+
+def _sealed(hosts, since):
+    """Rows for ``hosts`` the gateway tried to deliver (any answer)."""
+    return [r for p in _Recorder.posts[since:] for r in p["body"].get("rows", []) if r.get("host") in hosts]
+
+
+async def test_a_swap_delivers_reports_the_old_gateway_holds(env):
+    """Rows sealed while the hub answered 503 (with a long Retry-After) are
+    still held by the gateway when it is swapped (here by a token rotation):
+    the old gateway is stopped with SIGTERM and a wait, flushes them, and they
+    arrive once, within 60 s, with nothing counted twice."""
+    cfg, driver = env["cfg"], env["driver"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    app = await _outbound(env)
+    try:
+        assert await asyncio.to_thread(driver.push_slots)
+        old_epoch = driver.gateway_info()["epoch"]
+        _Recorder.outage, _Recorder.retry_after = True, 600
+        start = len(_Recorder.posts)
+        hosts = [f"s{i}.m4swap.invalid" for i in range(4)]
+        for host in hosts:
+            _exec_py(app, FETCH.format(url=f"https://{host}/"))
+        deadline = time.monotonic() + 150
+        while time.monotonic() < deadline and not _sealed(hosts, start):
+            await asyncio.sleep(2)
+        assert _sealed(hosts, start), "the rows were never sealed"
+        _Recorder.outage = False
+        old_id = env["client"].containers.get(env["T"].GATEWAY_NAME).id
+        swapped = time.monotonic()
+        assert await asyncio.to_thread(driver.rotate_gateway_token) == {"epoch": old_epoch + 1}
+        assert env["client"].containers.get(env["T"].GATEWAY_NAME).id != old_id
+        while time.monotonic() - swapped < 60 and sum(len(_delivered(h, start)) for h in hosts) < len(hosts):
+            await asyncio.sleep(1)
+        took = time.monotonic() - swapped
+        await asyncio.sleep(5)
+        counts = {h: sum(r["conns"] for r in _delivered(h, start)) for h in hosts}
+        assert counts == dict.fromkeys(hosts, 1), counts
+        seqs = [(p["body"]["boot"], p["body"]["seq"]) for p in _Recorder.posts[start:] if p["ok"]]
+        assert len(seqs) == len(set(seqs)), seqs
+        info = driver.gateway_info()
+        assert info["epoch"] == old_epoch + 1 and info["running_verifier_matches"], info
+        print(f"swap: pending rows delivered {took:.1f}s after the rotation started")
+        assert took < 60
+    finally:
+        _Recorder.outage, _Recorder.retry_after = False, 2
+        driver.stop(APP)
+
+
+async def test_a_rebuild_is_never_attributed_to_the_previous_revision(env):
+    """A new build of the app gets a new network (and gateway MAC). With the
+    map push for it failing, and then an old map pushed late, its connections
+    are "(unmapped)", never the previous build's; once the map is right they
+    carry the new digest."""
+    from bdh_supervisor.models import AppPlan
+
+    cfg, driver, client, T = env["cfg"], env["driver"], env["client"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    builds = env["images"]["hello"]
+    digest = [b.rsplit("@", 1)[1] for b in builds[:2]]
+    app = await _outbound(env)
+    real_push = driver.push_slots
+    try:
+        assert await asyncio.to_thread(driver.push_slots)
+        net0 = client.networks.get(T.app_network(APP)).id
+        start = len(_Recorder.posts)
+        _exec_py(app, FETCH.format(url="https://r0.m4rev.invalid/"))
+        deadline = time.monotonic() + 150
+        while time.monotonic() < deadline and not _delivered("r0.m4rev.invalid", start):
+            await asyncio.sleep(2)
+        (row0,) = _delivered("r0.m4rev.invalid", start)
+        assert (row0["app"], row0["digest"]) == (APP, digest[0]), row0
+        old_map = await asyncio.to_thread(driver._slot_entries)
+
+        # The rebuild, with every map push failing.
+        driver.push_slots = lambda: False
+        plan = AppPlan(app_id=APP, version=env["images"]["version"], image=builds[1], slot=SLOT,
+                       network="outbound", memory_mb=96, token=TOKEN)
+        await asyncio.to_thread(driver.start, plan)
+        for _ in range(120):
+            if driver.health(plan):
+                break
+            time.sleep(0.5)
+        net1 = client.networks.get(T.app_network(APP)).id
+        assert net1 != net0, "a new revision must get a new network"
+        app = client.containers.get(T.container_name(APP))
+        _exec_py(app, FETCH.format(url="https://r1.m4rev.invalid/"))
+        # And the old map arrives late, with a newer generation.
+        status, _ = await asyncio.to_thread(driver._control, "PUT", "/slots",
+                                            {"gen": driver._next_gen(), "slots": old_map})
+        assert status == 200
+        _exec_py(app, FETCH.format(url="https://r2.m4rev.invalid/"))
+        deadline = time.monotonic() + 150
+        while time.monotonic() < deadline and not (_delivered("r1.m4rev.invalid", start)
+                                                    and _delivered("r2.m4rev.invalid", start)):
+            await asyncio.sleep(2)
+        for host in ("r1.m4rev.invalid", "r2.m4rev.invalid"):
+            rows = _delivered(host, start)
+            assert rows and all(r["app"] == "(unmapped)" and r["digest"] == "" for r in rows), (host, rows)
+
+        # The heal: the right map, and the new digest.
+        driver.push_slots = real_push
+        assert await asyncio.to_thread(driver.push_slots)
+        _exec_py(app, FETCH.format(url="https://r3.m4rev.invalid/"))
+        deadline = time.monotonic() + 150
+        while time.monotonic() < deadline and not _delivered("r3.m4rev.invalid", start):
+            await asyncio.sleep(2)
+        (row3,) = _delivered("r3.m4rev.invalid", start)
+        assert (row3["app"], row3["digest"]) == (APP, digest[1]), row3
+        assert row3["install"] != row0["install"]
+    finally:
+        driver.push_slots = real_push
+        driver.stop(APP)
+
+
+async def test_apps_cannot_reach_the_gateway_control_port(env):
+    cfg, driver, T = env["cfg"], env["driver"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    app = await _outbound(env)
+    try:
+        for host in (T.gateway_ip(cfg, SLOT, "outbound"), T.host_ip(cfg, 255, T.GATEWAY_HOST)):
+            _, out = _exec_py(app, CONTROL_PROBE.format(host=host))
+            assert "HTTP" not in out, f"{host}:3129 answered an app: {out}"
+        status, stats = await asyncio.to_thread(driver._control, "GET", "/stats")
+        assert status == 200 and stats["mapped"] >= 1, (status, stats)
+    finally:
+        driver.stop(APP)
+
+
+async def test_gateway_memory_under_load(env):
+    """480 connections at once from one app (380 distinct names, 100 held tunnels):
+    the gateway stays under 48 MB and answers every one. The 380 names are
+    ``.invalid`` on purpose, so each is a distinct key that never resolves:
+    expect 380 x 502 (``unresolved``) plus 100 x 200 for the held tunnels."""
+    cfg, driver, client, T = env["cfg"], env["driver"], env["client"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    app = await _outbound(env)
+    try:
+        _, out = _exec_py(app, LOAD.format(gw=T.gateway_ip(cfg, SLOT, "outbound")))
+        print("load:", out)
+        outcomes = json.loads(out.replace("'", '"'))
+        assert sum(n for k, n in outcomes.items() if k.startswith("HTTP/1.1")) == 480, outcomes
+        gw = client.containers.get(T.GATEWAY_NAME)
+        peak = _gateway_peak(gw)
+        status, stats = await asyncio.to_thread(driver._control, "GET", "/stats")
+        print(f"gateway memory.peak {peak / 2**20:.1f} MiB; stats {stats}")
+        assert peak < 48 * 2**20, f"gateway peak {peak / 2**20:.1f} MiB"
+    finally:
+        driver.stop(APP)
+
+
+# The §4.7 resource gate. Several outbound apps (one app alone is held to its
+# per-app share) first fill the table past its 4,096-key cap with names that
+# never resolve, then hold the proxy pool oversubscribed with tunnels that the
+# remote closes and the client reopens, every 503 retried, while the hub is
+# down so the sealed chunks wait in the outbox. The broker relay is timed once
+# a second from an untouched client and from inside an app on its own network.
+SEAL_WAIT = 65  # one SEAL_INTERVAL and a little
+GATE_APPS = 5
+GATE_KEYS = 9000  # either side of any seal boundary holds > 4,096 of them
+HOLDERS = 150  # per app; 750 against the 256-connection pool
+HOLD_PAUSE = float(os.environ.get("BDH_GATE_HOLD_PAUSE", "0.2"))  # a holder's pause before it reconnects
+LOAD_COMMON = """
+import asyncio, collections, json, time
+GW = {gw!r}
+seen = collections.Counter()
+async def connect(host):
+    while True:
+        try:
+            r, w = await asyncio.wait_for(asyncio.open_connection(GW, 3128), 10)
+            w.write(("CONNECT %s:443 HTTP/1.1\\r\\nHost: %s:443\\r\\n\\r\\n" % (host, host)).encode())
+            await w.drain()
+            line = await asyncio.wait_for(r.readline(), 30)
+        except Exception as e:
+            seen["error_" + type(e).__name__] += 1
+            await asyncio.sleep(0.05)
+            continue
+        code = line[9:12].decode("latin-1") or "none"
+        if code == "503":
+            # Honour Retry-After (every refusal at accept sends it: rate limits and a full pool).
+            try:
+                rest = await asyncio.wait_for(r.readuntil(b"\\r\\n\\r\\n"), 5)
+            except Exception:
+                rest = b""
+            throttled = b"Retry-After:" in rest
+            seen["busy_rate" if throttled else "busy_pool"] += 1
+            w.close()
+            await asyncio.sleep(1 if throttled else 0.05)
+            continue
+        return r, w, code
+"""
+LOAD_FILL = LOAD_COMMON + """
+async def churn(names):
+    while names:
+        r, w, code = await connect(names.pop())
+        seen["name_" + code] += 1
+        w.close()
+async def main():
+    names = ["k%d.{tag}.m4gate.invalid" % i for i in range({keys})]
+    t = time.monotonic()
+    await asyncio.gather(*(churn(names) for _ in range(100)))
+    seen["fill_seconds"] = round(time.monotonic() - t, 1)
+    print(json.dumps(seen))
+asyncio.run(main())
+"""
+LOAD_HOLD = LOAD_COMMON + """
+async def holder(until):
+    while time.monotonic() < until:
+        r, w, code = await connect("one.one.one.one")
+        seen["hold_" + code] += 1
+        if code == "200":
+            try:
+                await asyncio.wait_for(r.read(1), max(0.1, until - time.monotonic()))
+            except Exception:
+                pass
+        w.close()
+        await asyncio.sleep({pause})
+async def main():
+    until = time.monotonic() + {seconds}
+    await asyncio.gather(*(holder(until) for _ in range({holders})))
+    print(json.dumps(seen))
+asyncio.run(main())
+"""
+RELAY_PINGER = """
+import json, time, urllib.request
+lat, errs = [], 0
+end = time.monotonic() + {seconds}
+while time.monotonic() < end:
+    t = time.monotonic()
+    try:
+        urllib.request.urlopen({url!r}, timeout=5).read()
+        lat.append(round((time.monotonic() - t) * 1000, 2))
+    except Exception:
+        errs += 1
+    time.sleep(max(0, 1 - (time.monotonic() - t)))
+print(json.dumps({{"lat": lat, "errs": errs}}))
+"""
+
+
+def _p99(values):
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(len(ordered) * 0.99))]
+
+
+def _cpu(container):
+    stat = _cgroup_stat(container, "cpu.stat")
+    return {k: stat.get(k, 0) for k in ("usage_usec", "nr_periods", "nr_throttled", "throttled_usec")}
+
+
+def _relay_pings(url, seconds, out):
+    """The broker relay, timed once a second from outside any app (an untouched client)."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        t = time.monotonic()
+        try:
+            urllib.request.urlopen(url, timeout=5).read()
+            out["lat"].append(round((time.monotonic() - t) * 1000, 2))
+        except Exception:  # noqa: BLE001
+            out["errs"] += 1
+        time.sleep(max(0, 1 - (time.monotonic() - t)))
+
+
+def _summary(lat):
+    return f"n={len(lat)} p50 {sorted(lat)[len(lat) // 2]} ms p99 {_p99(lat)} ms max {max(lat)} ms"
+
+
+def _load_network(env, app_id, slot):
+    """An outbound app network for ``app_id`` set up exactly as ``start`` does
+    (its own gateway address, attributed in the slot map), without the app:
+    the test image only answers to one app id, and the per-app limits are
+    keyed on the gateway address, so each load needs its own network."""
+    from bdh_supervisor import docker_driver as D
+    from bdh_supervisor.models import AppPlan
+
+    cfg, driver = env["cfg"], env["driver"]
+    image = env["images"]["hello"][0]
+    plan = AppPlan(app_id=app_id, version=env["images"]["version"], image=image, slot=slot,
+                   network="outbound", memory_mb=96, token=TOKEN)
+    gw_ip = env["T"].gateway_ip(cfg, slot, "outbound")
+    net = driver._ensure_network(env["T"].network_spec(cfg, plan),
+                                 {D.GATEWAY_IP_LABEL: gw_ip, D.REVISION_LABEL: D.revision(image)})
+    driver._connect_gateway(net, gw_ip, D.gateway_mac(net.id))
+    driver._slot_cache[gw_ip] = driver._slot_entry(app_id, net.id, plan.version, image)
+    return net, gw_ip
+
+
+def _run_on(env, net, script):
+    """Run ``script`` in a throwaway app-image container on ``net``, as the app user."""
+    client = env["client"]
+    c = client.containers.create(env["images"]["hello"][0], ["python", "-c", script], entrypoint=[],
+                                 user="10001:10001", network=net.name, read_only=True, mem_limit="96m")
+    try:
+        c.start()
+        code = c.wait(timeout=600).get("StatusCode")
+        return code, c.logs().decode("utf-8", "replace").strip()
+    finally:
+        c.remove(force=True)
+
+
+async def test_gateway_resource_gate(env):
+    """§4.7: at the 4,096-key outage load the gateway stays under 48 MB, the
+    broker relay's p99 stays under 250 ms with the proxy pool oversubscribed,
+    and every answered connection is reported exactly once after the outage."""
+    cfg, driver, client, T = env["cfg"], env["driver"], env["client"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    apps = [(f"zzgate{i}", SLOT + 1 + i) for i in range(GATE_APPS)]
+    started = []
+    peaks = {"keys": 0, "pending_bytes": 0, "active": 0, "rejected": 0, "relay_rejected": 0, "throttled": 0,
+             "throttled_total": 0}
+    start = len(_Recorder.posts)
+
+    def ours():
+        posts = [p for p in _Recorder.posts[start:] if p["ok"]]
+        rows = [r for p in posts for r in p["body"].get("rows", [])
+                if r["host"] in ("one.one.one.one", "(other)") or r["host"].endswith(".m4gate.invalid")]
+        slowed = sum(r["conns"] for r in rows if r["outcome"] == "throttled")
+        return (sum(r["conns"] for r in rows)
+                + sum((p["body"].get("spill") or {}).get("conns", 0) for p in posts)), slowed
+
+    def merge(outs):
+        seen = collections.Counter()
+        for _, out in outs:
+            seen.update(json.loads(out.splitlines()[-1]))
+        return seen
+
+    try:
+        app = await _outbound(env)
+        for app_id, slot in apps:
+            started.append((app_id, *await asyncio.to_thread(_load_network, env, app_id, slot)))
+        gw = client.containers.get(T.GATEWAY_NAME)
+        url = f"http://{T.gateway_ip(cfg, SLOT, 'outbound')}:8099/_broker/ping"
+        assert await asyncio.to_thread(driver.push_slots)
+        base = {"lat": [], "errs": 0}
+        await asyncio.to_thread(_relay_pings, url, 10, base)
+        await asyncio.sleep(SEAL_WAIT)  # earlier tests' rows go out before the outage
+        _Recorder.outage, _Recorder.retry_after = True, 2
+        start = len(_Recorder.posts)
+        done = threading.Event()
+
+        def watch():
+            while not done.is_set():
+                status, stats = driver._control("GET", "/stats")
+                if status == 200:
+                    for k in peaks:
+                        peaks[k] = max(peaks[k], stats.get(k, 0))
+                done.wait(1)
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        per_app = GATE_KEYS // GATE_APPS
+        fill = merge(await asyncio.gather(*(
+            asyncio.to_thread(_run_on, env, net, LOAD_FILL.format(gw=gw_ip, keys=per_app, tag=app_id))
+            for app_id, net, gw_ip in started)))
+        cpu0, app0 = _cpu(gw), _cpu(app)
+        relay = {"lat": [], "errs": 0}
+        holds = asyncio.gather(*(
+            asyncio.to_thread(_run_on, env, net, LOAD_HOLD.format(gw=gw_ip, seconds=45, holders=HOLDERS,
+                                                                   pause=HOLD_PAUSE))
+            for app_id, net, gw_ip in started))
+        pinged = asyncio.to_thread(_relay_pings, url, 45, relay)
+        in_app = asyncio.to_thread(_exec_py, app, RELAY_PINGER.format(url=url, seconds=45))
+        hold_outs, _, (_, iout) = await asyncio.gather(holds, pinged, in_app)
+        cpu1, app1 = _cpu(gw), _cpu(app)
+        hold, inside = merge(hold_outs), json.loads(iout)
+        await asyncio.sleep(SEAL_WAIT)  # the last rows are sealed into the outbox during the outage
+        done.set()
+        watcher.join(5)
+        peak = _gateway_peak(gw)
+        refused = sum(1 for p in _Recorder.posts[start:] if not p["ok"])
+        _Recorder.outage = False
+        seen = fill + hold
+        # Every answer, and every refusal at accept (503 + Retry-After: a rate
+        # limit or the full pool), is one count on a row.
+        answered = sum(n for k, n in seen.items() if k.startswith(("hold_", "name_"))) + seen["busy_rate"]
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline and ours()[0] < answered:
+            await asyncio.sleep(2)
+        await asyncio.sleep(5)  # a duplicate delivery would land now
+        got, slowed = ours()
+        overflow = sum(p["body"].get("overflow", 0) for p in _Recorder.posts[start:] if p["ok"])
+
+        def used(a, b):
+            return {k: b[k] - a[k] for k in a}
+        print(f"\nresource gate: memory.peak {peak / 2**20:.1f} MiB; peaks {peaks}; overflow {overflow}; "
+              f"fill {dict(fill)}; hold {dict(hold)}; gateway cpu (hold) {used(cpu0, cpu1)}; "
+              f"app cpu (hold) {used(app0, app1)}; relay baseline {_summary(base['lat'])}; "
+              f"relay under load (untouched client) {_summary(relay['lat'])} errs {relay['errs']}; "
+              f"relay from inside an app {_summary(inside['lat'])} errs {inside['errs']}; "
+              f"refused posts {refused}; answered {answered} reported {got}; slowed {slowed}")
+        assert overflow > 0, "the outage load never reached the table's key cap"
+        # The load asked for more than the gateway admits (its pool or its rate limits).
+        assert peaks["rejected"] + peaks["throttled"] + peaks["throttled_total"] > 0, peaks
+        assert peak < 48 * 2**20, f"gateway peak {peak / 2**20:.1f} MiB"
+        assert relay["errs"] == 0 and len(relay["lat"]) >= 40, relay
+        assert _p99(relay["lat"]) < 250, relay
+        assert not [k for k in seen if k.startswith("error_")], seen
+        assert seen["busy_pool"] == 0, "a refusal at accept came without Retry-After"
+        assert got == answered, (got, answered)
+        # Refusals land on each app's throttled row (or in spill past the key cap).
+        assert 0 < slowed <= seen["busy_rate"], (slowed, seen)
+    finally:
+        _Recorder.outage, _Recorder.retry_after = False, 2
+        driver.stop(APP)
+        for app_id, _slot in apps:
+            driver._remove_network(app_id)
+
+
+# §4.7, the pool and slow peers. Three phases against the real gateway, each
+# with the broker relay timed once a second from an untouched client and the
+# gateway's memory.current sampled throughout:
+#   pool:    three apps hold up to 200 silent tunnels each (600 against the
+#            256 pool; each app's share is 128), and a fourth app knocks.
+#   hello:   200 tunnels each dribble a real ClientHello one byte every 0.25 s
+#            (the SNI wait gives up at HELLO_TIMEOUT; its buffer is capped).
+#   stalled: the whole pool (two apps x 128) each asks for a 1 MB download,
+#            reads one byte and then stops reading, so the gateway must stop
+#            reading upstream. memory.peak over all phases <= 48 MiB.
+POOL_APPS = 3
+POOL_HOLDERS = 200
+PHASE_SECONDS = 30
+POOL_COMMON = """
+import asyncio, collections, json, socket, ssl, time
+GW = {gw!r}
+seen = collections.Counter()
+def hello_bytes(name):
+    inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    obj = ssl.create_default_context().wrap_bio(inc, out, server_hostname=name)
+    try:
+        obj.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    return out.read()
+async def connect(host, until, rcvbuf=None):
+    while time.monotonic() < until:
+        try:
+            sock = socket.socket()
+            if rcvbuf:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+            sock.setblocking(False)
+            await asyncio.wait_for(asyncio.get_running_loop().sock_connect(sock, (GW, 3128)), 10)
+            r, w = await asyncio.open_connection(sock=sock)
+            w.write(("CONNECT %s:443 HTTP/1.1\\r\\nHost: %s:443\\r\\n\\r\\n" % (host, host)).encode())
+            await w.drain()
+            head = await asyncio.wait_for(r.readuntil(b"\\r\\n\\r\\n"), 30)
+        except Exception as e:
+            seen["error_" + type(e).__name__] += 1
+            await asyncio.sleep(0.1)
+            continue
+        code = head[9:12].decode("latin-1")
+        if code == "503":
+            throttled = b"Retry-After:" in head
+            seen["busy_rate" if throttled else "busy_pool"] += 1
+            w.close()
+            await asyncio.sleep(1 if throttled else 0.05)
+            continue
+        seen["code_" + code] += 1
+        return r, w, code
+    return None, None, None
+"""
+POOL_HOLD = POOL_COMMON + """
+async def holder(until):
+    while time.monotonic() < until:
+        r, w, code = await connect("one.one.one.one", until)
+        if code != "200":
+            continue
+        try:
+            await asyncio.wait_for(r.read(1), max(0.1, until - time.monotonic()))
+        except Exception:
+            pass
+        w.close()
+async def main():
+    until = time.monotonic() + {seconds}
+    await asyncio.gather(*(holder(until) for _ in range({holders})))
+    print(json.dumps(seen))
+asyncio.run(main())
+"""
+POOL_KNOCK = POOL_COMMON + """
+async def main():
+    await asyncio.sleep({delay})
+    for _ in range(20):
+        try:
+            r, w = await asyncio.wait_for(asyncio.open_connection(GW, 3128), 10)
+            w.write(b"CONNECT one.one.one.one:443 HTTP/1.1\\r\\nHost: one.one.one.one:443\\r\\n\\r\\n")
+            head = await asyncio.wait_for(r.readuntil(b"\\r\\n\\r\\n"), 30)
+            code = head[9:12].decode("latin-1")
+            seen["knock_" + code + ("_retry_after" if b"Retry-After: 1" in head else "")] += 1
+            w.close()
+        except Exception as e:
+            seen["error_" + type(e).__name__] += 1
+        await asyncio.sleep(0.5)
+    print(json.dumps(seen))
+asyncio.run(main())
+"""
+SLOW_HELLO = POOL_COMMON + """
+async def dribbler(until, hello):
+    while time.monotonic() < until:
+        r, w, code = await connect("one.one.one.one", until)
+        if code != "200":
+            continue
+        try:
+            for b in hello:
+                if time.monotonic() >= until:
+                    break
+                w.write(bytes([b]))
+                await w.drain()
+                seen["dribbled"] += 1
+                await asyncio.sleep(0.25)
+        except Exception:
+            seen["closed_by_remote"] += 1
+        w.close()
+async def main():
+    hello = hello_bytes("one.one.one.one")
+    seen["hello_len"] = len(hello)
+    until = time.monotonic() + {seconds}
+    await asyncio.gather(*(dribbler(until, hello) for _ in range({holders})))
+    print(json.dumps(seen))
+asyncio.run(main())
+"""
+STALLED = POOL_COMMON + """
+TLS = ssl.create_default_context()  # one CA store for all of them (96 MB client)
+async def stall(until):
+    r, w, code = await connect("speed.cloudflare.com", until, rcvbuf=16384)
+    if code != "200":
+        return
+    try:
+        await w.start_tls(TLS, server_hostname="speed.cloudflare.com")
+        w.write(b"GET /__down?bytes={size} HTTP/1.1\\r\\nHost: speed.cloudflare.com\\r\\nConnection: close\\r\\n\\r\\n")
+        await w.drain()
+        await asyncio.wait_for(r.read(1), 20)
+        seen["stalled"] += 1
+        held[0] += 1
+        seen["stalled_at_once"] = max(seen["stalled_at_once"], held[0])
+        try:
+            await asyncio.sleep(max(0, until - time.monotonic()))  # never read again
+        finally:
+            held[0] -= 1
+    except Exception as e:
+        seen["tls_" + type(e).__name__] += 1
+    w.close()
+held = [0]
+async def main():
+    until = time.monotonic() + {seconds}
+    await asyncio.gather(*(stall(until) for _ in range({holders})))
+    print(json.dumps(seen))
+asyncio.run(main())
+"""
+
+
+
+def _sample_gateway(driver, gw, out, done):
+    while not done.is_set():
+        try:
+            stat = _cgroup_stat(gw, "memory.stat")
+            cur, anon, sock = int(_cgroup(gw, "memory.current")), stat["anon"], stat["sock"]
+            out["mem"].append(cur)
+            out["anon"] = max(out.get("anon", 0), anon)
+            out["sock"] = max(out.get("sock", 0), sock)
+        except (ValueError, OSError):
+            pass
+        status, stats = driver._control("GET", "/stats")
+        if status == 200:
+            out["active"] = max(out["active"], stats.get("active", 0))
+            out["rejected"] = max(out["rejected"], stats.get("rejected", 0))
+        done.wait(0.5)
+
+
+async def test_gateway_pool_and_slow_peers(env):
+    """§4.7: a full pool (256 held) refuses at accept with 503 + Retry-After
+    and a throttled count on the knocking app's row; slow ClientHellos and
+    stalled readers hold memory bounded and the relay's p99 under 250 ms."""
+    cfg, driver, client, T = env["cfg"], env["driver"], env["client"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    from bdh_supervisor import gateway as G
+
+    apps = [(f"zzpool{i}", SLOT + 20 + i) for i in range(POOL_APPS + 1)]
+    start = len(_Recorder.posts)
+    phases = {}
+    try:
+        await _outbound(env)
+        nets = [(app_id, *await asyncio.to_thread(_load_network, env, app_id, slot)) for app_id, slot in apps]
+        assert await asyncio.to_thread(driver.push_slots)
+        gw = client.containers.get(T.GATEWAY_NAME)
+        started_at = gw.attrs["State"]["StartedAt"]
+        url = f"http://{T.gateway_ip(cfg, SLOT, 'outbound')}:8099/_broker/ping"
+        holders, knocker = nets[:POOL_APPS], nets[POOL_APPS]
+
+        async def phase(name, jobs):
+            sample, done = {"mem": [], "active": 0, "rejected": 0}, threading.Event()
+            watcher = threading.Thread(target=_sample_gateway, args=(driver, gw, sample, done), daemon=True)
+            watcher.start()
+            relay = {"lat": [], "errs": 0}
+            cpu0 = _cpu(gw)
+            outs = await asyncio.gather(asyncio.to_thread(_relay_pings, url, PHASE_SECONDS, relay),
+                                        *(asyncio.to_thread(_run_on, env, net, script) for net, script in jobs))
+            cpu = {k: v - cpu0[k] for k, v in _cpu(gw).items()}
+            done.set()
+            watcher.join(5)
+            seen = collections.Counter()
+            for _code, out in outs[1:]:
+                seen.update(json.loads(out.splitlines()[-1]))
+            phases[name] = {"seen": seen, "relay": relay, "cpu": cpu, **sample}
+            print(f"\n{name}: seen {dict(seen)}; gateway memory.current max {max(sample['mem']) / 2**20:.1f} MiB "
+                  f"(n={len(sample['mem'])}, anon max {sample.get('anon', 0) / 2**20:.1f}, "
+                  f"sock max {sample.get('sock', 0) / 2**20:.1f}); active max {sample['active']}; "
+                  f"rejected {sample['rejected']}; "
+                  f"gateway cpu {cpu}; relay {_summary(relay['lat'])} errs {relay['errs']}")
+            await asyncio.sleep(3)  # tunnels close before the next phase
+            return phases[name]
+
+        pool = await phase("pool", [
+            *((net, POOL_HOLD.format(gw=ip, seconds=PHASE_SECONDS, holders=POOL_HOLDERS)) for _a, net, ip in holders),
+            (knocker[1], POOL_KNOCK.format(gw=knocker[2], delay=8))])
+        hello = await phase("hello", [
+            (net, SLOW_HELLO.format(gw=ip, seconds=PHASE_SECONDS, holders=100)) for _a, net, ip in holders[:2]])
+        stalled = await phase("stalled", [
+            (net, STALLED.format(gw=ip, seconds=PHASE_SECONDS, holders=G.APP_MAX_PROXY, size=1_000_000))
+            for _a, net, ip in holders[:2]])
+        gw.reload()
+        peak = _gateway_peak(gw)
+        print(f"\ngateway memory.peak over all phases {peak / 2**20:.1f} MiB; restarts {gw.attrs['RestartCount']}, "
+              f"OOM-killed {gw.attrs['State']['OOMKilled']}")
+        # One gateway the whole time: a restart (OOM) would reset the cgroup and lose the rows.
+        assert gw.attrs["State"]["StartedAt"] == started_at and gw.attrs["RestartCount"] == 0, gw.attrs["State"]
+        assert peak < 48 * 2**20, peak
+        await asyncio.sleep(SEAL_WAIT)
+        posts = [p for p in _Recorder.posts[start:] if p["ok"]]
+        rows = [r for p in posts for r in p["body"].get("rows", [])]
+        knock_slowed = sum(r["conns"] for r in rows if r["app"] == knocker[0] and r["outcome"] == "throttled")
+        unknown_sni = sum(r["conns"] for r in rows if r["host"] == "one.one.one.one" and r["sni"] == "?")
+        stalled_down = [r["down"] for r in rows if r["host"] == "speed.cloudflare.com"]
+        print(f"\nknocking app's throttled count {knock_slowed}; slow-hello tunnels with sni '?' {unknown_sni}; "
+              f"stalled rows down bytes total {sum(stalled_down)} over {sum(1 for _ in stalled_down)} rows")
+
+        # The pool: exactly full, never over; refusals carry Retry-After and are counted.
+        assert pool["active"] == G.MAX_PROXY, pool["active"]
+        assert pool["seen"]["busy_pool"] == 0, "a refusal at accept came without Retry-After"
+        knocked = {k: n for k, n in pool["seen"].items() if k.startswith("knock_")}
+        assert knocked.get("knock_503_retry_after", 0) > 0, knocked
+        assert not [k for k in knocked if k.startswith("knock_503") and not k.endswith("retry_after")], knocked
+        assert knock_slowed >= knocked["knock_503_retry_after"], (knock_slowed, knocked)
+        # Slow ClientHellos: the SNI wait gives up; the tunnels were counted.
+        assert hello["seen"]["dribbled"] > 0 and unknown_sni > 0
+        # Stalled readers: backpressure, so far less than was asked for crossed the gateway.
+        # The whole pool stalled at once: every app's share held a stalled tunnel
+        # at the same moment, and the gateway saw all MAX_PROXY active together.
+        assert stalled["seen"]["stalled"] == G.MAX_PROXY, stalled["seen"]
+        # (Counter.update sums each app's own maximum: 128 + 128.)
+        assert stalled["seen"]["stalled_at_once"] == 2 * G.APP_MAX_PROXY == G.MAX_PROXY, stalled["seen"]
+        assert stalled["active"] == G.MAX_PROXY, stalled["active"]
+        assert sum(stalled_down) < 0.5 * stalled["seen"]["stalled"] * 1_000_000, sum(stalled_down)
+        for name, ph in phases.items():
+            assert max(ph["mem"]) < 48 * 2**20, (name, max(ph["mem"]))
+            assert ph["relay"]["errs"] == 0 and len(ph["relay"]["lat"]) >= PHASE_SECONDS - 3, (name, ph["relay"])
+            assert _p99(ph["relay"]["lat"]) < 250, (name, ph["relay"])
+            assert not [k for k in ph["seen"] if k.startswith("error_")], (name, ph["seen"])
+    finally:
+        driver.stop(APP)
+        for app_id, _slot in apps:
+            driver._remove_network(app_id)
+
+
+THROUGHPUT = """
+import json, socket, ssl, time
+HOST, N = "speed.cloudflare.com", {size}
+s = socket.create_connection(({gw!r}, 3128), timeout=30)
+s.sendall(("CONNECT %s:443 HTTP/1.1\\r\\nHost: %s:443\\r\\n\\r\\n" % (HOST, HOST)).encode())
+head = b""
+while not head.endswith(b"\\r\\n\\r\\n"):
+    head += s.recv(1)
+t = ssl.create_default_context().wrap_socket(s, server_hostname=HOST)
+t.sendall(("GET /__down?bytes=%d HTTP/1.1\\r\\nHost: %s\\r\\nConnection: close\\r\\n\\r\\n" % (N, HOST)).encode())
+got, first = 0, None
+while True:
+    d = t.recv(1 << 18)
+    if not d:
+        break
+    if first is None:
+        first = time.monotonic()
+    got += len(d)
+took = time.monotonic() - first
+print(json.dumps({{"bytes": got, "seconds": round(took, 3), "MBps": round(got / took / 1e6, 2)}}))
+"""
+NETEM = """
+apk add -q iproute2-tc iputils >/dev/null 2>&1 || exit 3
+dev=$(ip -o route get 1.1.1.1 | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p')
+tc qdisc {op} dev "$dev" root {rule} || exit 4
+ping -c 5 -q speed.cloudflare.com | tail -n 1
+"""
+THROUGHPUT_DELAY_MS = 50
+THROUGHPUT_FLOOR = 2_000_000  # bytes a second, one tunnel, at THROUGHPUT_DELAY_MS added round trip
+
+
+def _netem(env, gw, op, rule=""):
+    """tc in the gateway's network namespace, on its route to the internet."""
+    out = env["client"].containers.run(
+        "alpine:3.20", ["sh", "-c", NETEM.format(op=op, rule=rule)], network_mode=f"container:{gw.id}",
+        cap_add=["NET_ADMIN", "NET_RAW"], remove=True)
+    return out.decode().strip()
+
+
+async def test_one_tunnel_downloads_fast_enough_over_a_slow_link(env):
+    """§4.7, the other side of the bounded tunnel buffers: one tunnel still
+    moves >= 2 MB/s with 50 ms added to every round trip (tc netem on the
+    gateway's internet-facing interface; Sun Peaks sees 30-80 ms)."""
+    cfg, client, T = env["cfg"], env["client"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    app_id, slot = "zzthru", SLOT + 30
+    try:
+        await _outbound(env)
+        net, ip = await asyncio.to_thread(_load_network, env, app_id, slot)
+        assert await asyncio.to_thread(env["driver"].push_slots)
+        gw = client.containers.get(T.GATEWAY_NAME)
+        script = THROUGHPUT.format(gw=ip, size=20_000_000)
+        runs = {}
+        for label, rule in (("direct", None), ("+50ms", f"netem delay {THROUGHPUT_DELAY_MS}ms")):
+            rtt = await asyncio.to_thread(_netem, env, gw, "add", rule) if rule else ""
+            try:
+                code, out = await asyncio.to_thread(_run_on, env, net, script)
+            finally:
+                if rule:
+                    await asyncio.to_thread(_netem, env, gw, "del", "")
+            assert code == 0, out
+            runs[label] = {**json.loads(out.splitlines()[-1]), "ping": rtt}
+        print(f"\nthroughput: {runs}")
+        assert runs["+50ms"]["bytes"] >= 20_000_000
+        assert runs["+50ms"]["MBps"] * 1e6 >= THROUGHPUT_FLOOR, runs
+    finally:
+        env["driver"].stop(APP)
+        env["driver"]._remove_network(app_id)
+
+
+PROBE_CONNECT = """
+import socket
+s = socket.create_connection(({gw!r}, 3128), timeout=5)
+s.sendall(("CONNECT %s:443 HTTP/1.1\\r\\nHost: %s:443\\r\\n\\r\\n" % ({name!r}, {name!r})).encode())
+s.settimeout(10)
+print(s.recv(200).decode("latin-1"))
+"""
+
+
+async def test_a_none_app_cannot_make_the_gateway_resolve(env):
+    """A ``network: none`` app asking the gateway for a name is refused before
+    any lookup: the sniffer sees no query for it on any interface, while the
+    gateway's own lookup of a sibling name (the control) is seen."""
+    from bdh_supervisor import dnsprobe
+
+    cfg, driver, T = env["cfg"], env["driver"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    nonce = os.urandom(6).hex()
+    name = dnsprobe.probe_name("nx", nonce)
+    app = await _outbound(env, "none")
+    sniffer = None
+    try:
+        assert await asyncio.to_thread(driver.push_slots)
+        sniffer = driver._create(T.dnsprobe_sniffer(cfg.supervisor_image, nonce, ["nx", "ok"], 60), start=True)
+        assert driver._wait_log(sniffer, '"ready"', 10), "the sniffer did not start"
+        start = len(_Recorder.posts)
+        _, out = _exec_py(app, PROBE_CONNECT.format(gw=T.gateway_ip(cfg, SLOT, "none"), name=name))
+        assert out.startswith("HTTP/1.1 403"), out
+        assert name not in out, out
+        control = driver._exec_json(T.GATEWAY_NAME, ["python", "-m", "bdh_supervisor.dnsprobe", "ask",
+                                                     "--nonce", nonce, "--tag", "ok", "--no-embedded"])
+        time.sleep(1)
+        driver.api.kill(sniffer, signal="SIGTERM")
+        code = driver.api.wait(sniffer, timeout=10).get("StatusCode")
+        lines = driver._json_lines(driver.api.logs(sniffer, stdout=True).decode("utf-8", "replace"))
+        hits = next((line["hits"] for line in lines if "hits" in line), None)
+        print(f"\nnone-app probe: sniffer exit {code} hits {hits}; gateway control {control}")
+        assert code == 0 and hits is not None, (code, lines)
+        assert hits.get("ok"), f"the control lookup was not seen, so the sniffer proves nothing: {hits}"
+        assert not hits.get("nx") and not hits.get("other"), f"a none app made the gateway resolve: {hits}"
+        deadline = time.monotonic() + 150
+        while time.monotonic() < deadline and not _delivered(name, start):
+            await asyncio.sleep(2)
+        rows = _delivered(name, start)
+        assert rows and all((r["app"], r["outcome"], r["addrs"]) == (APP, "refused_none", []) for r in rows), rows
+    finally:
+        if sniffer:
+            driver._remove_container(sniffer)
+        driver.stop(APP)
+
+
+async def test_dns_check_on_this_host(env):
+    """App networks resolve no external name and forward nothing (the check the
+    supervisor runs daily)."""
+    result = await asyncio.to_thread(env["driver"].dns_check)
+    print("dns check:", json.dumps(result))
+    assert result["state"] == "ok", result
+
+
+async def test_dns_check_detects_forwarding(env):
+    """The same check goes red when a subject can forward to another resolver."""
+    result = await asyncio.to_thread(env["driver"].dns_check, True)
+    print("dns check (leaky):", json.dumps(result))
+    assert result["state"] == "leak", result
