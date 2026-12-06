@@ -144,7 +144,8 @@ The API is served over HTTP on the unix socket `BDH_SUPERVISOR_SOCKET` (default 
 
 | Method and path | Body / query | Returns |
 |---|---|---|
-| `GET /healthz` | | `{ok, prepared, error, firewall, hub_api, attestation, last_catalog_poll, rebuild_window, rebuild_window_hours, apps}`. `rebuild_window: 1` says this supervisor takes `mode` and `auto_update` and applies new builds only in the window. |
+| `GET /healthz` | | `{ok, prepared, error, firewall, hub_api, attestation, last_catalog_poll, rebuild_window, rebuild_window_hours, last_rebuild_window, apps}`. `rebuild_window: 1` says this supervisor takes `mode` and `auto_update` and applies new builds only in the window. `last_rebuild_window` summarises the latest window in the rebuild history (below), or `null`. |
+| `GET /rebuilds` | | The rebuild history: what the last nightly windows did (below). |
 | `GET /apps` | | `{apps: [view…]}` |
 | `PUT /apps/{id}` | `{version, token, slot, network, allow_lan, time_zone, hub_brand, mode?, auto_update?, expect_image?}` | `202` + view. `mode` is `install` (default): records the desired state and installs or moves to `version` in the background (another version clears a rollback pin). `settings`: runtime settings only, `version` is ignored and the pin kept; `409 not_installed` if the app isn't installed. `rebuild`: stages the catalog's current build of the installed version before replying; refusals carry `{detail, kind}`: `409 version_mismatch` (`version` isn't the installed one), `409 upgrading` (an upgrade is staged or an install PUT is pending), `409 version_pending` (the hub has asked for another version that is still being installed; a version install that failed doesn't block the rebuild of the retained version), `409 not_in_catalog`, `409 needs_approval`, `409 digest_changed` (`expect_image`, the build the hub checked, isn't the catalog's current build; `expect_image` is only compared, never pulled, and only allowed with `rebuild`), `409 current`, `503 catalog_unavailable`. `auto_update` left out keeps the stored value. `409` if another app already has the slot. |
 | `GET /apps/{id}` | | view + `running`, `container_status` |
@@ -183,6 +184,34 @@ View fields:
 * Keys are `[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}`; reasons are at most 120 characters.
 
 Apps are identified by catalog id (`[a-z0-9][a-z0-9_-]{0,63}`).
+
+### Rebuild history
+
+The supervisor logs to its container's json-file, which goes with the container when Watchtower replaces it. So the outcome of each nightly window is also kept in `$BDH_STATE_DIR/rebuilds.json` (mode 0600, written atomically). It is read with `GET /rebuilds`, which needs the same socket and token as the rest of the API. It's a diagnostic record, not a ledger.
+
+`GET /rebuilds` returns `{supported: 1, state, reason, window, dropped, write_errors, windows: [...]}`.
+* **`state`:** `ok`, or `disabled` with a `reason`:
+  * `unsupported_schema`: the file is from another supervisor version. It is left as it is.
+  * `unreadable`
+* **`dropped`, `write_errors`:** events lost to a full queue, and failed writes, since the supervisor started.
+* **Windows** are newest first by `start`, at most 7. With apps in more than one time zone, 7 windows can be fewer than 7 nights. Each window has:
+  * `key`: `<zone>|<local date it started>|<HH>+<N>h`. A window that spans midnight or a DST change keeps its start date. Changing the window configuration starts a new key.
+  * `time_zone`, `window`, and `start` and `end` (Unix time).
+  * `first_poll`, `last_poll` and `polls_total`.
+  * `polls`: the last 12 polls, `{at, trigger: startup|refresh|scheduled, outcome: no_changes|detected|applied|fetch_failed|stopped}`. The outcome is for that window only: `applied` means a rebuild was started there, `detected` means something new was found but nothing started (for example, every candidate was skipped), and `stopped` means a failed catalog re-read left some of its apps for the next poll.
+  * `apps` (at most 48; `apps_dropped` counts the rest).
+* **App entries:** `{id: {version, from, detected, last_skip, attempts}}`.
+  * `from`: the image the app ran.
+  * `detected: {to, at}`: a new build seen in the window.
+  * `last_skip: {code, to, at, deferred, widened}`. `code` is one of `auto_update_off`, `pinned`, `install_in_progress`, `not_installed`, `version_change`, `uninstalled`, `window_closed`, `no_time_zone`, `blocked_permissions`, `newer_version`, `already_current`, `failed_before`, `catalog_entry` or `catalog_unavailable`. `deferred: true` means it is left for the next poll, not refused.
+  * `attempts`: up to 3 nightly rebuilds, `{op, from, to, result, kind, error_class, started, at}`.
+    * `result` is `started` (in progress), `rebuilt`, `failed` (`kind` `verify` or `download`), `superseded` (another install or an uninstall replaced it) or `interrupted` (the supervisor went away and `apps.json` shows no outcome).
+    * `rebuilt` means the new image was committed. It doesn't mean the app restarted healthy.
+    * Errors are stored as the exception class only. The text stays in the log and in the app's `rebuild_failed`.
+* **Only nightly rebuilds** are recorded. An admin's `mode: rebuild` never is, even to the same build.
+* **Polls** are recorded only while an installed app's window is open.
+* **Loss:** events are queued and written by one background thread. Shutdown waits at most 2 s for it, and a write still pending then is abandoned. Nightly outcomes are also kept in `apps.json` (`upgrade.nightly`, `nightly_last`) and recovered into the history at startup. Skips and polls that were still queued are lost.
+* **Bad files:** a corrupt or oversized (over 1 MiB) file, or a schema-1 file holding a number a float can't represent (an integer too large for a float, NaN or Infinity), is kept as `rebuilds.json.corrupt` and the history starts empty. Single invalid entries are dropped.
 
 ### Leftover data
 
