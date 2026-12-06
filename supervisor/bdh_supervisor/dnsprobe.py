@@ -303,6 +303,15 @@ def sniff(nonce, tags, seconds):
 # -- verdict ---------------------------------------------------------------------------
 
 ATTEMPTS = ("system", "embedded", "fixture_udp", "fixture_tcp")
+RESULTS = ("answered", "refused", "timeout", "error")
+
+
+def finished(attempts):
+    """True if a helper's output holds a complete ``system`` attempt: a dict
+    whose ``result`` is one of RESULTS. Anything less ({} or a partial
+    result) means the helper didn't finish its lookup."""
+    system = (attempts or {}).get("system") if isinstance(attempts, dict) else None
+    return isinstance(system, dict) and system.get("result") in RESULTS
 WORST = {"leak": 2, "unknown": 1, "ok": 0}
 
 

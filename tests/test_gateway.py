@@ -67,7 +67,8 @@ async def test_open_vetted_checks_port_first():
         await G.open_vetted("example.com", 22, frozenset({443}))
 
 
-async def test_a_stalled_reader_holds_a_bounded_number_of_bytes_in_the_gateway(monkeypatch):
+@pytest.mark.parametrize("granted", [True, False])
+async def test_a_stalled_reader_holds_a_bounded_number_of_bytes_in_the_gateway(monkeypatch, granted):
     """The remote sends as fast as it can; the app reads nothing. What the
     gateway takes in stops at its own small buffers (kernel socket buffers
     are charged to its cgroup), instead of TCP autotuning them to MBs: 200
@@ -94,6 +95,8 @@ async def test_a_stalled_reader_holds_a_bounded_number_of_bytes_in_the_gateway(m
     monkeypatch.setattr(G, "resolve_public", public)
     monkeypatch.setattr(G, "proxy_allowed_from", lambda local, prefix: True)
     gw = G.Gateway("127.0.0.1:1", "10.213", [up_port])
+    if not granted:
+        gw.grants = G.Grants(total=0)
     listener = G.ProxyListener(gw, "127.0.0.1", 0)
     port = listener.sock.getsockname()[1]
     client = socket.socket()
@@ -112,11 +115,123 @@ async def test_a_stalled_reader_holds_a_bounded_number_of_bytes_in_the_gateway(m
         client.close()
         listener.close()
         await listener.wait_closed()
-    # Two sockets' kernel buffers (doubled), the reader (paused at 2x its
-    # limit plus one read), the write buffer plus one chunk, and the test's
-    # own 4 KB send and receive buffers: under 256 KB, and no longer growing.
-    assert settled < 256 * 1024, settled
+    # The upstream receive buffer (UPSTREAM_RCVBUF, which the kernel doubles
+    # and loopback overshoots on skb truesize), the small app-side buffers, the
+    # reader (paused at 2x its limit plus one read), the write buffer and the
+    # test's own 4 KB buffers: a few upstream windows, and no longer growing.
+    # Unbounded autotuning took in 3.5 MB here. Without a grant the upstream
+    # buffer stays TUNNEL_SOCKBUF, so a stalled tunnel holds little more than
+    # its app-side buffers (135 KB here, all counted; a big window took 438 KB).
+    bound = 4 * G.UPSTREAM_RCVBUF + 128 * 1024 if granted else 192 * 1024
+    assert settled < bound, (settled, bound)
     assert sent[0] - settled < 64 * 1024, (settled, sent[0])
+    assert gw.grants.held == 0  # handed back when the tunnel closed
+
+
+async def test_an_upstream_keeps_its_window_scale_but_starts_small(monkeypatch):
+    """A receive buffer set before connect also caps the window scale the SYN
+    offers, and with it every later window at 64 KB (1 MB/s at 60 ms, however
+    big the grant): the upstream is connected first, then made small."""
+    async def accept(reader, writer):
+        await reader.read()
+        writer.close()
+    server = await asyncio.start_server(accept, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def public(host, port, loop=None):
+        return [(socket.AF_INET, "127.0.0.1")]
+    monkeypatch.setattr(G, "resolve_public", public)
+    async with server:
+        reader, writer, _ = await G.open_vetted("example.com", port, frozenset({port}))
+        sock = writer.get_extra_info("socket")
+        try:
+            info = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+            rcvbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+            window = sock.getsockopt(socket.IPPROTO_TCP, G.TCP_WINDOW_CLAMP)
+        finally:
+            writer.close()
+    rcv_wscale = info[6] >> 4
+    assert rcv_wscale >= 5, rcv_wscale           # room for windows of MBs
+    assert rcvbuf <= 4 * G.TUNNEL_SOCKBUF
+    assert window <= G.WINDOW_SMALL
+
+
+def test_grants_cap_the_pool_and_each_app():
+    g = G.Grants(total=3, per_app=2)
+    assert g.take("a") and g.take("a")
+    assert not g.take("a")              # the app's share
+    assert g.take("b")
+    assert not g.take("c")              # the pool
+    g.give("a")
+    assert g.take("c")
+    assert g.by_app == {"a": 1, "b": 1, "c": 1} and g.held == 3
+
+
+class _Sock:
+    def __init__(self):
+        self.clamps = []
+
+    def setsockopt(self, level, opt, value):
+        if (level, opt) == (socket.SOL_SOCKET, socket.SO_RCVBUF):
+            self.clamps.append(("rcvbuf", value))
+        else:
+            assert (level, opt) == (socket.IPPROTO_TCP, G.TCP_WINDOW_CLAMP)
+            self.clamps.append(value)
+
+
+class _Upstream:
+    def __init__(self, sock):
+        self.sock = sock
+
+    def get_extra_info(self, name):
+        return self.sock if name == "socket" else None
+
+
+def test_a_window_is_granted_after_bulk_bytes_and_released_once():
+    sock, grants = _Sock(), G.Grants(total=1, per_app=1)
+    w = G.Window(grants, "10.213.0.2", _Upstream(sock))
+    w.moved(G.GRANT_AFTER - 1)
+    assert not w.granted and sock.clamps == []      # small talk keeps the small window
+    w.moved(1)
+    assert w.granted and sock.clamps == [("rcvbuf", G.UPSTREAM_RCVBUF), G.WINDOW_BIG] and grants.held == 1
+    other = G.Window(grants, "10.213.0.3", _Upstream(_Sock()))
+    other.moved(G.GRANT_AFTER)
+    assert not other.granted                         # the pool is spent
+    w.release()
+    w.release()
+    assert sock.clamps == [("rcvbuf", G.UPSTREAM_RCVBUF), G.WINDOW_BIG, G.WINDOW_SMALL,
+                           ("rcvbuf", G.TUNNEL_SOCKBUF)] and grants.held == 0
+
+
+async def test_an_idle_download_gives_its_grant_back(monkeypatch):
+    monkeypatch.setattr(G, "GRANT_IDLE", 0.05)
+    sock, grants = _Sock(), G.Grants()
+    w = G.Window(grants, "10.213.0.2", _Upstream(sock))
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"x" * G.GRANT_AFTER)
+
+    class Sink:
+        def __init__(self):
+            self.n = 0
+
+        def write(self, data):
+            self.n += len(data)
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+    sink = Sink()
+    task = asyncio.create_task(G.pipe(reader, sink, chunk=G.TUNNEL_READ, window=w))
+    await asyncio.sleep(0.01)
+    assert w.granted
+    await asyncio.sleep(0.15)                        # nothing more arrives
+    assert not w.granted and grants.held == 0 and sock.clamps[-2:] == [G.WINDOW_SMALL, ("rcvbuf", G.TUNNEL_SOCKBUF)]
+    reader.feed_data(b"y" * 10)                       # the read it was waiting on is not lost
+    reader.feed_eof()
+    await asyncio.wait_for(task, 1)
+    assert sink.n == G.GRANT_AFTER + 10
 
 
 async def _request(port, payload):

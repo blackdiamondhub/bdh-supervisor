@@ -1076,7 +1076,25 @@ except OSError as e:
     print("NONE", type(e).__name__)
 """
 
-GATEWAY_MEMORY = "print(open('/sys/fs/cgroup/memory.peak').read().strip())"
+def _cgroup(container, name):
+    """A cgroup file of ``container``, read from outside it.
+
+    The tests run with ``--pid host``, so the container's own view of its
+    cgroup is at /proc/<pid>/root. Reading it this way starts no process in
+    the container: an exec'd ``python -c`` lands in the gateway's cgroup and
+    adds its own interpreter (several MiB) to memory.current and memory.peak.
+    """
+    container.reload()
+    with open(f"/proc/{container.attrs['State']['Pid']}/root/sys/fs/cgroup/{name}") as f:
+        return f.read()
+
+
+def _cgroup_stat(container, name):
+    return {k: int(v) for k, v in (line.split() for line in _cgroup(container, name).splitlines())}
+
+
+def _gateway_peak(gw):
+    return int(_cgroup(gw, "memory.peak").strip())
 
 
 def _delivered(host, since=0):
@@ -1303,7 +1321,7 @@ async def test_gateway_memory_under_load(env):
         outcomes = json.loads(out.replace("'", '"'))
         assert sum(n for k, n in outcomes.items() if k.startswith("HTTP/1.1")) == 480, outcomes
         gw = client.containers.get(T.GATEWAY_NAME)
-        peak = int(gw.exec_run(["python", "-c", GATEWAY_MEMORY]).output.decode().strip())
+        peak = _gateway_peak(gw)
         status, stats = await asyncio.to_thread(driver._control, "GET", "/stats")
         print(f"gateway memory.peak {peak / 2**20:.1f} MiB; stats {stats}")
         assert peak < 48 * 2**20, f"gateway peak {peak / 2**20:.1f} MiB"
@@ -1320,7 +1338,7 @@ async def test_gateway_memory_under_load(env):
 SEAL_WAIT = 65  # one SEAL_INTERVAL and a little
 GATE_APPS = 5
 GATE_KEYS = 9000  # either side of any seal boundary holds > 4,096 of them
-HOLDERS = 150  # per app; 750 against a 448-connection pool
+HOLDERS = 150  # per app; 750 against the 256-connection pool
 HOLD_PAUSE = float(os.environ.get("BDH_GATE_HOLD_PAUSE", "0.2"))  # a holder's pause before it reconnects
 LOAD_COMMON = """
 import asyncio, collections, json, time
@@ -1404,12 +1422,9 @@ def _p99(values):
     return ordered[min(len(ordered) - 1, int(len(ordered) * 0.99))]
 
 
-CPU_STAT = "print(dict(l.split() for l in open('/sys/fs/cgroup/cpu.stat')))"
-
-
 def _cpu(container):
-    stat = json.loads(container.exec_run(["python", "-c", CPU_STAT]).output.decode().replace("'", '"'))
-    return {k: int(stat.get(k, 0)) for k in ("usage_usec", "nr_periods", "nr_throttled", "throttled_usec")}
+    stat = _cgroup_stat(container, "cpu.stat")
+    return {k: stat.get(k, 0) for k in ("usage_usec", "nr_periods", "nr_throttled", "throttled_usec")}
 
 
 def _relay_pings(url, seconds, out):
@@ -1530,7 +1545,7 @@ async def test_gateway_resource_gate(env):
         await asyncio.sleep(SEAL_WAIT)  # the last rows are sealed into the outbox during the outage
         done.set()
         watcher.join(5)
-        peak = int(gw.exec_run(["python", "-c", GATEWAY_MEMORY]).output.decode().strip())
+        peak = _gateway_peak(gw)
         refused = sum(1 for p in _Recorder.posts[start:] if not p["ok"])
         _Recorder.outage = False
         seen = fill + hold
@@ -1574,11 +1589,12 @@ async def test_gateway_resource_gate(env):
 # with the broker relay timed once a second from an untouched client and the
 # gateway's memory.current sampled throughout:
 #   pool:    three apps hold up to 200 silent tunnels each (600 against the
-#            448 pool; each app's share is 224), and a fourth app knocks.
+#            256 pool; each app's share is 128), and a fourth app knocks.
 #   hello:   200 tunnels each dribble a real ClientHello one byte every 0.25 s
 #            (the SNI wait gives up at HELLO_TIMEOUT; its buffer is capped).
-#   stalled: 200 tunnels each ask for a 1 MB download, read one byte and then
-#            stop reading, so the gateway must stop reading upstream.
+#   stalled: the whole pool (two apps x 128) each asks for a 1 MB download,
+#            reads one byte and then stops reading, so the gateway must stop
+#            reading upstream. memory.peak over all phases <= 48 MiB.
 POOL_APPS = 3
 POOL_HOLDERS = 200
 PHASE_SECONDS = 30
@@ -1702,14 +1718,14 @@ async def main():
     print(json.dumps(seen))
 asyncio.run(main())
 """
-GATEWAY_MEMORY_NOW = ("s = dict(l.split() for l in open('/sys/fs/cgroup/memory.stat')); "
-                      "print(open('/sys/fs/cgroup/memory.current').read().strip(), s['anon'], s['sock'])")
+
 
 
 def _sample_gateway(driver, gw, out, done):
     while not done.is_set():
         try:
-            cur, anon, sock = (int(v) for v in gw.exec_run(["python", "-c", GATEWAY_MEMORY_NOW]).output.split())
+            stat = _cgroup_stat(gw, "memory.stat")
+            cur, anon, sock = int(_cgroup(gw, "memory.current")), stat["anon"], stat["sock"]
             out["mem"].append(cur)
             out["anon"] = max(out.get("anon", 0), anon)
             out["sock"] = max(out.get("sock", 0), sock)
@@ -1723,7 +1739,7 @@ def _sample_gateway(driver, gw, out, done):
 
 
 async def test_gateway_pool_and_slow_peers(env):
-    """§4.7: a full pool (448 held) refuses at accept with 503 + Retry-After
+    """§4.7: a full pool (256 held) refuses at accept with 503 + Retry-After
     and a throttled count on the knocking app's row; slow ClientHellos and
     stalled readers hold memory bounded and the relay's p99 under 250 ms."""
     cfg, driver, client, T = env["cfg"], env["driver"], env["client"], env["T"]
@@ -1775,7 +1791,7 @@ async def test_gateway_pool_and_slow_peers(env):
             (net, STALLED.format(gw=ip, seconds=PHASE_SECONDS, holders=G.APP_MAX_PROXY, size=1_000_000))
             for _a, net, ip in holders[:2]])
         gw.reload()
-        peak = int(gw.exec_run(["python", "-c", GATEWAY_MEMORY]).output.decode().strip())
+        peak = _gateway_peak(gw)
         print(f"\ngateway memory.peak over all phases {peak / 2**20:.1f} MiB; restarts {gw.attrs['RestartCount']}, "
               f"OOM-killed {gw.attrs['State']['OOMKilled']}")
         # One gateway the whole time: a restart (OOM) would reset the cgroup and lose the rows.
@@ -1811,6 +1827,77 @@ async def test_gateway_pool_and_slow_peers(env):
         driver.stop(APP)
         for app_id, _slot in apps:
             driver._remove_network(app_id)
+
+
+THROUGHPUT = """
+import json, socket, ssl, time
+HOST, N = "speed.cloudflare.com", {size}
+s = socket.create_connection(({gw!r}, 3128), timeout=30)
+s.sendall(("CONNECT %s:443 HTTP/1.1\\r\\nHost: %s:443\\r\\n\\r\\n" % (HOST, HOST)).encode())
+head = b""
+while not head.endswith(b"\\r\\n\\r\\n"):
+    head += s.recv(1)
+t = ssl.create_default_context().wrap_socket(s, server_hostname=HOST)
+t.sendall(("GET /__down?bytes=%d HTTP/1.1\\r\\nHost: %s\\r\\nConnection: close\\r\\n\\r\\n" % (N, HOST)).encode())
+got, first = 0, None
+while True:
+    d = t.recv(1 << 18)
+    if not d:
+        break
+    if first is None:
+        first = time.monotonic()
+    got += len(d)
+took = time.monotonic() - first
+print(json.dumps({{"bytes": got, "seconds": round(took, 3), "MBps": round(got / took / 1e6, 2)}}))
+"""
+NETEM = """
+apk add -q iproute2-tc iputils >/dev/null 2>&1 || exit 3
+dev=$(ip -o route get 1.1.1.1 | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p')
+tc qdisc {op} dev "$dev" root {rule} || exit 4
+ping -c 5 -q speed.cloudflare.com | tail -n 1
+"""
+THROUGHPUT_DELAY_MS = 50
+THROUGHPUT_FLOOR = 2_000_000  # bytes a second, one tunnel, at THROUGHPUT_DELAY_MS added round trip
+
+
+def _netem(env, gw, op, rule=""):
+    """tc in the gateway's network namespace, on its route to the internet."""
+    out = env["client"].containers.run(
+        "alpine:3.20", ["sh", "-c", NETEM.format(op=op, rule=rule)], network_mode=f"container:{gw.id}",
+        cap_add=["NET_ADMIN", "NET_RAW"], remove=True)
+    return out.decode().strip()
+
+
+async def test_one_tunnel_downloads_fast_enough_over_a_slow_link(env):
+    """§4.7, the other side of the bounded tunnel buffers: one tunnel still
+    moves >= 2 MB/s with 50 ms added to every round trip (tc netem on the
+    gateway's internet-facing interface; Sun Peaks sees 30-80 ms)."""
+    cfg, client, T = env["cfg"], env["client"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    app_id, slot = "zzthru", SLOT + 30
+    try:
+        await _outbound(env)
+        net, ip = await asyncio.to_thread(_load_network, env, app_id, slot)
+        assert await asyncio.to_thread(env["driver"].push_slots)
+        gw = client.containers.get(T.GATEWAY_NAME)
+        script = THROUGHPUT.format(gw=ip, size=20_000_000)
+        runs = {}
+        for label, rule in (("direct", None), ("+50ms", f"netem delay {THROUGHPUT_DELAY_MS}ms")):
+            rtt = await asyncio.to_thread(_netem, env, gw, "add", rule) if rule else ""
+            try:
+                code, out = await asyncio.to_thread(_run_on, env, net, script)
+            finally:
+                if rule:
+                    await asyncio.to_thread(_netem, env, gw, "del", "")
+            assert code == 0, out
+            runs[label] = {**json.loads(out.splitlines()[-1]), "ping": rtt}
+        print(f"\nthroughput: {runs}")
+        assert runs["+50ms"]["bytes"] >= 20_000_000
+        assert runs["+50ms"]["MBps"] * 1e6 >= THROUGHPUT_FLOOR, runs
+    finally:
+        env["driver"].stop(APP)
+        env["driver"]._remove_network(app_id)
 
 
 PROBE_CONNECT = """

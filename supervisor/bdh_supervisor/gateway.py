@@ -53,10 +53,12 @@ MAX_HEAD = 16 * 1024
 MAX_CONTROL_BODY = 256 * 1024
 HEAD_TIMEOUT = 15
 CONNECT_TIMEOUT = 15
-# Admission: 512 connections in all, in two pools, so outbound traffic that
+# Admission: 320 connections in all, in two pools, so outbound traffic that
 # fills the proxy can never starve any app's broker relay (its hub calls).
+# The proxy pool is sized so that every tunnel stalled at once still fits the
+# gateway's 64 MB (§4.7: memory.peak <= 48 MiB with 256 stalled downloads).
 MAX_RELAY = 64
-MAX_PROXY = 448
+MAX_PROXY = 256
 MAX_CONNECTIONS = MAX_RELAY + MAX_PROXY
 # Per app (per gateway address): no app may hold more than half the proxy
 # pool, and new proxy connections are rate limited, so one app churning
@@ -69,16 +71,43 @@ APP_BURST = 100
 TOTAL_RATE = 100.0
 TOTAL_BURST = 200
 WRITE_HWM = 64 * 1024  # the broker relay (at most MAX_RELAY of them)
-# A proxied tunnel's buffers, kept small so a stalled reader at either end
-# costs a bounded amount of the gateway's 64 MB (kernel socket buffers are
-# charged to its cgroup too; left alone, TCP autotuning grows them to MBs
-# and 200 stalled downloads OOM-killed the gateway). Per direction at most:
-# the sending socket's SO_SNDBUF and the receiving one's SO_RCVBUF (the
-# kernel doubles both), the StreamReader (paused at 2x its limit) and the
-# transport's write buffer.
+# A proxied tunnel's buffers. Kernel socket buffers are charged to the
+# gateway's cgroup; left alone, TCP autotuning grows them to MBs (200
+# stalled downloads OOM-killed the gateway), so every tunnel socket's are
+# fixed (which turns autotuning off). Everything a stalled app reader piles
+# up behind (the app-side send buffer, the write high-water mark, the
+# StreamReader, paused at 2x its limit) stays small.
+#
+# The download window over the internet is the one buffer that sets
+# throughput (~ window / round trip; Sun Peaks sees 30-80 ms), and a
+# stalled tunnel can have a whole window queued in the kernel. So it is
+# granted, not fixed. The receive buffer is left alone until the connect
+# has finished (a receive buffer set before it also clamps the window scale
+# the SYN offers, which caps every later window at 64 KB), then set small
+# with the window clamped to match; it stays small until the tunnel is
+# moving bulk data and wins one of GRANTS (at most GRANTS_PER_APP per
+# app); then its receive buffer and window clamp grow to UPSTREAM_RCVBUF /
+# WINDOW_BIG. A grant is a memory reservation: it is held until the tunnel
+# closes or its download has been idle GRANT_IDLE seconds (an empty kernel
+# queue), even while the app reader is stalled, so at most GRANTS big
+# windows can ever be queued at once. Uploads (app -> internet) are small
+# for home apps and keep small buffers both ends.
+UPSTREAM_RCVBUF = 128 * 1024  # the kernel doubles it: room for WINDOW_BIG
+WINDOW_SMALL = 8 * 1024
+WINDOW_BIG = 192 * 1024
+GRANTS = 8  # 8 big windows queued at once is ~3 MiB of kernel memory
+GRANTS_PER_APP = 4
+GRANT_AFTER = 32 * 1024  # bytes down before a tunnel asks for a grant
+GRANT_IDLE = 2.0
+TCP_WINDOW_CLAMP = getattr(socket, "TCP_WINDOW_CLAMP", 10)
 TUNNEL_SOCKBUF = 8 * 1024
-TUNNEL_READ = 8 * 1024
-TUNNEL_HWM = 8 * 1024
+# The app side is a local hop (sub-millisecond), so a small buffer costs no
+# throughput; it is where a stalled app reader's bytes would pile up.
+APP_SOCKBUF = 4 * 1024
+# User-space bytes a stalled tunnel holds: the upstream StreamReader (paused
+# at 2x TUNNEL_READ) plus the app-side write buffer (TUNNEL_HWM).
+TUNNEL_READ = 4 * 1024
+TUNNEL_HWM = 4 * 1024
 HOP_HEADERS = {"proxy-connection", "proxy-authorization", "connection", "keep-alive"}
 REPORT_PATH = "/_broker/rpc/gateway.egress_report"
 FLUSH_BUDGET = 3.0
@@ -165,8 +194,9 @@ async def open_vetted(host, port, allowed_ports):
         sock = socket.socket(family, socket.SOCK_STREAM)
         try:
             sock.setblocking(False)
-            bound_buffers(sock)  # before connect, so the window never grows past it
+            bound_buffers(sock, rcv=None)  # the receive side after connect (see WINDOW_SMALL)
             await asyncio.wait_for(loop.sock_connect(sock, (addr, port)), CONNECT_TIMEOUT)
+            widen(sock, False)
             reader, writer = await asyncio.open_connection(sock=sock, limit=TUNNEL_READ)
             return reader, writer, N.canonical_ip(addr) or addr
         except (TimeoutError, OSError) as exc:
@@ -175,12 +205,75 @@ async def open_vetted(host, port, allowed_ports):
     raise Denied(502, f"cannot connect to {host}:{port}: {last}", "connect_failed")
 
 
-def bound_buffers(sock):
-    for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+def bound_buffers(sock, rcv=TUNNEL_SOCKBUF, snd=TUNNEL_SOCKBUF):
+    for opt, size in ((socket.SO_RCVBUF, rcv), (socket.SO_SNDBUF, snd)):
+        if size is None:
+            continue
         try:
-            sock.setsockopt(socket.SOL_SOCKET, opt, TUNNEL_SOCKBUF)
+            sock.setsockopt(socket.SOL_SOCKET, opt, size)
         except OSError:
             pass
+
+
+def widen(sock, big):
+    """Grow (or shrink back) an established upstream socket's download window."""
+    try:
+        if big:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, UPSTREAM_RCVBUF)
+            sock.setsockopt(socket.IPPROTO_TCP, TCP_WINDOW_CLAMP, WINDOW_BIG)
+        else:
+            sock.setsockopt(socket.IPPROTO_TCP, TCP_WINDOW_CLAMP, WINDOW_SMALL)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, TUNNEL_SOCKBUF)
+    except OSError:
+        pass
+
+
+class Grants:
+    """Who may advertise WINDOW_BIG (see GRANTS)."""
+
+    def __init__(self, total=GRANTS, per_app=GRANTS_PER_APP):
+        self.total, self.per_app = total, per_app
+        self.held = 0
+        self.by_app = {}
+
+    def take(self, app):
+        if self.held >= self.total or self.by_app.get(app, 0) >= self.per_app:
+            return False
+        self.held += 1
+        self.by_app[app] = self.by_app.get(app, 0) + 1
+        return True
+
+    def give(self, app):
+        self.held -= 1
+        left = self.by_app[app] - 1
+        if left:
+            self.by_app[app] = left
+        else:
+            del self.by_app[app]
+
+
+class Window:
+    """One tunnel's download window: small, or big while it holds a grant."""
+
+    def __init__(self, grants, app, upstream):
+        self.grants, self.app = grants, app
+        self.sock = upstream.get_extra_info("socket")
+        self.granted = False
+        self.seen = 0
+
+    def moved(self, n):
+        self.seen += n
+        if not self.granted and self.seen >= GRANT_AFTER and self.sock is not None \
+                and self.grants.take(self.app):
+            self.granted = True
+            widen(self.sock, True)
+
+    def release(self):
+        if self.granted:
+            self.granted = False
+            self.seen = 0
+            widen(self.sock, False)
+            self.grants.give(self.app)
 
 
 def _hwm(writer, high=WRITE_HWM):
@@ -190,9 +283,23 @@ def _hwm(writer, high=WRITE_HWM):
         pass
 
 
-async def pipe(reader, writer, observe=None, chunk=65536):
+async def _read(reader, chunk, window):
+    """The next chunk; a granted window that has been idle GRANT_IDLE
+    seconds gives its grant back (nothing is queued for it any more)."""
+    if window is None or not window.granted:
+        return await reader.read(chunk)
     try:
-        while data := await reader.read(chunk):
+        return await asyncio.wait_for(reader.read(chunk), GRANT_IDLE)
+    except TimeoutError:
+        window.release()
+        return await reader.read(chunk)
+
+
+async def pipe(reader, writer, observe=None, chunk=65536, window=None):
+    try:
+        while data := await _read(reader, chunk, window):
+            if window is not None:
+                window.moved(len(data))
             writer.write(data)
             if observe:
                 # After the write is queued (watching never delays the bytes) but
@@ -208,8 +315,13 @@ async def pipe(reader, writer, observe=None, chunk=65536):
             pass
 
 
-async def splice(r1, w1, r2, w2, up=None, down=None, chunk=65536):
-    await asyncio.gather(pipe(r1, w2, up, chunk), pipe(r2, w1, down, chunk))
+async def splice(r1, w1, r2, w2, up=None, down=None, chunk=65536, window=None):
+    """r1/w1 is the app side, r2/w2 upstream; ``window`` is r2's download window."""
+    try:
+        await asyncio.gather(pipe(r1, w2, up, chunk), pipe(r2, w1, down, chunk, window))
+    finally:
+        if window is not None:
+            window.release()
 
 
 async def read_head(reader):
@@ -418,7 +530,7 @@ class ProxyListener:
             self.loop.add_reader(self.sock.fileno(), self._accept)
 
     async def _serve(self, conn, local):
-        bound_buffers(conn)
+        bound_buffers(conn, APP_SOCKBUF, APP_SOCKBUF)
         try:
             reader, writer = await asyncio.open_connection(sock=conn, limit=MAX_HEAD)
         except BaseException:
@@ -466,6 +578,7 @@ class Gateway:
         self.rejected = 0
         self.relay_rejected = 0
         self.apps = admission or AppAdmission()
+        self.grants = Grants()
         self.map = slotmap or E.SlotMap()
         self.rec = E.Recorder(clock=clock)
         self.reporter = E.Reporter(self.rec, self._post, rev=rev, clock=clock, stats=self.stats) if token else None
@@ -667,8 +780,9 @@ class Gateway:
         log.debug("%s %s port %s", peer[0], kind, port)
         _hwm(writer, TUNNEL_HWM)
         _hwm(uw, TUNNEL_HWM)
+        window = Window(self.grants, local, uw)
         if kind == "connect":
-            await self._tunnel(reader, writer, ur, uw, self.rec.flow(ident, kind, host, port, addr))
+            await self._tunnel(reader, writer, ur, uw, self.rec.flow(ident, kind, host, port, addr), window)
         else:
             flow = self.rec.flow(ident, kind, host, port, addr, sni=N.NONE, mism=mism)
             try:
@@ -680,9 +794,9 @@ class Gateway:
                 return
             flow.add(up=len(head))
             await splice(reader, writer, ur, uw, lambda d: flow.add(up=len(d)), lambda d: flow.add(down=len(d)),
-                         TUNNEL_READ)
+                         TUNNEL_READ, window)
 
-    async def _tunnel(self, reader, writer, ur, uw, flow):
+    async def _tunnel(self, reader, writer, ur, uw, flow, window=None):
         sniffer = E.HelloSniffer()
 
         def settle():
@@ -708,7 +822,7 @@ class Gateway:
             return
         timer = asyncio.get_running_loop().call_later(E.HELLO_TIMEOUT, settle)
         try:
-            await splice(reader, writer, ur, uw, up, down, TUNNEL_READ)
+            await splice(reader, writer, ur, uw, up, down, TUNNEL_READ, window)
         finally:
             timer.cancel()
             flow.close()

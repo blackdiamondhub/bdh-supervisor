@@ -713,6 +713,45 @@ def test_committed_rows_free_their_slots():
     assert rep.seal() >= 1 and rec.held == 0 and rec.used() == 0
 
 
+@pytest.mark.parametrize("ending", ["commit", "cancel"])
+def test_a_held_key_stays_visible_to_new_traffic(ending):
+    """At capacity, while a seal holds a key, a second hit to that same key
+    is counted under its name in the key's reserved slot (not (other), not
+    spill). On commit the sealed row and the fresh one are both there; on
+    cancel they merge back into one row."""
+    clock, hub = Clock(), Hub()
+    rec = E.Recorder(clock, max_keys=2 * E.SEAL_SLICE)
+    rep = E.Reporter(rec, hub, rev="r1", clock=clock, boot="b" * 32, max_chunk=1 << 20)
+    named = rec.max_keys - rec.reserve
+    _fill(rec, named)
+    again = [f"host{i}.example.com" for i in range(10)]  # among the first rows the seal takes
+
+    async def go():
+        task = asyncio.create_task(rep.seal_async())
+        await asyncio.sleep(0)  # SEAL_SLICE rows taken and held
+        assert all(k[6] not in again for k in rec.table)
+        for host in again:
+            rec.flow(IDENT, "connect", host, 443, "1.2.3.4", sni=N.NONE).add(up=1000)
+        if ending == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await task
+    run(go())
+    assert rec.spill["conns"] == 0 and rec.overflow == 0, "a second hit to a held key lost its name"
+    assert not [k for k in rec.table if k[6] == N.OTHER]
+    live = {k[6]: v for k, v in rec.table.items()}
+    sealed = {r["host"]: r for c in rep.outbox for r in json.loads(c.body)["rows"]}
+    for i, host in enumerate(again):
+        if ending == "cancel":
+            assert (live[host]["conns"], live[host]["up"]) == (2, i + 1000), host
+        else:
+            assert (sealed[host]["conns"], sealed[host]["up"]) == (1, i), host
+            assert (live[host]["conns"], live[host]["up"]) == (1, 1000), host
+    assert rec.held == 0 and not rec.held_keys and rec.used() == len(rec.table) <= rec.max_keys
+
+
 def test_a_full_outbox_costs_one_row_not_the_table():
     """With almost no room the seal takes one row and puts it back; the rest
     of the table is never touched (a full outbox during an outage used to

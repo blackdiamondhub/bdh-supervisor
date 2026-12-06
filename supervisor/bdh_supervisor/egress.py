@@ -346,7 +346,9 @@ class Recorder:
     A row a seal has taken (``pop``) keeps its slot reserved (``held``)
     until the seal commits it to a chunk (``commit``) or gives it back
     (``restore(..., reserved=True)``), so traffic recorded meanwhile can't
-    take the slot and push the row into spill."""
+    take the slot and push the row into spill. A held key stays visible:
+    new traffic for it starts a fresh row in its own reserved slot, which
+    the commit leaves live (sealed next time) and a restore merges into."""
 
     def __init__(self, clock=time.time, max_keys=MAX_KEYS):
         self.clock = clock
@@ -356,7 +358,8 @@ class Recorder:
         self.overflow = 0
         self.spill = _new_row(0)
         self.paused = False
-        self.held = 0  # slots reserved for rows a seal has taken
+        self.held_keys = set()  # keys a seal has taken and not yet committed or restored
+        self.held = 0  # of those, the ones whose slot isn't back in the table
 
     def used(self):
         return len(self.table) + self.held
@@ -367,12 +370,12 @@ class Recorder:
             return _new_row(now)  # counted nowhere
         hour = int(now // 3600)
         key = (hour, *ident, kind, host, sni, port, outcome)
-        row = self.table.get(key)
+        row = self.table.get(key) or self._reclaim(key, now)
         if row is None:
             if self.used() >= self.max_keys - self.reserve:
                 self.overflow += 1
                 key = (hour, *ident, kind, N.OTHER, N.OTHER, 0, outcome)
-                row = self.table.get(key)
+                row = self.table.get(key) or self._reclaim(key, now)
             if row is None:
                 if self.used() >= self.max_keys:
                     return self.spill
@@ -382,12 +385,34 @@ class Recorder:
         row["ech"] |= ech
         return row
 
+    def _reclaim(self, key, now):
+        """A fresh row for a key a seal holds, in that key's reserved slot."""
+        if key not in self.held_keys or key in self.table:
+            return None
+        self.held -= 1
+        row = self.table[key] = _new_row(now)
+        return row
+
+    def _release(self, key):
+        """The seal is done with ``key``: its reserved slot is free unless
+        new traffic already moved it back into the table."""
+        if key not in self.held_keys:
+            return
+        self.held_keys.discard(key)
+        if key not in self.table:
+            self.held -= 1
+
     def event(self, ident, kind, host, sni, port, outcome, mism=False):
         """One connection that never carried data (refused or failed)."""
         self._row(ident, kind, host, sni, port, outcome, mism)["conns"] += 1
 
     def flow(self, ident, kind, host, port, addr, sni=None, mism=False):
         return Flow(self, ident, kind, host, port, addr, sni, mism)
+
+    @staticmethod
+    def key_of(r):
+        return (r["hour"], r["app"], r["install"], r["version"], r["digest"], r["kind"], r["host"], r["sni"],
+                r["port"], r["outcome"])
 
     @staticmethod
     def _out(key, r):
@@ -409,12 +434,15 @@ class Recorder:
         r = self.table.pop(key, None)
         if r is None:
             return None
+        self.held_keys.add(key)
         self.held += 1
         return self._out(key, r)
 
-    def commit(self, n):
-        """``n`` popped rows are in a chunk: their slots are free."""
-        self.held -= n
+    def commit(self, rows):
+        """Popped ``rows`` are in a chunk: their slots are free (or stay with
+        the fresh rows recorded for the same keys meanwhile)."""
+        for r in rows:
+            self._release(self.key_of(r))
 
     def take(self):
         """(rows, overflow, spill) and an empty table."""
@@ -426,10 +454,9 @@ class Recorder:
         """Put rows that were taken but not sealed back (merging with anything
         recorded since), so nothing is lost when the outbox has no room."""
         for r in rows:
+            key = self.key_of(r)
             if reserved:
-                self.held -= 1  # its own slot: always room below
-            key = (r["hour"], r["app"], r["install"], r["version"], r["digest"], r["kind"], r["host"], r["sni"],
-                   r["port"], r["outcome"])
+                self._release(key)  # its own slot, or its fresh row: always room below
             row = self.table.get(key)
             if row is None:
                 if self.used() >= self.max_keys:
@@ -667,7 +694,7 @@ class Reporter:
                 if len(body) > room:
                     break
                 del held[:n]
-                rec.commit(n)
+                rec.commit([r for _, r in batch])
                 self.seq += 1
                 if first:
                     self.lost = []

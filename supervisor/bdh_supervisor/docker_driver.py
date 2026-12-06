@@ -843,7 +843,7 @@ class DockerDriver(RuntimeDriver):
         # The upstream control passes only if the gateway's lookup was seen on
         # the wire AND the helper that made it finished cleanly with its result:
         # a packet followed by a crash or a nonzero exit proves nothing.
-        gateway_seen = bool((sniffed or {}).get("gw")) and isinstance(gw_result.get("system"), dict)
+        gateway_seen = bool((sniffed or {}).get("gw")) and dnsprobe.finished(gw_result)
         groups = {"internal": [s[0] for s in subjects if not s[2]], "hardened": [s[0] for s in subjects if s[2]]}
         _overall, _why, layers = dnsprobe.layered(groups, results, sniffed, asked, control, gateway_seen, nonce)
         # The verdict that drives the hub's note and notice is the one for the

@@ -104,6 +104,10 @@ def test_the_effective_verdict_follows_the_layers_apps_run_with(cfg, monkeypatch
     (1, b'{"system": {"result": "refused"}}\n'),   # sent its packet, then exited nonzero
     (137, b""),                                     # killed after sending
     (0, b"Traceback (most recent call last):\n"),  # exited 0 but printed no result
+    (0, b'{"system": {}}\n'),                       # a positive capture, but an empty attempt
+    (0, b'{"system": {"address": "203.0.113.1"}}\n'),  # a partial attempt: no result
+    (0, b'{"system": {"result": "maybe"}}\n'),      # a result that isn't one
+    (0, b'{"system": "refused"}\n'),               # not an attempt at all
 ])
 def test_a_gateway_control_that_sent_its_packet_but_failed_is_unknown(cfg, monkeypatch, code, output):
     """The sniffer saw the gateway's lookup, but the gateway helper didn't
@@ -116,6 +120,9 @@ def test_a_gateway_control_that_sent_its_packet_but_failed_is_unknown(cfg, monke
 def test_a_gateway_control_seen_and_finished_is_ok(cfg, monkeypatch):
     assert _driver(cfg, monkeypatch, hits={"gw": 1}).dns_check()["state"] == "ok"
     assert _driver(cfg, monkeypatch, hits={}).dns_check()["state"] == "unknown"
+    for result in D.RESULTS:   # any completed lookup proves the packet's helper finished
+        out = json.dumps({"system": {"result": result}}).encode()
+        assert _driver(cfg, monkeypatch, gw_output=out, hits={"gw": 1}).dns_check()["state"] == "ok", result
 
 
 @pytest.mark.parametrize("error", [OSError("socket gone"), APIError("500")])
