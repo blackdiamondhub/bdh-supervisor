@@ -2015,13 +2015,15 @@ def _fp(token):
 def _identity(env):
     """(container id, StartedAt, image id, token fingerprint) of the app container Docker runs now."""
     from bdh_supervisor import templates as T
+    from bdh_supervisor.docker_driver import _container_token_fp
 
     try:
         attrs = env["client"].api.inspect_container(T.container_name(APP))
     except Exception:  # noqa: BLE001 - no container
         return None
-    state = env["driver"].state(APP)
-    return attrs["Id"], attrs["State"].get("StartedAt"), state.image_id, state.token_fp
+    # One inspect for all four: a second lookup can land after the container was replaced and
+    # pair one container's id with another's (or no container's) image and token.
+    return attrs["Id"], attrs["State"].get("StartedAt"), attrs.get("Image") or "", _container_token_fp(attrs)
 
 
 def _image_id(env, image):
