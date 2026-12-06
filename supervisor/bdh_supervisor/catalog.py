@@ -138,12 +138,35 @@ def min_hub(doc):
     return level
 
 
+class _Level:
+    """A hub level given as an int or a callable (the live probe), asked at
+    most once and only when an entry actually states a ``min_hub``."""
+
+    def __init__(self, value):
+        self.value = value
+        self._got = None
+
+    def get(self):
+        if isinstance(self.value, _Level):
+            return self.value.get()
+        if self._got is None:
+            got = self.value() if callable(self.value) else self.value
+            self._got = got if isinstance(got, int) and not isinstance(got, bool) else 0
+        return self._got
+
+    def below(self, need):
+        """Whether the hub is below ``need`` (never asked when ``need`` is 0)."""
+        return need > 0 and need > self.get()
+
+
 def find_version(catalog, app_id, version, hub_api, prefix, hub_level=0):
     """The :class:`ImageRef` of ``app_id`` ``version``.
 
-    ``hub_level`` is what the hub said it understands (an older hub says
-    nothing: 0); an entry whose ``min_hub`` is above it is refused.
+    ``hub_level`` is the hub's level as read live from the hub (an int, or a
+    callable asked only if the entry states ``min_hub``; a hub that can't
+    say counts as 0); an entry whose ``min_hub`` is above it is refused.
     """
+    level = hub_level if isinstance(hub_level, _Level) else _Level(hub_level)
     if not isinstance(catalog, dict) or catalog.get("schema") != SCHEMA:
         raise CatalogError(f"unknown catalog schema {catalog.get('schema') if isinstance(catalog, dict) else None!r}")
     apps = catalog.get("apps")
@@ -158,7 +181,7 @@ def find_version(catalog, app_id, version, hub_api, prefix, hub_level=0):
         if entry.get("hub_api") != hub_api:
             raise CatalogError(f"{app_id} {version} targets hub API {entry.get('hub_api')}, "
                                f"this supervisor runs {hub_api}")
-        if min_hub(entry) > hub_level:
+        if level.below(min_hub(entry)):
             raise CatalogError(f"{app_id} {version} needs a newer hub")
         return image_ref(entry, app_id, prefix)
     raise CatalogError(f"{app_id} {version} is not in the catalog")
@@ -219,7 +242,8 @@ def rebuild_check(catalog, app_id, version, hub_api, prefix, manifest, hub_level
     entry asks for more than the installed manifest. Raises CatalogError when
     the version can't be run (missing, yanked, another hub API, bad pin).
     """
-    ref = find_version(catalog, app_id, version, hub_api, prefix, hub_level)
+    level = _Level(hub_level)
+    ref = find_version(catalog, app_id, version, hub_api, prefix, level)
     entries = _entries(catalog, app_id)
     entry = next(e for e in entries if e.get("version") == version)
     rank = CHANNEL_RANK.get(entry.get("channel") or "stable", 1)
@@ -227,7 +251,7 @@ def rebuild_check(catalog, app_id, version, hub_api, prefix, manifest, hub_level
     newer = False
     for e in entries:
         if (e.get("yanked") or e.get("kind") != "image" or e.get("hub_api") != hub_api
-                or min_hub(e) > hub_level):  # the hub can't offer one it can't take
+                or level.below(min_hub(e))):  # the hub can't offer one it can't take
             continue
         v = _parse(e.get("version"))
         if current is None or v is None or v <= current:

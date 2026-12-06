@@ -1,14 +1,21 @@
-"""min_hub: the supervisor never installs, rebuilds, rolls back to or starts an
-app image that needs a newer hub than the one asking (an older hub, which
-sends no hub_level, counts as 0). And token_id in app views."""
+"""min_hub: the supervisor never installs, rebuilds, rolls back to, resumes or
+starts an app image that needs a newer hub than the one running now, and stops
+a running one after a hub downgrade. The level is read live from the hub
+(hublevel.py), never taken from a PUT: an older hub has no level route (0), and
+a hub that doesn't answer counts as 0 too. And token_id in app views."""
 import copy
 import hashlib
+import io
+import json
+import urllib.error
 
 import pytest
 from fastapi.testclient import TestClient
 
 from bdh_supervisor.api import create_app
 from bdh_supervisor.catalog import CatalogError, find_version, min_hub, rebuild_check
+from bdh_supervisor.config import Config
+from bdh_supervisor.hublevel import HubLevel
 from bdh_supervisor.manager import FAILED, INSTALLED, ConflictError, Manager, RequestError
 
 from .conftest import BASE, PREFIX, SUP_TOKEN, TOKEN, image_for, local_ts
@@ -56,6 +63,26 @@ def test_find_version_refuses_an_entry_above_the_hub_level():
         find_version(cat(entry("1.0.0", min_hub="x")), "hello", "1.0.0", 2, PREFIX, 5)
 
 
+def test_the_level_is_asked_only_when_an_entry_needs_it():
+    asks = []
+
+    def probe():
+        asks.append(1)
+        return 1
+
+    assert find_version(cat(entry("1.0.0")), "hello", "1.0.0", 2, PREFIX, probe).version == "1.0.0"
+    assert asks == []
+    assert find_version(cat(entry("1.0.0", min_hub=1)), "hello", "1.0.0", 2, PREFIX, probe).version == "1.0.0"
+    assert asks == [1]
+    data = cat(entry("1.0.0", min_hub=1), entry("1.1.0", min_hub=1), entry("1.2.0", min_hub=1))
+    asks.clear()
+    assert rebuild_check(data, "hello", "1.0.0", 2, PREFIX, {}, probe)["newer"] is True
+    assert asks == [1]  # once per check, not per entry
+    # A probe that can't say counts as 0.
+    with pytest.raises(CatalogError, match="needs a newer hub"):
+        find_version(cat(entry("1.0.0", min_hub=1)), "hello", "1.0.0", 2, PREFIX, lambda: None)
+
+
 def test_rebuild_check_refuses_and_ignores_newer_entries_the_hub_cant_take():
     data = cat(entry("1.0.0"), entry("1.1.0", min_hub=1))
     with pytest.raises(CatalogError, match="needs a newer hub"):
@@ -65,30 +92,98 @@ def test_rebuild_check_refuses_and_ignores_newer_entries_the_hub_cant_take():
     assert rebuild_check(data, "hello", "1.0.0", 2, PREFIX, {}, 1)["newer"] is True
 
 
+# -- the live level -------------------------------------------------------------
+
+class Resp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+
+def probe_with(reply):
+    seen = []
+
+    def opener(url, timeout):
+        seen.append((url, timeout))
+        if isinstance(reply, BaseException):
+            raise reply
+        return Resp(reply)
+    return opener, seen
+
+
+def http_error(code):
+    return urllib.error.HTTPError("http://x", code, "x", {}, None)
+
+
+@pytest.mark.parametrize("reply, want", [
+    (json.dumps({"hub_level": 1}).encode(), (1, True)),
+    (json.dumps({"hub_level": 0}).encode(), (0, True)),
+    # An answer without a usable level: an older or broken hub, 0 for sure.
+    (b"{}", (0, True)), (b"[]", (0, True)), (b"nope", (0, True)),
+    (json.dumps({"hub_level": "1"}).encode(), (0, True)), (json.dumps({"hub_level": True}).encode(), (0, True)),
+    (json.dumps({"hub_level": -1}).encode(), (0, True)),
+    (http_error(404), (0, True)), (http_error(405), (0, True)),
+    # No answer: 0, and not definite (nothing new starts; nothing running stops).
+    (http_error(502), (0, False)), (OSError("refused"), (0, False)), (TimeoutError(), (0, False)),
+])
+def test_hub_level_probe(reply, want):
+    opener, seen = probe_with(reply)
+    cfg = Config(broker_host="172.17.0.1", broker_port=8099, broker_path="/_broker")
+    probe = HubLevel(cfg, opener=opener)
+    assert probe.get() == want
+    assert seen == [("http://172.17.0.1:8099/_broker/level", 2.0)]
+
+
+def test_hub_level_probe_caches_and_fresh_asks_again():
+    opener, seen = probe_with(json.dumps({"hub_level": 1}).encode())
+    t = [0.0]
+    probe = HubLevel(Config(), opener=opener, clock=lambda: t[0])
+    probe.get(), probe.get()
+    assert len(seen) == 1
+    t[0] = 31
+    probe.get()
+    assert len(seen) == 2
+    probe.get(fresh=True)
+    assert len(seen) == 3
+
+
 # -- the manager -------------------------------------------------------------
 
-async def test_install_refused_without_a_hub_level(manager, catalog, driver):
+async def test_install_refused_on_an_older_hub(manager, catalog, driver, hub):
     catalog.min_hub[("hello", "1.0.0")] = 1
-    rec = await installed(manager)  # an older hub: no hub_level
+    rec = await installed(manager)  # the hub has no level route: 0
     assert rec["status"] == FAILED and "needs a newer hub" in rec["error"]
     assert not driver.named("pull") and not driver.started()
 
 
-async def test_install_refused_below_and_allowed_at_the_level(manager, catalog, driver):
-    catalog.min_hub[("hello", "1.0.0")] = 2
-    rec = await installed(manager, hub_level=1)
-    assert rec["status"] == FAILED and not driver.named("pull")
+async def test_install_refused_when_the_hub_doesnt_answer(manager, catalog, driver, hub):
     catalog.min_hub[("hello", "1.0.0")] = 1
-    await manager.put("hello", request(hub_level=1))
+    hub.value, hub.definite = 1, False
+    rec = await installed(manager)
+    assert rec["status"] == FAILED and "needs a newer hub" in rec["error"]
+    assert not driver.named("pull")
+
+
+async def test_a_level_in_the_put_is_ignored(manager, catalog, driver, hub):
+    catalog.min_hub[("hello", "1.0.0")] = 2
+    hub.value = 1
+    rec = await installed(manager, hub_level=5)  # never trusted
+    assert rec["status"] == FAILED and not driver.named("pull")
+    assert "hub_level" not in rec and "hub_level" not in manager.view(rec)
+    hub.value = 2
+    await manager.put("hello", request())
     await settle(manager)
-    assert manager.apps["hello"]["status"] == INSTALLED and manager.apps["hello"]["hub_level"] == 1
+    assert manager.apps["hello"]["status"] == INSTALLED
 
 
-async def test_an_image_whose_manifest_needs_more_is_not_swapped_in(manager, catalog, driver):
+async def test_an_image_whose_manifest_needs_more_is_not_swapped_in(manager, catalog, driver, hub):
     # The catalog entry leaves min_hub out; the image's own manifest says it.
-    await installed(manager, hub_level=1)
+    hub.value = 1
+    await installed(manager)
     driver.manifest_for("hello", min_hub=2)
-    await manager.put("hello", request(version="1.1.0", hub_level=1))
+    await manager.put("hello", request(version="1.1.0"))
     await settle(manager)
     rec = manager.apps["hello"]
     assert rec["status"] == FAILED and "needs a newer hub" in rec["error"]
@@ -96,18 +191,34 @@ async def test_an_image_whose_manifest_needs_more_is_not_swapped_in(manager, cat
     assert not driver.named("snapshot")
 
 
-async def test_a_cached_image_is_not_started_once_the_hub_level_drops(manager, catalog, driver, clock):
+async def test_a_resumed_upgrade_rechecks_the_pulled_manifest(manager, catalog, driver, hub):
+    hub.value = 1
+    await installed(manager)
+    driver.manifest_for("hello", min_hub=1)
+    rec = manager.apps["hello"]
+    # A supervisor restart left 1.1.0 pulled (its manifest needs level 1), then
+    # the hub was downgraded before the resume.
+    up = {"version": "1.1.0", "image": image_for("hello", "1.1.0"), "base": BASE, "build": "",
+          "stage": "pulled", "manifest": {"min_hub": 1}, "image_id": "sha256:x"}
+    rec.update({"version": "1.1.0", "upgrade": up})
+    hub.value = 0
+    for stage in ("pulled", "snapshot"):
+        rec["upgrade"] = dict(up, stage=stage)
+        await manager._sync("hello")
+        assert rec["status"] == FAILED and "needs a newer hub" in rec["error"], stage
+        assert rec["installed_version"] == "1.0.0" and not driver.named("snapshot")
+
+
+async def test_a_cached_image_is_not_started_once_the_hub_is_downgraded(manager, catalog, driver, clock, hub):
     driver.manifest_for("hello", min_hub=1)
     catalog.min_hub[("hello", "1.0.0")] = 1
-    rec = await installed(manager, hub_level=1)
+    hub.value = 1
+    rec = await installed(manager)
     assert rec["status"] == INSTALLED
     await manager.start("hello", wait=False)
     assert len(driver.started()) == 1
     driver.stop("hello")
-    # A downgraded hub's settings PUT (no hub_level).
-    await manager.put("hello", request(mode="settings"))
-    await settle(manager)
-    assert rec["hub_level"] == 0
+    hub.value = 0  # the hub was downgraded; it sends nothing at all
     with pytest.raises(Exception, match="needs a newer hub"):
         await manager.start("hello", wait=False)
     # The reconcile loop (an interrupted start, then the crash backoff) never starts it either.
@@ -117,62 +228,110 @@ async def test_a_cached_image_is_not_started_once_the_hub_level_drops(manager, c
     await manager.reconcile_app("hello")
     assert len(driver.started()) == 1
     assert rec["next_start"] > 0 and "needs a newer hub" in rec["error"]
+    # A hub that doesn't answer is no better.
+    hub.value, hub.definite = 1, False
+    clock.advance(10_000)
+    await manager.reconcile_app("hello")
+    assert len(driver.started()) == 1
+    # Back on a new enough hub, the backoff retry starts it.
+    hub.definite = True
+    clock.advance(10_000)
+    await manager.reconcile_app("hello")
+    assert len(driver.started()) == 2
 
 
-async def test_rollback_refuses_a_previous_version_the_hub_cant_take(manager, catalog, driver):
+async def test_a_running_scoped_app_is_stopped_after_a_downgrade_with_no_put(manager, catalog, driver, clock, hub):
     driver.manifest_for("hello", min_hub=1)
-    await installed(manager, hub_level=1)
-    await manager.put("hello", request(version="1.1.0", hub_level=1))
+    driver.manifest_for("plain")
+    hub.value = 1
+    rec = await installed(manager)
+    other = await installed(manager, "plain", slot=4)
+    await manager.start("hello", wait=False)
+    await manager.start("plain", wait=False)
+    puts = len(driver.calls)
+    assert driver.state("hello").running and driver.state("plain").running
+    # The hub restarts (no answer): nothing is stopped for that alone.
+    hub.definite = False
+    await manager.reconcile_app("hello")
+    assert driver.state("hello").running
+    # The hub is downgraded: no PUT, no settings; the next health pass asks it.
+    hub.value, hub.definite = 0, True
+    await manager.reconcile_app("hello")
+    await manager.reconcile_app("plain")
+    assert not driver.state("hello").running and "needs a newer hub" in rec["error"]
+    assert driver.state("plain").running and not other.get("error")  # min_hub 0: untouched
+    assert len(driver.calls) > puts
+    # It stays down on the old hub...
+    clock.advance(10_000)
+    await manager.reconcile_app("hello")
+    assert not driver.state("hello").running
+    # ...and comes back once the hub is upgraded again.
+    hub.value = 1
+    clock.advance(10_000)
+    await manager.reconcile_app("hello")
+    assert driver.state("hello").running
+
+
+async def test_rollback_refuses_a_previous_version_the_hub_cant_take(manager, catalog, driver, hub):
+    driver.manifest_for("hello", min_hub=1)
+    hub.value = 1
+    await installed(manager)
+    await manager.put("hello", request(version="1.1.0"))
     await settle(manager)
     rec = manager.apps["hello"]
     assert rec["installed_version"] == "1.1.0" and rec["previous"]["snapshot"]
     before = copy.deepcopy(rec)
-    await manager.put("hello", request(version="1.1.0", mode="settings"))  # level 0 now
-    await settle(manager)
+    hub.value = 0
     with pytest.raises(ConflictError, match="needs a newer hub"):
         await manager.rollback("hello")
     assert not driver.named("restore")
     assert rec["installed_version"] == before["installed_version"]
     # At the level it needs, the same rollback goes ahead.
-    await manager.put("hello", request(version="1.1.0", mode="settings", hub_level=1))
-    await settle(manager)
+    hub.value = 1
     await manager.rollback("hello")
     assert rec["installed_version"] == "1.0.0"
 
 
-async def test_admin_rebuild_refused_without_the_level(manager, catalog, driver):
-    await installed(manager, hub_level=1)
+async def test_admin_rebuild_refused_on_an_older_hub(manager, catalog, driver, hub):
+    hub.value = 1
+    await installed(manager)
     catalog.builds["hello"] = "b2"
     catalog.min_hub[("hello", "1.0.0")] = 1
+    hub.value = 0
     with pytest.raises(RequestError) as exc:
-        await manager.put("hello", request(mode="rebuild"))  # an older hub
+        await manager.put("hello", request(mode="rebuild", hub_level=1))  # the PUT's level is ignored
     assert exc.value.status == 409 and "needs a newer hub" in str(exc.value.body())
-    view = await manager.put("hello", request(mode="rebuild", hub_level=1))
+    hub.value = 1
+    view = await manager.put("hello", request(mode="rebuild"))
     assert view["status"] == "installing"
+    await settle(manager)
 
 
-async def test_nightly_rebuild_uses_the_stored_level(manager, catalog, driver, clock):
-    await installed(manager)  # level 0
+async def test_nightly_rebuild_asks_the_live_level(manager, catalog, driver, clock, hub):
+    await installed(manager)
     catalog.min_hub[("hello", "1.0.0")] = 1
     catalog.builds["hello"] = "b2"
     clock.now = local_ts("2026-12-06 03:30")  # inside the 03:00-04:00 window
-    reason, ref = manager._admit(manager.apps["hello"], catalog.load(), clock())
+    reason, ref = manager._admit(manager.apps["hello"], catalog.load(), clock(), 0)
     assert ref is None and "needs a newer hub" in reason
-    manager._detect(catalog.load())
+    asks = hub.asks
+    await manager.poll_catalog(apply=True)
+    assert hub.asks > asks
     assert manager.apps["hello"]["rebuild_available"] is None
+    assert manager.apps["hello"]["image"] == image_for("hello", "1.0.0")
 
 
 # -- the API -------------------------------------------------------------------
 
-def test_healthz_flags_token_id_and_hub_level_validation(cfg, driver, catalog, verifier):
+def test_healthz_flags_and_the_ignored_put_level(cfg, driver, catalog, verifier):
     app = create_app(cfg, driver, catalog, verifier, run_background=False)
     with TestClient(app, headers={"Authorization": f"Bearer {SUP_TOKEN}"}) as client:
         health = client.get("/healthz").json()
-        assert health["min_hub"] is True and health["token_id"] is True
+        assert health["min_hub"] is True and health["token_id"] is True and health["hub_level_live"] is True
         body = {"version": "1.0.0", "token": TOKEN, "slot": 1, "network": "none"}
         for bad in (-1, 10_001, "x", 1.5):
             assert client.put("/apps/hello", json={**body, "hub_level": bad}).status_code == 422, bad
         view = client.put("/apps/hello", json={**body, "hub_level": 1}).json()
         assert view["token_id"] == hashlib.sha256(TOKEN.encode()).hexdigest()[:16]
         assert TOKEN not in str(view)
-        assert view["hub_level"] == 1
+        assert "hub_level" not in view

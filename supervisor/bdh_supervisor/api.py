@@ -43,8 +43,8 @@ class InstallRequest(BaseModel):
     auto_update: bool | None = Field(None, description="Nightly rebuilds on/off; None keeps the stored value.")
     hub_level: int | None = Field(
         None, ge=0, le=10_000,
-        description="What the hub understands beyond hub_api: entries and images whose min_hub is above "
-                    "it are refused. Left out (an older hub) counts as 0.")
+        description="Ignored (accepted so a hub that sends it isn't refused): the hub's level is read "
+                    "live from the hub before every start, install, rebuild and rollback.")
     expect_image: str | None = Field(
         None, max_length=512, pattern=r"^[a-z0-9][a-z0-9./_-]*@sha256:[0-9a-f]{64}$",
         description="rebuild only: the catalog build the hub checked. Compared, never pulled: the "
@@ -165,9 +165,10 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
                 "apps": len(manager.apps),
                 # Capability flag (#505): PUT modes, auto_update, nightly rebuild window.
                 "rebuild_window": 1, "rebuild_window_hours": manager.window_label(),
-                # Capability flags: min_hub checked against the hub's hub_level on
-                # every install, rebuild, rollback and start; token_id in app views.
-                "min_hub": True, "token_id": True}
+                # Capability flags: min_hub checked against the hub's level, read
+                # live from the hub, on every install, rebuild, rollback, start and
+                # health pass; token_id in app views.
+                "min_hub": True, "hub_level_live": True, "token_id": True}
 
     @app.get("/apps")
     async def list_apps():

@@ -22,6 +22,29 @@ def local_ts(text, tz="America/Vancouver"):
     return datetime.strptime(text, fmt).replace(tzinfo=zone(tz)).timestamp()
 
 
+class FakeHub:
+    """The hub's live level (hublevel.HubLevel): ``level`` and ``definite``
+    (False: the hub didn't answer). ``asks`` counts the probes."""
+
+    def __init__(self, level=0, definite=True):
+        self.value, self.definite, self.asks = level, definite, 0
+
+    def get(self, fresh=False):
+        self.asks += 1
+        return (self.value if self.definite else 0), self.definite
+
+    def level(self):
+        return self.get()[0]
+
+
+@pytest.fixture(autouse=True)
+def hub(monkeypatch):
+    """Every Manager built in a test gets this hub (never a real HTTP probe)."""
+    fake = FakeHub()
+    monkeypatch.setattr("bdh_supervisor.manager.HubLevel", lambda cfg: fake)
+    return fake
+
+
 def image_for(app_id, version, build=""):
     digest = format(abs(hash((app_id, version, build))), "x").rjust(64, "0")[:64]
     return f"{PREFIX}bdh-app-{app_id}@sha256:{digest}"
@@ -45,7 +68,8 @@ class FakeCatalog:
         self.min_hub = {}  # (app, version) -> the entry's min_hub
 
     def _needs_hub(self, app_id, version, hub_level):
-        if self.min_hub.get((app_id, version), 0) > hub_level:
+        need = self.min_hub.get((app_id, version), 0)
+        if need and need > (hub_level() if callable(hub_level) else hub_level):
             raise CatalogError(f"{app_id} {version} needs a newer hub")
 
     def image(self, app_id, version, hub_api, force=True, hub_level=0):
