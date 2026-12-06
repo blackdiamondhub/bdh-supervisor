@@ -67,6 +67,58 @@ async def test_open_vetted_checks_port_first():
         await G.open_vetted("example.com", 22, frozenset({443}))
 
 
+async def test_a_stalled_reader_holds_a_bounded_number_of_bytes_in_the_gateway(monkeypatch):
+    """The remote sends as fast as it can; the app reads nothing. What the
+    gateway takes in stops at its own small buffers (kernel socket buffers
+    are charged to its cgroup), instead of TCP autotuning them to MBs: 200
+    stalled downloads OOM-killed the 64 MB gateway before this bound."""
+    sent = [0]
+    done = asyncio.Event()
+
+    async def upstream(reader, writer):
+        writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        chunk = b"z" * 4096
+        try:
+            while not done.is_set():
+                writer.write(chunk)
+                await writer.drain()
+                sent[0] += len(chunk)
+        except ConnectionError:
+            pass
+        writer.close()
+    up = await asyncio.start_server(upstream, "127.0.0.1", 0)
+    up_port = up.sockets[0].getsockname()[1]
+
+    async def public(host, port, loop=None):
+        return [(socket.AF_INET, "127.0.0.1")]
+    monkeypatch.setattr(G, "resolve_public", public)
+    monkeypatch.setattr(G, "proxy_allowed_from", lambda local, prefix: True)
+    gw = G.Gateway("127.0.0.1:1", "10.213", [up_port])
+    listener = G.ProxyListener(gw, "127.0.0.1", 0)
+    port = listener.sock.getsockname()[1]
+    client = socket.socket()
+    client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    client.setblocking(False)
+    loop = asyncio.get_running_loop()
+    await loop.sock_connect(client, ("127.0.0.1", port))
+    async with up:
+        await loop.sock_sendall(client, f"CONNECT stream.example.com:{up_port} HTTP/1.1\r\n\r\n".encode())
+        reply = await asyncio.wait_for(loop.sock_recv(client, 39), 5)   # just the 200 line, no more
+        assert reply.startswith(b"HTTP/1.1 200")
+        await asyncio.sleep(1.0)              # the app never reads again
+        settled = sent[0]
+        await asyncio.sleep(0.5)
+        done.set()
+        client.close()
+        listener.close()
+        await listener.wait_closed()
+    # Two sockets' kernel buffers (doubled), the reader (paused at 2x its
+    # limit plus one read), the write buffer plus one chunk, and the test's
+    # own 4 KB send and receive buffers: under 256 KB, and no longer growing.
+    assert settled < 256 * 1024, settled
+    assert sent[0] - settled < 64 * 1024, (settled, sent[0])
+
+
 async def _request(port, payload):
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     writer.write(payload)
@@ -174,6 +226,63 @@ async def test_serve_listens_on_the_control_port_and_stops_on_sigterm():
     await asyncio.wait_for(task, 5)
 
 
+async def test_the_relay_answers_while_the_proxy_loop_is_busy():
+    """The relay has its own thread and loop: a main loop stuck for half a
+    second (a burst of tunnel setups, a seal) doesn't hold up hub calls."""
+    import os
+    import signal
+    import threading
+    import time
+
+    async def broker(reader, writer):
+        writer.write(await reader.read(64))
+        await writer.drain()
+        writer.close()
+
+    def round_trip(port, out):
+        started = time.monotonic()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            s.sendall(b"ping")
+            out.append((s.recv(64), time.monotonic() - started))
+
+    bsrv = await asyncio.start_server(broker, "127.0.0.1", 0)
+    bport = bsrv.sockets[0].getsockname()[1]
+    gw = G.Gateway(f"127.0.0.1:{bport}", "10.213", [443], control_net="127.0.0.0/8")
+    socks = [socket.socket() for _ in range(3)]
+    for s in socks:
+        s.bind(("127.0.0.1", 0))
+    ports = [s.getsockname()[1] for s in socks]
+    for s in socks:
+        s.close()
+    async with bsrv:
+        task = asyncio.create_task(G.serve(ports[0], ports[1], gw, ports[2]))
+        for _ in range(100):
+            try:
+                await _request(ports[2], b"GET /ready HTTP/1.1\r\n\r\n")
+                break
+            except OSError:
+                await asyncio.sleep(0.02)
+        out = []
+        # The broker lives on this loop too, so the reply waits for it; the
+        # relay's accept must not.
+        blocker = threading.Thread(target=round_trip, args=(ports[0], out))
+        relay_loop = None
+        for t in threading.enumerate():
+            if t.name == "relay":
+                relay_loop = t
+        assert relay_loop is not None
+        stuck = time.monotonic()
+        blocker.start()
+        time.sleep(0.3)                    # the main loop is stuck; the relay accepts meanwhile
+        assert gw.relay_active == 1         # accepted and counted on the relay's own loop
+        assert time.monotonic() - stuck >= 0.3
+        await asyncio.to_thread(blocker.join, 5)
+        assert out and out[0][0] == b"ping"
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.wait_for(task, 5)
+    assert not relay_loop.is_alive()
+
+
 # -- M4: what the proxy records, admission and the authenticated control port ------------
 
 TOKEN = "bdhgw1_" + "t" * 43
@@ -265,16 +374,49 @@ async def test_a_tunnel_records_the_sni_and_bytes(monkeypatch):
     assert row["up"] == len(hello) and row["down"] == 300 and row["addrs"] == ["203.0.113.9"]
 
 
-async def test_a_full_gateway_answers_503_without_reading():
+@pytest.mark.parametrize("listener", ["listener", "stream"])
+async def test_a_full_gateway_answers_503_without_reading(listener):
     gw = G.Gateway("127.0.0.1:1", "10.213", [443])
     gw.active = G.MAX_PROXY
-    server, port = await _serve(gw, gw.proxy)
-    async with server:
+    if listener == "listener":
+        server = G.ProxyListener(gw, "127.0.0.1", 0)
+        port = server.sock.getsockname()[1]
+    else:
+        server, port = await _serve(gw, gw.proxy)
+    try:
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         data = await asyncio.wait_for(reader.read(), 5)
         writer.close()
-    assert data.startswith(b"HTTP/1.1 503") and gw.rejected == 1 and gw.active == G.MAX_PROXY
-    assert gw.rec.table == {}
+    finally:
+        server.close()
+        await server.wait_closed()
+    # The same refusal as a rate limit: 503 + Retry-After, one throttled count, no name.
+    assert data == G.THROTTLED_REPLY and gw.rejected == 1 and gw.active == G.MAX_PROXY
+    assert [(r["kind"], r["host"], r["outcome"], r["conns"]) for r in _rows(gw)] == [
+        ("proxy", "(other)", "throttled", 1)]
+    assert gw.apps.apps == {}, "a full pool spent the app's rate tokens"
+
+
+def test_the_pool_is_shared_and_exhaustion_is_decided_at_accept():
+    """Two apps fill the gateway-wide pool between them; a third app is refused
+    at accept with a throttled count on its own row, and gets in as soon as
+    one connection ends."""
+    unlimited = G.AppAdmission(rate=1e9, burst=10**9, total_rate=1e9, total_burst=10**9, monotonic=_Clock())
+    gw = G.Gateway("127.0.0.1:1", "10.213", [443], admission=unlimited)
+    idents = {f"10.213.{n}.254": (f"app{n}", f"{n:016x}", "1.0", "") for n in (1, 2, 3)}
+    gw.map.lookup = idents.get
+    a, b, c = idents
+    got = [gw.admit_app(a) for _ in range(G.APP_MAX_PROXY + 1)]
+    assert got == [True] * G.APP_MAX_PROXY + [False], "an app held more than its share"
+    assert all(gw.admit_app(b) for _ in range(G.MAX_PROXY - G.APP_MAX_PROXY))
+    assert gw.active == G.MAX_PROXY
+    assert not gw.admit_app(c) and not gw.admit_app(b)
+    assert (gw.rejected, gw.apps.throttled) == (2, 1)
+    assert c not in gw.apps.apps, "a pool refusal spent the third app's tokens"
+    rows = {r["app"]: r["conns"] for r in _rows(gw) if r["outcome"] == "throttled"}
+    assert rows == {"app1": 1, "app2": 1, "app3": 1}
+    gw.release_app(a)
+    assert gw.admit_app(c) and gw.active == G.MAX_PROXY
 
 
 async def test_a_full_proxy_pool_never_starves_the_broker_relay():

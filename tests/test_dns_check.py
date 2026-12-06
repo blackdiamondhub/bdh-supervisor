@@ -6,6 +6,7 @@ import os
 from unittest import mock
 
 import pytest
+from docker.errors import APIError
 
 from bdh_supervisor import dnsprobe as D
 from bdh_supervisor import templates as T
@@ -22,7 +23,7 @@ class Container:
 
 
 def _driver(cfg, monkeypatch, *, subject_code=0, sniffer_code=0, gw_exec_code=0, hits=None,
-            subject_result=REFUSED, leaky_internal=False, running=()):
+            subject_result=REFUSED, leaky_internal=False, running=(), gw_output=None, list_error=None):
     monkeypatch.setattr(os, "urandom", lambda n: NONCE_BYTES[:n] if n <= 6 else b"\0" * n)
     d = DockerDriver(cfg, client=mock.MagicMock(), sleep=lambda s: None)
     d._ensure_image = lambda ref: None
@@ -31,6 +32,8 @@ def _driver(cfg, monkeypatch, *, subject_code=0, sniffer_code=0, gw_exec_code=0,
     d._create = lambda spec, start=False, stamp=None: spec["name"]
     d._wait_log = lambda cid, needle, timeout: True
     d.client.containers.list.return_value = [Container(*c) for c in running]
+    if list_error is not None:
+        d.client.containers.list.side_effect = list_error
     d.client.networks.get.return_value = mock.MagicMock()
 
     def run_once(spec, timeout):
@@ -45,7 +48,7 @@ def _driver(cfg, monkeypatch, *, subject_code=0, sniffer_code=0, gw_exec_code=0,
     d._run_once = run_once
 
     d.api.exec_create.return_value = {"Id": "x"}
-    d.api.exec_start.return_value = b'{"system": {"result": "refused"}}\n'
+    d.api.exec_start.return_value = b'{"system": {"result": "refused"}}\n' if gw_output is None else gw_output
     d.api.exec_inspect.return_value = {"ExitCode": gw_exec_code}
     d.api.wait.return_value = {"StatusCode": sniffer_code}
 
@@ -95,3 +98,33 @@ def test_the_effective_verdict_follows_the_layers_apps_run_with(cfg, monkeypatch
     got = _driver(cfg, monkeypatch, leaky_internal=True, running=running).dns_check()
     assert got["layers"]["internal"]["state"] == "leak" and got["layers"]["hardened"]["state"] == "ok"
     assert got["state"] == want, got
+
+
+@pytest.mark.parametrize(("code", "output"), [
+    (1, b'{"system": {"result": "refused"}}\n'),   # sent its packet, then exited nonzero
+    (137, b""),                                     # killed after sending
+    (0, b"Traceback (most recent call last):\n"),  # exited 0 but printed no result
+])
+def test_a_gateway_control_that_sent_its_packet_but_failed_is_unknown(cfg, monkeypatch, code, output):
+    """The sniffer saw the gateway's lookup, but the gateway helper didn't
+    finish cleanly: the upstream control is not proven, so never ok."""
+    got = _driver(cfg, monkeypatch, gw_exec_code=code, gw_output=output, hits={"gw": 1}).dns_check()
+    assert got["state"] == "unknown", got
+    assert got["detail"]["internal"]["upstream_control"] is False
+
+
+def test_a_gateway_control_seen_and_finished_is_ok(cfg, monkeypatch):
+    assert _driver(cfg, monkeypatch, hits={"gw": 1}).dns_check()["state"] == "ok"
+    assert _driver(cfg, monkeypatch, hits={}).dns_check()["state"] == "unknown"
+
+
+@pytest.mark.parametrize("error", [OSError("socket gone"), APIError("500")])
+def test_failing_to_list_apps_is_unknown_not_no_apps(cfg, monkeypatch, error):
+    """Docker discovery failing is not "no isolated apps": the verdict is
+    unknown even when every layer is ok, and it says why."""
+    got = _driver(cfg, monkeypatch, list_error=error).dns_check()
+    assert {v["state"] for v in got["layers"].values()} == {"ok"}
+    assert got["state"] == "unknown" and got["detail"] == {"discovery": "failed"}, got
+    assert got["effective"] == []
+    # No isolated apps running (Docker answered, with nothing) still counts every layer.
+    assert _driver(cfg, monkeypatch, running=()).dns_check()["state"] == "ok"

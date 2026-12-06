@@ -5,7 +5,8 @@ which otherwise has no route anywhere. It offers apps exactly two things:
 
 - port 8099: a TCP relay to the hub broker (``BDH_BROKER_TARGET``), so the
   app's ``BDH_BROKER_URL`` is ``http://<gateway ip on its network>:8099/_broker``.
-  The broker authenticates every call with the app's token.
+  The broker authenticates every call with the app's token. It runs on its
+  own thread and event loop (`RelayThread`), so proxy load can't queue it.
 - port 3128: an HTTP proxy (``CONNECT`` and absolute-form ``http://``) for
   ``outbound`` apps only, i.e. connections that arrived on a ``.254`` address.
   Destinations must resolve to public addresses (no private, loopback,
@@ -40,6 +41,7 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
 
 from . import egress as E
@@ -66,7 +68,17 @@ APP_BURST = 100
 # connect, ClientHello), so 100 a second keeps it well inside its 0.5 CPU.
 TOTAL_RATE = 100.0
 TOTAL_BURST = 200
-WRITE_HWM = 64 * 1024
+WRITE_HWM = 64 * 1024  # the broker relay (at most MAX_RELAY of them)
+# A proxied tunnel's buffers, kept small so a stalled reader at either end
+# costs a bounded amount of the gateway's 64 MB (kernel socket buffers are
+# charged to its cgroup too; left alone, TCP autotuning grows them to MBs
+# and 200 stalled downloads OOM-killed the gateway). Per direction at most:
+# the sending socket's SO_SNDBUF and the receiving one's SO_RCVBUF (the
+# kernel doubles both), the StreamReader (paused at 2x its limit) and the
+# transport's write buffer.
+TUNNEL_SOCKBUF = 8 * 1024
+TUNNEL_READ = 8 * 1024
+TUNNEL_HWM = 8 * 1024
 HOP_HEADERS = {"proxy-connection", "proxy-authorization", "connection", "keep-alive"}
 REPORT_PATH = "/_broker/rpc/gateway.egress_report"
 FLUSH_BUDGET = 3.0
@@ -148,26 +160,39 @@ async def open_vetted(host, port, allowed_ports):
     if port not in allowed_ports:
         raise Denied(403, f"port {port} is not allowed", "blocked_port")
     last = None
+    loop = asyncio.get_running_loop()
     for family, addr in await resolve_public(host, port):
+        sock = socket.socket(family, socket.SOCK_STREAM)
         try:
-            reader, writer = await asyncio.wait_for(asyncio.open_connection(addr, port, family=family),
-                                                    CONNECT_TIMEOUT)
+            sock.setblocking(False)
+            bound_buffers(sock)  # before connect, so the window never grows past it
+            await asyncio.wait_for(loop.sock_connect(sock, (addr, port)), CONNECT_TIMEOUT)
+            reader, writer = await asyncio.open_connection(sock=sock, limit=TUNNEL_READ)
             return reader, writer, N.canonical_ip(addr) or addr
         except (TimeoutError, OSError) as exc:
+            sock.close()
             last = exc
     raise Denied(502, f"cannot connect to {host}:{port}: {last}", "connect_failed")
 
 
-def _hwm(writer):
+def bound_buffers(sock):
+    for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, TUNNEL_SOCKBUF)
+        except OSError:
+            pass
+
+
+def _hwm(writer, high=WRITE_HWM):
     try:
-        writer.transport.set_write_buffer_limits(high=WRITE_HWM)
+        writer.transport.set_write_buffer_limits(high=high)
     except (AttributeError, RuntimeError):
         pass
 
 
-async def pipe(reader, writer, observe=None):
+async def pipe(reader, writer, observe=None, chunk=65536):
     try:
-        while data := await reader.read(65536):
+        while data := await reader.read(chunk):
             writer.write(data)
             if observe:
                 # After the write is queued (watching never delays the bytes) but
@@ -183,8 +208,8 @@ async def pipe(reader, writer, observe=None):
             pass
 
 
-async def splice(r1, w1, r2, w2, up=None, down=None):
-    await asyncio.gather(pipe(r1, w2, up), pipe(r2, w1, down))
+async def splice(r1, w1, r2, w2, up=None, down=None, chunk=65536):
+    await asyncio.gather(pipe(r1, w2, up, chunk), pipe(r2, w1, down, chunk))
 
 
 async def read_head(reader):
@@ -393,12 +418,13 @@ class ProxyListener:
             self.loop.add_reader(self.sock.fileno(), self._accept)
 
     async def _serve(self, conn, local):
+        bound_buffers(conn)
         try:
             reader, writer = await asyncio.open_connection(sock=conn, limit=MAX_HEAD)
-        except OSError:
+        except BaseException:
             conn.close()
-            self.gateway.apps.release(local)
-            return
+            self.gateway.release_app(local)
+            raise
         self.writers.add(writer)
         try:
             await self.gateway.proxy_admitted(reader, writer, local)
@@ -446,13 +472,6 @@ class Gateway:
         self.report_path = report_path
 
     # -- admission ---------------------------------------------------------
-
-    def _admit(self):
-        if self.active >= MAX_PROXY:
-            self.rejected += 1
-            return False
-        self.active += 1
-        return True
 
     def _admit_relay(self):
         if self.relay_active >= MAX_RELAY:
@@ -570,11 +589,22 @@ class Gateway:
     # -- proxy ---------------------------------------------------------------
 
     def admit_app(self, local):
-        """The rate limits; a refusal is one count on the app's `throttled` row (no name)."""
-        if self.apps.admit(local):
+        """Every limit on a new proxy connection, decided at accept: the
+        gateway-wide pool (MAX_PROXY held), then the app's own rate and cap,
+        then the gateway-wide rate. A refusal of any kind is the same 503 +
+        Retry-After and one count on the app's `throttled` row (no name).
+        An admitted connection holds a pool slot until ``release_app``."""
+        if self.active >= MAX_PROXY:
+            self.rejected += 1  # the pool is checked first, so a full pool spends no tokens
+        elif self.apps.admit(local):
+            self.active += 1
             return True
         self.rec.event(self.map.lookup(local) or E.unmapped(), "proxy", N.OTHER, N.OTHER, 0, "throttled")
         return False
+
+    def release_app(self, local):
+        self.active -= 1
+        self.apps.release(local)
 
     async def proxy(self, reader, writer):
         """The proxy on a stream server (tests); ``serve`` uses ``ProxyListener``."""
@@ -586,17 +616,11 @@ class Gateway:
         await self.proxy_admitted(reader, writer, local)
 
     async def proxy_admitted(self, reader, writer, local):
-        """A connection its app's (and the gateway's) rate limits let in."""
+        """A connection ``admit_app`` let in (it holds a pool slot)."""
         try:
-            if not self._admit():
-                await self._reply(writer, 503, "the gateway is busy")
-                return
-            try:
-                await self._proxy(reader, writer)
-            finally:
-                self.active -= 1
+            await self._proxy(reader, writer)
         finally:
-            self.apps.release(local)
+            self.release_app(local)
 
     async def _proxy(self, reader, writer):
         peer = writer.get_extra_info("peername") or ("?",)
@@ -641,8 +665,8 @@ class Gateway:
             writer.close()
             return
         log.debug("%s %s port %s", peer[0], kind, port)
-        _hwm(writer)
-        _hwm(uw)
+        _hwm(writer, TUNNEL_HWM)
+        _hwm(uw, TUNNEL_HWM)
         if kind == "connect":
             await self._tunnel(reader, writer, ur, uw, self.rec.flow(ident, kind, host, port, addr))
         else:
@@ -655,7 +679,8 @@ class Gateway:
                 uw.close()
                 return
             flow.add(up=len(head))
-            await splice(reader, writer, ur, uw, lambda d: flow.add(up=len(d)), lambda d: flow.add(down=len(d)))
+            await splice(reader, writer, ur, uw, lambda d: flow.add(up=len(d)), lambda d: flow.add(down=len(d)),
+                         TUNNEL_READ)
 
     async def _tunnel(self, reader, writer, ur, uw, flow):
         sniffer = E.HelloSniffer()
@@ -683,7 +708,7 @@ class Gateway:
             return
         timer = asyncio.get_running_loop().call_later(E.HELLO_TIMEOUT, settle)
         try:
-            await splice(reader, writer, ur, uw, up, down)
+            await splice(reader, writer, ur, uw, up, down, TUNNEL_READ)
         finally:
             timer.cancel()
             flow.close()
@@ -700,8 +725,52 @@ class Gateway:
             writer.close()
 
 
+class RelayThread:
+    """The broker relay on its own thread and event loop. Every app's hub
+    calls go through it, so the proxy's work (tunnel setups, refusals,
+    sealing) on the main loop can never queue a relay connection behind it:
+    the relay waits at most a GIL switch interval for the main thread, and
+    only the gateway's CPU quota is shared. Touches only the relay counters."""
+
+    def __init__(self, gateway, port, host="0.0.0.0"):
+        self.gateway, self.host, self.port = gateway, host, port
+        self.loop = None
+        self._stop = None
+        self._ready = threading.Event()
+        self._error = None
+        self.thread = threading.Thread(target=self._run, name="relay", daemon=True)
+
+    def start(self, timeout=10):
+        self.thread.start()
+        if not self._ready.wait(timeout):
+            raise RuntimeError("the relay did not start")
+        if self._error:
+            raise self._error
+
+    def _run(self):
+        try:
+            asyncio.run(self._main())
+        except BaseException as exc:  # noqa: BLE001 - reported to start()
+            self._error = exc
+            self._ready.set()
+
+    async def _main(self):
+        self.loop = asyncio.get_running_loop()
+        self._stop = asyncio.Event()
+        server = await asyncio.start_server(self.gateway.relay, self.host, self.port)
+        self._ready.set()
+        await self._stop.wait()
+        await _close(server)
+
+    def stop(self, timeout=CLOSE_GRACE + 2):
+        if self.loop and self.thread.is_alive():
+            self.loop.call_soon_threadsafe(self._stop.set)
+        self.thread.join(timeout)
+
+
 async def serve(relay_port, proxy_port, gateway, control_port=3129):
-    relay = await asyncio.start_server(gateway.relay, "0.0.0.0", relay_port)
+    relay = RelayThread(gateway, relay_port)
+    await asyncio.to_thread(relay.start)
     proxy = ProxyListener(gateway, "0.0.0.0", proxy_port)
     control = await asyncio.start_server(gateway.control, "0.0.0.0", control_port, limit=MAX_HEAD)
     log.info("gateway %s: relay :%s -> %s:%s, proxy :%s (ports %s), control :%s (%s), report %s",
@@ -717,7 +786,7 @@ async def serve(relay_port, proxy_port, gateway, control_port=3129):
     reporting = asyncio.create_task(gateway.reporter.run()) if gateway.reporter else None
     await stop.wait()
     log.info("gateway: stopping")
-    await _close(relay, proxy, control)
+    await asyncio.gather(_close(proxy, control), asyncio.to_thread(relay.stop))
     if reporting:
         reporting.cancel()
         try:

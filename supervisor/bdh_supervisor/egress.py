@@ -341,7 +341,12 @@ class Recorder:
     The table never holds more than ``max_keys`` keys. Past ``max_keys -
     reserve`` a new key goes to that app/hour's ``(other)`` key; when even
     that can't be added, its counts go to ``spill`` (totals only, no names).
-    Either way ``overflow`` counts it. While ``paused`` nothing is kept."""
+    Either way ``overflow`` counts it. While ``paused`` nothing is kept.
+
+    A row a seal has taken (``pop``) keeps its slot reserved (``held``)
+    until the seal commits it to a chunk (``commit``) or gives it back
+    (``restore(..., reserved=True)``), so traffic recorded meanwhile can't
+    take the slot and push the row into spill."""
 
     def __init__(self, clock=time.time, max_keys=MAX_KEYS):
         self.clock = clock
@@ -351,6 +356,10 @@ class Recorder:
         self.overflow = 0
         self.spill = _new_row(0)
         self.paused = False
+        self.held = 0  # slots reserved for rows a seal has taken
+
+    def used(self):
+        return len(self.table) + self.held
 
     def _row(self, ident, kind, host, sni, port, outcome, mism=False, ech=False):
         now = self.clock()
@@ -360,12 +369,12 @@ class Recorder:
         key = (hour, *ident, kind, host, sni, port, outcome)
         row = self.table.get(key)
         if row is None:
-            if len(self.table) >= self.max_keys - self.reserve:
+            if self.used() >= self.max_keys - self.reserve:
                 self.overflow += 1
                 key = (hour, *ident, kind, N.OTHER, N.OTHER, 0, outcome)
                 row = self.table.get(key)
             if row is None:
-                if len(self.table) >= self.max_keys:
+                if self.used() >= self.max_keys:
                     return self.spill
                 row = self.table[key] = _new_row(now)
         row["last"] = max(row["last"], int(now))
@@ -395,9 +404,17 @@ class Recorder:
         return overflow, {"conns": spill["conns"], "up": spill["up"], "down": spill["down"]}
 
     def pop(self, key):
-        """One row out of the table (None if it is gone)."""
+        """One row out of the table (None if it is gone); its slot stays
+        reserved until ``commit`` or ``restore(..., reserved=True)``."""
         r = self.table.pop(key, None)
-        return None if r is None else self._out(key, r)
+        if r is None:
+            return None
+        self.held += 1
+        return self._out(key, r)
+
+    def commit(self, n):
+        """``n`` popped rows are in a chunk: their slots are free."""
+        self.held -= n
 
     def take(self):
         """(rows, overflow, spill) and an empty table."""
@@ -405,15 +422,17 @@ class Recorder:
         overflow, spill = self.take_totals()
         return [self._out(k, r) for k, r in rows.items()], overflow, spill
 
-    def restore(self, rows, overflow=0, spill=None):
+    def restore(self, rows, overflow=0, spill=None, reserved=False):
         """Put rows that were taken but not sealed back (merging with anything
         recorded since), so nothing is lost when the outbox has no room."""
         for r in rows:
+            if reserved:
+                self.held -= 1  # its own slot: always room below
             key = (r["hour"], r["app"], r["install"], r["version"], r["digest"], r["kind"], r["host"], r["sni"],
                    r["port"], r["outcome"])
             row = self.table.get(key)
             if row is None:
-                if len(self.table) >= self.max_keys:
+                if self.used() >= self.max_keys:
                     row = self.spill
                 else:
                     row = self.table[key] = _new_row(r["first"])
@@ -648,6 +667,7 @@ class Reporter:
                 if len(body) > room:
                     break
                 del held[:n]
+                rec.commit(n)
                 self.seq += 1
                 if first:
                     self.lost = []
@@ -663,7 +683,8 @@ class Reporter:
         finally:
             self._made = made
             if held or not made:
-                rec.restore([r for _, r in held], 0 if made else overflow, None if made else spill)
+                rec.restore([r for _, r in held], 0 if made else overflow, None if made else spill,
+                            reserved=True)
             if made:
                 self.last_seal = now
                 self.wake.set()

@@ -1339,7 +1339,7 @@ async def connect(host):
             continue
         code = line[9:12].decode("latin-1") or "none"
         if code == "503":
-            # Honour Retry-After (the gateway's rate limits send it; a full pool doesn't).
+            # Honour Retry-After (every refusal at accept sends it: rate limits and a full pool).
             try:
                 rest = await asyncio.wait_for(r.readuntil(b"\\r\\n\\r\\n"), 5)
             except Exception:
@@ -1534,8 +1534,8 @@ async def test_gateway_resource_gate(env):
         refused = sum(1 for p in _Recorder.posts[start:] if not p["ok"])
         _Recorder.outage = False
         seen = fill + hold
-        # Every answer, and every rate-limit refusal (503 + Retry-After), is one count;
-        # a full pool's 503 is a gateway stat, not a row.
+        # Every answer, and every refusal at accept (503 + Retry-After: a rate
+        # limit or the full pool), is one count on a row.
         answered = sum(n for k, n in seen.items() if k.startswith(("hold_", "name_"))) + seen["busy_rate"]
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline and ours()[0] < answered:
@@ -1559,11 +1559,255 @@ async def test_gateway_resource_gate(env):
         assert relay["errs"] == 0 and len(relay["lat"]) >= 40, relay
         assert _p99(relay["lat"]) < 250, relay
         assert not [k for k in seen if k.startswith("error_")], seen
+        assert seen["busy_pool"] == 0, "a refusal at accept came without Retry-After"
         assert got == answered, (got, answered)
         # Refusals land on each app's throttled row (or in spill past the key cap).
         assert 0 < slowed <= seen["busy_rate"], (slowed, seen)
     finally:
         _Recorder.outage, _Recorder.retry_after = False, 2
+        driver.stop(APP)
+        for app_id, _slot in apps:
+            driver._remove_network(app_id)
+
+
+# §4.7, the pool and slow peers. Three phases against the real gateway, each
+# with the broker relay timed once a second from an untouched client and the
+# gateway's memory.current sampled throughout:
+#   pool:    three apps hold up to 200 silent tunnels each (600 against the
+#            448 pool; each app's share is 224), and a fourth app knocks.
+#   hello:   200 tunnels each dribble a real ClientHello one byte every 0.25 s
+#            (the SNI wait gives up at HELLO_TIMEOUT; its buffer is capped).
+#   stalled: 200 tunnels each ask for a 1 MB download, read one byte and then
+#            stop reading, so the gateway must stop reading upstream.
+POOL_APPS = 3
+POOL_HOLDERS = 200
+PHASE_SECONDS = 30
+POOL_COMMON = """
+import asyncio, collections, json, socket, ssl, time
+GW = {gw!r}
+seen = collections.Counter()
+def hello_bytes(name):
+    inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    obj = ssl.create_default_context().wrap_bio(inc, out, server_hostname=name)
+    try:
+        obj.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    return out.read()
+async def connect(host, until, rcvbuf=None):
+    while time.monotonic() < until:
+        try:
+            sock = socket.socket()
+            if rcvbuf:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+            sock.setblocking(False)
+            await asyncio.wait_for(asyncio.get_running_loop().sock_connect(sock, (GW, 3128)), 10)
+            r, w = await asyncio.open_connection(sock=sock)
+            w.write(("CONNECT %s:443 HTTP/1.1\\r\\nHost: %s:443\\r\\n\\r\\n" % (host, host)).encode())
+            await w.drain()
+            head = await asyncio.wait_for(r.readuntil(b"\\r\\n\\r\\n"), 30)
+        except Exception as e:
+            seen["error_" + type(e).__name__] += 1
+            await asyncio.sleep(0.1)
+            continue
+        code = head[9:12].decode("latin-1")
+        if code == "503":
+            throttled = b"Retry-After:" in head
+            seen["busy_rate" if throttled else "busy_pool"] += 1
+            w.close()
+            await asyncio.sleep(1 if throttled else 0.05)
+            continue
+        seen["code_" + code] += 1
+        return r, w, code
+    return None, None, None
+"""
+POOL_HOLD = POOL_COMMON + """
+async def holder(until):
+    while time.monotonic() < until:
+        r, w, code = await connect("one.one.one.one", until)
+        if code != "200":
+            continue
+        try:
+            await asyncio.wait_for(r.read(1), max(0.1, until - time.monotonic()))
+        except Exception:
+            pass
+        w.close()
+async def main():
+    until = time.monotonic() + {seconds}
+    await asyncio.gather(*(holder(until) for _ in range({holders})))
+    print(json.dumps(seen))
+asyncio.run(main())
+"""
+POOL_KNOCK = POOL_COMMON + """
+async def main():
+    await asyncio.sleep({delay})
+    for _ in range(20):
+        try:
+            r, w = await asyncio.wait_for(asyncio.open_connection(GW, 3128), 10)
+            w.write(b"CONNECT one.one.one.one:443 HTTP/1.1\\r\\nHost: one.one.one.one:443\\r\\n\\r\\n")
+            head = await asyncio.wait_for(r.readuntil(b"\\r\\n\\r\\n"), 30)
+            code = head[9:12].decode("latin-1")
+            seen["knock_" + code + ("_retry_after" if b"Retry-After: 1" in head else "")] += 1
+            w.close()
+        except Exception as e:
+            seen["error_" + type(e).__name__] += 1
+        await asyncio.sleep(0.5)
+    print(json.dumps(seen))
+asyncio.run(main())
+"""
+SLOW_HELLO = POOL_COMMON + """
+async def dribbler(until, hello):
+    while time.monotonic() < until:
+        r, w, code = await connect("one.one.one.one", until)
+        if code != "200":
+            continue
+        try:
+            for b in hello:
+                if time.monotonic() >= until:
+                    break
+                w.write(bytes([b]))
+                await w.drain()
+                seen["dribbled"] += 1
+                await asyncio.sleep(0.25)
+        except Exception:
+            seen["closed_by_remote"] += 1
+        w.close()
+async def main():
+    hello = hello_bytes("one.one.one.one")
+    seen["hello_len"] = len(hello)
+    until = time.monotonic() + {seconds}
+    await asyncio.gather(*(dribbler(until, hello) for _ in range({holders})))
+    print(json.dumps(seen))
+asyncio.run(main())
+"""
+STALLED = POOL_COMMON + """
+TLS = ssl.create_default_context()  # one CA store for all of them (96 MB client)
+async def stall(until):
+    r, w, code = await connect("speed.cloudflare.com", until, rcvbuf=16384)
+    if code != "200":
+        return
+    try:
+        await w.start_tls(TLS, server_hostname="speed.cloudflare.com")
+        w.write(b"GET /__down?bytes={size} HTTP/1.1\\r\\nHost: speed.cloudflare.com\\r\\nConnection: close\\r\\n\\r\\n")
+        await w.drain()
+        await asyncio.wait_for(r.read(1), 20)
+        seen["stalled"] += 1
+        await asyncio.sleep(max(0, until - time.monotonic()))  # never read again
+    except Exception as e:
+        seen["tls_" + type(e).__name__] += 1
+    w.close()
+async def main():
+    until = time.monotonic() + {seconds}
+    await asyncio.gather(*(stall(until) for _ in range({holders})))
+    print(json.dumps(seen))
+asyncio.run(main())
+"""
+GATEWAY_MEMORY_NOW = ("s = dict(l.split() for l in open('/sys/fs/cgroup/memory.stat')); "
+                      "print(open('/sys/fs/cgroup/memory.current').read().strip(), s['anon'], s['sock'])")
+
+
+def _sample_gateway(driver, gw, out, done):
+    while not done.is_set():
+        try:
+            cur, anon, sock = (int(v) for v in gw.exec_run(["python", "-c", GATEWAY_MEMORY_NOW]).output.split())
+            out["mem"].append(cur)
+            out["anon"] = max(out.get("anon", 0), anon)
+            out["sock"] = max(out.get("sock", 0), sock)
+        except (ValueError, OSError):
+            pass
+        status, stats = driver._control("GET", "/stats")
+        if status == 200:
+            out["active"] = max(out["active"], stats.get("active", 0))
+            out["rejected"] = max(out["rejected"], stats.get("rejected", 0))
+        done.wait(0.5)
+
+
+async def test_gateway_pool_and_slow_peers(env):
+    """§4.7: a full pool (448 held) refuses at accept with 503 + Retry-After
+    and a throttled count on the knocking app's row; slow ClientHellos and
+    stalled readers hold memory bounded and the relay's p99 under 250 ms."""
+    cfg, driver, client, T = env["cfg"], env["driver"], env["client"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    from bdh_supervisor import gateway as G
+
+    apps = [(f"zzpool{i}", SLOT + 20 + i) for i in range(POOL_APPS + 1)]
+    start = len(_Recorder.posts)
+    phases = {}
+    try:
+        await _outbound(env)
+        nets = [(app_id, *await asyncio.to_thread(_load_network, env, app_id, slot)) for app_id, slot in apps]
+        assert await asyncio.to_thread(driver.push_slots)
+        gw = client.containers.get(T.GATEWAY_NAME)
+        started_at = gw.attrs["State"]["StartedAt"]
+        url = f"http://{T.gateway_ip(cfg, SLOT, 'outbound')}:8099/_broker/ping"
+        holders, knocker = nets[:POOL_APPS], nets[POOL_APPS]
+
+        async def phase(name, jobs):
+            sample, done = {"mem": [], "active": 0, "rejected": 0}, threading.Event()
+            watcher = threading.Thread(target=_sample_gateway, args=(driver, gw, sample, done), daemon=True)
+            watcher.start()
+            relay = {"lat": [], "errs": 0}
+            cpu0 = _cpu(gw)
+            outs = await asyncio.gather(asyncio.to_thread(_relay_pings, url, PHASE_SECONDS, relay),
+                                        *(asyncio.to_thread(_run_on, env, net, script) for net, script in jobs))
+            cpu = {k: v - cpu0[k] for k, v in _cpu(gw).items()}
+            done.set()
+            watcher.join(5)
+            seen = collections.Counter()
+            for _code, out in outs[1:]:
+                seen.update(json.loads(out.splitlines()[-1]))
+            phases[name] = {"seen": seen, "relay": relay, "cpu": cpu, **sample}
+            print(f"\n{name}: seen {dict(seen)}; gateway memory.current max {max(sample['mem']) / 2**20:.1f} MiB "
+                  f"(n={len(sample['mem'])}, anon max {sample.get('anon', 0) / 2**20:.1f}, "
+                  f"sock max {sample.get('sock', 0) / 2**20:.1f}); active max {sample['active']}; "
+                  f"rejected {sample['rejected']}; "
+                  f"gateway cpu {cpu}; relay {_summary(relay['lat'])} errs {relay['errs']}")
+            await asyncio.sleep(3)  # tunnels close before the next phase
+            return phases[name]
+
+        pool = await phase("pool", [
+            *((net, POOL_HOLD.format(gw=ip, seconds=PHASE_SECONDS, holders=POOL_HOLDERS)) for _a, net, ip in holders),
+            (knocker[1], POOL_KNOCK.format(gw=knocker[2], delay=8))])
+        hello = await phase("hello", [
+            (net, SLOW_HELLO.format(gw=ip, seconds=PHASE_SECONDS, holders=100)) for _a, net, ip in holders[:2]])
+        stalled = await phase("stalled", [
+            (net, STALLED.format(gw=ip, seconds=PHASE_SECONDS, holders=G.APP_MAX_PROXY, size=1_000_000))
+            for _a, net, ip in holders[:2]])
+        gw.reload()
+        peak = int(gw.exec_run(["python", "-c", GATEWAY_MEMORY]).output.decode().strip())
+        print(f"\ngateway memory.peak over all phases {peak / 2**20:.1f} MiB; restarts {gw.attrs['RestartCount']}, "
+              f"OOM-killed {gw.attrs['State']['OOMKilled']}")
+        # One gateway the whole time: a restart (OOM) would reset the cgroup and lose the rows.
+        assert gw.attrs["State"]["StartedAt"] == started_at and gw.attrs["RestartCount"] == 0, gw.attrs["State"]
+        assert peak < 48 * 2**20, peak
+        await asyncio.sleep(SEAL_WAIT)
+        posts = [p for p in _Recorder.posts[start:] if p["ok"]]
+        rows = [r for p in posts for r in p["body"].get("rows", [])]
+        knock_slowed = sum(r["conns"] for r in rows if r["app"] == knocker[0] and r["outcome"] == "throttled")
+        unknown_sni = sum(r["conns"] for r in rows if r["host"] == "one.one.one.one" and r["sni"] == "?")
+        stalled_down = [r["down"] for r in rows if r["host"] == "speed.cloudflare.com"]
+        print(f"\nknocking app's throttled count {knock_slowed}; slow-hello tunnels with sni '?' {unknown_sni}; "
+              f"stalled rows down bytes total {sum(stalled_down)} over {sum(1 for _ in stalled_down)} rows")
+
+        # The pool: exactly full, never over; refusals carry Retry-After and are counted.
+        assert pool["active"] == G.MAX_PROXY, pool["active"]
+        assert pool["seen"]["busy_pool"] == 0, "a refusal at accept came without Retry-After"
+        knocked = {k: n for k, n in pool["seen"].items() if k.startswith("knock_")}
+        assert knocked.get("knock_503_retry_after", 0) > 0, knocked
+        assert not [k for k in knocked if k.startswith("knock_503") and not k.endswith("retry_after")], knocked
+        assert knock_slowed >= knocked["knock_503_retry_after"], (knock_slowed, knocked)
+        # Slow ClientHellos: the SNI wait gives up; the tunnels were counted.
+        assert hello["seen"]["dribbled"] > 0 and unknown_sni > 0
+        # Stalled readers: backpressure, so far less than was asked for crossed the gateway.
+        assert stalled["seen"]["stalled"] >= 50, stalled["seen"]
+        assert sum(stalled_down) < 0.5 * stalled["seen"]["stalled"] * 1_000_000, sum(stalled_down)
+        for name, ph in phases.items():
+            assert max(ph["mem"]) < 48 * 2**20, (name, max(ph["mem"]))
+            assert ph["relay"]["errs"] == 0 and len(ph["relay"]["lat"]) >= PHASE_SECONDS - 3, (name, ph["relay"])
+            assert _p99(ph["relay"]["lat"]) < 250, (name, ph["relay"])
+            assert not [k for k in ph["seen"] if k.startswith("error_")], (name, ph["seen"])
+    finally:
         driver.stop(APP)
         for app_id, _slot in apps:
             driver._remove_network(app_id)

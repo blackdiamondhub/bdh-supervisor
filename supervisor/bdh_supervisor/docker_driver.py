@@ -798,7 +798,7 @@ class DockerDriver(RuntimeDriver):
         tags = ["ctl", "gw"] + [s[0] + x for s in subjects for x in ("", "e", "u", "t")]
         nets = T.dnsprobe_networks(cfg)
         helpers = []
-        sniffed, asked, control, results = None, [], {}, {}
+        sniffed, asked, control, results, gw_result = None, [], {}, {}, {}
         started = time.monotonic()
         in_use = {"internal", "hardened"} if leaky else self._dns_layers_in_use()
         try:
@@ -812,8 +812,8 @@ class DockerDriver(RuntimeDriver):
             sniffing = self._wait_log(sniffer, '"ready"', 10)
             self._wait_log(resolver, '"serving"', 10)
             control = self._run_json(T.dnsprobe_control(cfg, image, nonce), 20)
-            self._exec_json(T.GATEWAY_NAME, ["python", "-m", "bdh_supervisor.dnsprobe", "ask",
-                                                       "--nonce", nonce, "--tag", "gw", "--no-embedded"])
+            gw_result = self._exec_json(T.GATEWAY_NAME, ["python", "-m", "bdh_supervisor.dnsprobe", "ask",
+                                                         "--nonce", nonce, "--tag", "gw", "--no-embedded"])
             for tag, network, isolated, dns, net in subjects:
                 spec = T.dnsprobe_subject(cfg, image, nonce, tag, network, isolated, dns, net)
                 results[tag] = self._run_json(spec, 30)
@@ -840,14 +840,22 @@ class DockerDriver(RuntimeDriver):
                     self.client.networks.get(spec["name"]).remove()
                 except (NotFound, APIError):
                     pass
-        gateway_seen = bool((sniffed or {}).get("gw"))
+        # The upstream control passes only if the gateway's lookup was seen on
+        # the wire AND the helper that made it finished cleanly with its result:
+        # a packet followed by a crash or a nonzero exit proves nothing.
+        gateway_seen = bool((sniffed or {}).get("gw")) and isinstance(gw_result.get("system"), dict)
         groups = {"internal": [s[0] for s in subjects if not s[2]], "hardened": [s[0] for s in subjects if s[2]]}
         _overall, _why, layers = dnsprobe.layered(groups, results, sniffed, asked, control, gateway_seen, nonce)
         # The verdict that drives the hub's note and notice is the one for the
         # layers apps actually run with (§2.3); every layer is still reported,
         # as a diagnostic only.
-        effective = sorted(set(in_use) & set(layers)) or sorted(layers)
-        state, why = dnsprobe.effective(layers, effective)
+        if in_use is None:
+            # Couldn't tell which layers the running apps use: never "ok".
+            effective, (state, why) = [], ("unknown", {"discovery": "failed"})
+        else:
+            # No isolated app running: every layer counts.
+            effective = sorted(set(in_use) & set(layers)) or sorted(layers)
+            state, why = dnsprobe.effective(layers, effective)
         return {"state": state, "detail": why, "effective": effective,
                 "layers": {k: {"state": v["state"], "subjects": v["subjects"]} for k, v in layers.items()},
                 "subjects": {t: sorted({r.get("result", "?") for r in a.values() if isinstance(r, dict)})
@@ -858,12 +866,15 @@ class DockerDriver(RuntimeDriver):
     def _dns_layers_in_use(self):
         """Which DNS layer each running isolated app container has: "hardened"
         (dns=127.0.0.1) or "internal" (the app network alone). ``lan`` apps
-        (host network) use the host's resolver and are not part of the check."""
+        (host network) use the host's resolver and are not part of the check.
+        An empty set means no isolated app is running; None means Docker
+        couldn't be asked (the verdict is then ``unknown``)."""
         used = set()
         try:
             found = self.client.containers.list(filters={"label": [f"{T.MANAGED}=1", "bdh.app"]})
-        except (APIError, DockerException, OSError):
-            return used
+        except (APIError, DockerException, OSError) as exc:
+            log.info("dns check: listing app containers failed: %s", type(exc).__name__)
+            return None
         for c in found:
             host = (c.attrs.get("HostConfig") or {})
             if host.get("NetworkMode") == "host":

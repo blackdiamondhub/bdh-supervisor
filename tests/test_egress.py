@@ -676,6 +676,43 @@ def test_a_seal_cancelled_midway_loses_nothing():
     assert [c.seq for c in rep.outbox] == list(range(1, len(rep.outbox) + 1))
 
 
+def test_rows_a_seal_holds_keep_their_slots_while_traffic_refills_the_table():
+    """At capacity, a seal takes rows out of the table, the loop runs and new
+    traffic arrives. The taken rows' slots stay reserved: the new traffic goes
+    to (other) (counted in overflow), and every taken row comes back by name
+    when the seal is cancelled. Nothing goes to spill."""
+    clock, hub = Clock(), Hub()
+    rec = E.Recorder(clock, max_keys=2 * E.SEAL_SLICE)
+    rep = E.Reporter(rec, hub, rev="r1", clock=clock, boot="b" * 32, max_chunk=1 << 20)
+    named = rec.max_keys - rec.reserve
+    _fill(rec, named)
+    assert len(rec.table) == named and rec.overflow == 0
+    before = {(r, v["conns"], v["up"]) for r, v in rec.table.items()}
+
+    async def go():
+        task = asyncio.create_task(rep.seal_async())
+        await asyncio.sleep(0)  # the seal has taken SEAL_SLICE rows and yielded
+        assert len(rec.table) == named - E.SEAL_SLICE
+        _fill(rec, E.SEAL_SLICE, prefix="late")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    run(go())
+    assert not rep.outbox
+    assert rec.spill["conns"] == 0 and rec.spill["up"] == 0, "a held row was pushed into spill"
+    assert before <= {(r, v["conns"], v["up"]) for r, v in rec.table.items()}, "a held row lost its name"
+    late = [v for k, v in rec.table.items() if k[6] == N.OTHER]
+    assert len(late) == 1 and late[0]["conns"] == E.SEAL_SLICE and rec.overflow >= E.SEAL_SLICE
+    assert len(rec.table) <= rec.max_keys and rec.held == 0
+
+
+def test_committed_rows_free_their_slots():
+    clock, hub = Clock(), Hub()
+    rec, rep = _reporter(hub, clock)
+    _fill(rec, 3 * E.SEAL_SLICE)
+    assert rep.seal() >= 1 and rec.held == 0 and rec.used() == 0
+
+
 def test_a_full_outbox_costs_one_row_not_the_table():
     """With almost no room the seal takes one row and puts it back; the rest
     of the table is never touched (a full outbox during an outage used to
