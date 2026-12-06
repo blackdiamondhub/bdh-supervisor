@@ -236,7 +236,8 @@ MUTATING_DRIVER_CALLS = frozenset({"pull", "snapshot", "restore", "gc", "start",
 # Driver calls that change shared state (firewall, networks, gateway, companion
 # images). No per-app lock, but they go through ``_docker`` too so shutdown
 # waits for them. tests/test_locks.py enforces both lists.
-SHARED_DRIVER_CALLS = frozenset({"prepare", "refresh_companions", "gateway_tick", "rotate_gateway_token"})
+SHARED_DRIVER_CALLS = frozenset({"prepare", "refresh_companions", "gateway_tick", "rotate_gateway_token",
+                                 "retry_gateway"})
 
 
 class Manager:
@@ -2029,6 +2030,12 @@ class Manager:
 
     async def rotate_gateway_token(self):
         return await self._docker("rotate_gateway_token")
+
+    async def retry_gateway(self):
+        health = await self._docker("retry_gateway")
+        if health:
+            self.prepare_info = {**self.prepare_info, "gateway": health}
+        return health
 
     async def tick(self, now):
         """One reconcile pass; ``now`` is a monotonic timestamp."""

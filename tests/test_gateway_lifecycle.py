@@ -260,9 +260,9 @@ def test_a_failed_pull_keeps_the_running_gateway_and_backs_off(cfg):
         assert new.gateway_health()["state"] == "stale"
         assert dk2.gateway()["Id"] == old
         assert "create" not in dk2.kinds() and "remove" not in dk2.kinds()
+        clock.t += delays[-1]     # the next attempt is the one at the deadline
     assert delays == [*GATEWAY_BACKOFF, GATEWAY_BACKOFF[-1]]
     dk2.unpullable.clear()
-    clock.t += GATEWAY_BACKOFF[-1]
     assert new.gateway_tick()["state"] == "ok"
 
 
@@ -481,6 +481,11 @@ def test_a_rotation_that_falls_back_to_the_previous_image_is_not_committed(cfg):
         d.rotate_gateway_token()
     assert _cred(d.cfg) == {"token": old, "epoch": 0}
     assert not _state(d.cfg, "gateway.token.next").exists()
+    # The running gateway, not just the file: it is back on the committed token.
+    gw = dk.gateway()
+    assert gw["Config"]["Env"][T.GATEWAY_TOKEN_ENV] == old
+    assert gw["Config"]["Labels"][T.TOKEN_VERIFIER_LABEL] == T.token_verifier(old)
+    assert d._gateway_holds(old) is True
 
 
 def test_an_interrupted_rotation_is_finished_only_on_proof(cfg):
