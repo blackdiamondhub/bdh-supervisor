@@ -11,6 +11,7 @@ It changes the host firewall (and removes its rules again), so run it on a
 throwaway host or CI runner.
 """
 import asyncio
+import collections
 import json
 import os
 import re
@@ -1086,21 +1087,21 @@ def _delivered(host, since=0):
     return rows
 
 
-async def _outbound(env, network="outbound"):
+async def _outbound(env, network="outbound", app_id=APP, slot=SLOT):
     from bdh_supervisor.models import AppPlan
 
     driver, client, T = env["driver"], env["client"], env["T"]
-    plan = AppPlan(app_id=APP, version=env["images"]["version"], image=env["images"]["hello"][0], slot=SLOT,
+    plan = AppPlan(app_id=app_id, version=env["images"]["version"], image=env["images"]["hello"][0], slot=slot,
                    network=network, memory_mb=96, token=TOKEN)
     await asyncio.to_thread(driver.start, plan)
     for _ in range(120):
         if driver.health(plan):
-            return client.containers.get(T.container_name(APP))
+            return client.containers.get(T.container_name(app_id))
         time.sleep(0.5)
     # One attempt, no retry. A SQLite "disk I/O error" here has meant the
     # Docker host ran out of disk (SQLITE_IOERR_SHMSIZE in WAL recovery):
     # check `df` before anything else.
-    raise AssertionError(driver.logs(APP, 100))
+    raise AssertionError(driver.logs(app_id, 100))
 
 
 async def test_connection_reports_survive_a_broker_outage(env):
@@ -1310,13 +1311,18 @@ async def test_gateway_memory_under_load(env):
         driver.stop(APP)
 
 
-# The §4.7 resource gate. One app saturates the proxy pool (400 tunnels held
-# open plus 100 workers churning 4,200 distinct names that never resolve, every
-# 503 retried) while the hub is down, so the live table hits its 4,096-key cap
-# and the sealed chunks wait in the outbox. A second process in the same app
-# times the broker relay once a second throughout.
+# The §4.7 resource gate. Several outbound apps (one app alone is held to its
+# per-app share) first fill the table past its 4,096-key cap with names that
+# never resolve, then hold the proxy pool oversubscribed with tunnels that the
+# remote closes and the client reopens, every 503 retried, while the hub is
+# down so the sealed chunks wait in the outbox. The broker relay is timed once
+# a second from an untouched client and from inside an app on its own network.
 SEAL_WAIT = 65  # one SEAL_INTERVAL and a little
-LOAD_GATE = """
+GATE_APPS = 5
+GATE_KEYS = 9000  # either side of any seal boundary holds > 4,096 of them
+HOLDERS = 150  # per app; 750 against a 448-connection pool
+HOLD_PAUSE = float(os.environ.get("BDH_GATE_HOLD_PAUSE", "0.2"))  # a holder's pause before it reconnects
+LOAD_COMMON = """
 import asyncio, collections, json, time
 GW = {gw!r}
 seen = collections.Counter()
@@ -1333,11 +1339,33 @@ async def connect(host):
             continue
         code = line[9:12].decode("latin-1") or "none"
         if code == "503":
-            seen["busy"] += 1
+            # Honour Retry-After (the gateway's rate limits send it; a full pool doesn't).
+            try:
+                rest = await asyncio.wait_for(r.readuntil(b"\\r\\n\\r\\n"), 5)
+            except Exception:
+                rest = b""
+            throttled = b"Retry-After:" in rest
+            seen["busy_rate" if throttled else "busy_pool"] += 1
             w.close()
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(1 if throttled else 0.05)
             continue
         return r, w, code
+"""
+LOAD_FILL = LOAD_COMMON + """
+async def churn(names):
+    while names:
+        r, w, code = await connect(names.pop())
+        seen["name_" + code] += 1
+        w.close()
+async def main():
+    names = ["k%d.{tag}.m4gate.invalid" % i for i in range({keys})]
+    t = time.monotonic()
+    await asyncio.gather(*(churn(names) for _ in range(100)))
+    seen["fill_seconds"] = round(time.monotonic() - t, 1)
+    print(json.dumps(seen))
+asyncio.run(main())
+"""
+LOAD_HOLD = LOAD_COMMON + """
 async def holder(until):
     while time.monotonic() < until:
         r, w, code = await connect("one.one.one.one")
@@ -1348,22 +1376,13 @@ async def holder(until):
             except Exception:
                 pass
         w.close()
-async def churn(names):
-    while names:
-        r, w, code = await connect(names.pop())
-        seen["name_" + code] += 1
-        w.close()
+        await asyncio.sleep({pause})
 async def main():
     until = time.monotonic() + {seconds}
-    holders = [asyncio.create_task(holder(until)) for _ in range(400)]
-    await asyncio.sleep(3)
-    names = ["k%d.m4gate.invalid" % i for i in range({keys})]
-    await asyncio.gather(*(churn(names) for _ in range(100)))
-    await asyncio.gather(*holders)
+    await asyncio.gather(*(holder(until) for _ in range({holders})))
     print(json.dumps(seen))
 asyncio.run(main())
 """
-
 RELAY_PINGER = """
 import json, time, urllib.request
 lat, errs = [], 0
@@ -1385,20 +1404,76 @@ def _p99(values):
     return ordered[min(len(ordered) - 1, int(len(ordered) * 0.99))]
 
 
+CPU_STAT = "print(dict(l.split() for l in open('/sys/fs/cgroup/cpu.stat')))"
+
+
+def _cpu(container):
+    stat = json.loads(container.exec_run(["python", "-c", CPU_STAT]).output.decode().replace("'", '"'))
+    return {k: int(stat.get(k, 0)) for k in ("usage_usec", "nr_periods", "nr_throttled", "throttled_usec")}
+
+
+def _relay_pings(url, seconds, out):
+    """The broker relay, timed once a second from outside any app (an untouched client)."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        t = time.monotonic()
+        try:
+            urllib.request.urlopen(url, timeout=5).read()
+            out["lat"].append(round((time.monotonic() - t) * 1000, 2))
+        except Exception:  # noqa: BLE001
+            out["errs"] += 1
+        time.sleep(max(0, 1 - (time.monotonic() - t)))
+
+
+def _summary(lat):
+    return f"n={len(lat)} p50 {sorted(lat)[len(lat) // 2]} ms p99 {_p99(lat)} ms max {max(lat)} ms"
+
+
+def _load_network(env, app_id, slot):
+    """An outbound app network for ``app_id`` set up exactly as ``start`` does
+    (its own gateway address, attributed in the slot map), without the app:
+    the test image only answers to one app id, and the per-app limits are
+    keyed on the gateway address, so each load needs its own network."""
+    from bdh_supervisor import docker_driver as D
+    from bdh_supervisor.models import AppPlan
+
+    cfg, driver = env["cfg"], env["driver"]
+    image = env["images"]["hello"][0]
+    plan = AppPlan(app_id=app_id, version=env["images"]["version"], image=image, slot=slot,
+                   network="outbound", memory_mb=96, token=TOKEN)
+    gw_ip = env["T"].gateway_ip(cfg, slot, "outbound")
+    net = driver._ensure_network(env["T"].network_spec(cfg, plan),
+                                 {D.GATEWAY_IP_LABEL: gw_ip, D.REVISION_LABEL: D.revision(image)})
+    driver._connect_gateway(net, gw_ip, D.gateway_mac(net.id))
+    driver._slot_cache[gw_ip] = driver._slot_entry(app_id, net.id, plan.version, image)
+    return net, gw_ip
+
+
+def _run_on(env, net, script):
+    """Run ``script`` in a throwaway app-image container on ``net``, as the app user."""
+    client = env["client"]
+    c = client.containers.create(env["images"]["hello"][0], ["python", "-c", script], entrypoint=[],
+                                 user="10001:10001", network=net.name, read_only=True, mem_limit="96m")
+    try:
+        c.start()
+        code = c.wait(timeout=600).get("StatusCode")
+        return code, c.logs().decode("utf-8", "replace").strip()
+    finally:
+        c.remove(force=True)
+
+
 async def test_gateway_resource_gate(env):
     """§4.7: at the 4,096-key outage load the gateway stays under 48 MB, the
-    broker relay's p99 stays under 250 ms with the proxy saturated, and every
-    answered connection is reported exactly once after the outage."""
-    from bdh_supervisor import egress as E
-
+    broker relay's p99 stays under 250 ms with the proxy pool oversubscribed,
+    and every answered connection is reported exactly once after the outage."""
     cfg, driver, client, T = env["cfg"], env["driver"], env["client"], env["T"]
     if not cfg.gateway_image:
         pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
-    app = await _outbound(env)
-    gw_ip = T.gateway_ip(cfg, SLOT, "outbound")
-
-    def ping(seconds):
-        return RELAY_PINGER.format(url=f"http://{gw_ip}:8099/_broker/ping", seconds=seconds)
+    apps = [(f"zzgate{i}", SLOT + 1 + i) for i in range(GATE_APPS)]
+    started = []
+    peaks = {"keys": 0, "pending_bytes": 0, "active": 0, "rejected": 0, "relay_rejected": 0, "throttled": 0,
+             "throttled_total": 0}
+    start = len(_Recorder.posts)
 
     def ours():
         posts = [p for p in _Recorder.posts[start:] if p["ok"]]
@@ -1406,11 +1481,21 @@ async def test_gateway_resource_gate(env):
                 if r["host"] in ("one.one.one.one", "(other)") or r["host"].endswith(".m4gate.invalid")]
         return sum(r["conns"] for r in rows) + sum((p["body"].get("spill") or {}).get("conns", 0) for p in posts)
 
-    peaks = {"keys": 0, "pending_bytes": 0, "active": 0, "rejected": 0, "relay_rejected": 0}
-    start = len(_Recorder.posts)
+    def merge(outs):
+        seen = collections.Counter()
+        for _, out in outs:
+            seen.update(json.loads(out.splitlines()[-1]))
+        return seen
+
     try:
+        app = await _outbound(env)
+        for app_id, slot in apps:
+            started.append((app_id, *await asyncio.to_thread(_load_network, env, app_id, slot)))
+        gw = client.containers.get(T.GATEWAY_NAME)
+        url = f"http://{T.gateway_ip(cfg, SLOT, 'outbound')}:8099/_broker/ping"
         assert await asyncio.to_thread(driver.push_slots)
-        base = json.loads(_exec_py(app, ping(10))[1])
+        base = {"lat": [], "errs": 0}
+        await asyncio.to_thread(_relay_pings, url, 10, base)
         await asyncio.sleep(SEAL_WAIT)  # earlier tests' rows go out before the outage
         _Recorder.outage, _Recorder.retry_after = True, 2
         start = len(_Recorder.posts)
@@ -1425,38 +1510,57 @@ async def test_gateway_resource_gate(env):
                 done.wait(1)
         watcher = threading.Thread(target=watch, daemon=True)
         watcher.start()
-        load = asyncio.to_thread(_exec_py, app, LOAD_GATE.format(gw=gw_ip, seconds=45, keys=4200))
-        pinged = asyncio.to_thread(_exec_py, app, ping(45))
-        (_, out), (_, pout) = await asyncio.gather(load, pinged)
-        seen, relay = json.loads(out), json.loads(pout)
+        per_app = GATE_KEYS // GATE_APPS
+        fill = merge(await asyncio.gather(*(
+            asyncio.to_thread(_run_on, env, net, LOAD_FILL.format(gw=gw_ip, keys=per_app, tag=app_id))
+            for app_id, net, gw_ip in started)))
+        cpu0, app0 = _cpu(gw), _cpu(app)
+        relay = {"lat": [], "errs": 0}
+        holds = asyncio.gather(*(
+            asyncio.to_thread(_run_on, env, net, LOAD_HOLD.format(gw=gw_ip, seconds=45, holders=HOLDERS,
+                                                                   pause=HOLD_PAUSE))
+            for app_id, net, gw_ip in started))
+        pinged = asyncio.to_thread(_relay_pings, url, 45, relay)
+        in_app = asyncio.to_thread(_exec_py, app, RELAY_PINGER.format(url=url, seconds=45))
+        hold_outs, _, (_, iout) = await asyncio.gather(holds, pinged, in_app)
+        cpu1, app1 = _cpu(gw), _cpu(app)
+        hold, inside = merge(hold_outs), json.loads(iout)
         await asyncio.sleep(SEAL_WAIT)  # the last rows are sealed into the outbox during the outage
         done.set()
         watcher.join(5)
-        gw = client.containers.get(T.GATEWAY_NAME)
         peak = int(gw.exec_run(["python", "-c", GATEWAY_MEMORY]).output.decode().strip())
         refused = sum(1 for p in _Recorder.posts[start:] if not p["ok"])
         _Recorder.outage = False
+        seen = fill + hold
         answered = sum(n for k, n in seen.items() if k.startswith(("hold_", "name_")))
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline and ours() < answered:
             await asyncio.sleep(2)
         await asyncio.sleep(5)  # a duplicate delivery would land now
         got = ours()
-        print(f"\nresource gate: memory.peak {peak / 2**20:.1f} MiB; peaks {peaks}; client {dict(seen)}; "
-              f"relay baseline p99 {_p99(base['lat'])} ms max {max(base['lat'])} ms; "
-              f"relay under load n={len(relay['lat'])} p50 {sorted(relay['lat'])[len(relay['lat']) // 2]} ms "
-              f"p99 {_p99(relay['lat'])} ms max {max(relay['lat'])} ms errs {relay['errs']}; "
+        overflow = sum(p["body"].get("overflow", 0) for p in _Recorder.posts[start:] if p["ok"])
+
+        def used(a, b):
+            return {k: b[k] - a[k] for k in a}
+        print(f"\nresource gate: memory.peak {peak / 2**20:.1f} MiB; peaks {peaks}; overflow {overflow}; "
+              f"fill {dict(fill)}; hold {dict(hold)}; gateway cpu (hold) {used(cpu0, cpu1)}; "
+              f"app cpu (hold) {used(app0, app1)}; relay baseline {_summary(base['lat'])}; "
+              f"relay under load (untouched client) {_summary(relay['lat'])} errs {relay['errs']}; "
+              f"relay from inside an app {_summary(inside['lat'])} errs {inside['errs']}; "
               f"refused posts {refused}; answered {answered} reported {got}")
-        assert peaks["keys"] >= E.MAX_KEYS - E.MAX_KEYS // 16, peaks  # the outage load filled the table
-        assert peaks["rejected"] > 0, peaks  # and the proxy pool really was saturated
+        assert overflow > 0, "the outage load never reached the table's key cap"
+        # The load asked for more than the gateway admits (its pool or its rate limits).
+        assert peaks["rejected"] + peaks["throttled"] + peaks["throttled_total"] > 0, peaks
         assert peak < 48 * 2**20, f"gateway peak {peak / 2**20:.1f} MiB"
-        assert relay["errs"] == 0 and len(relay["lat"]) >= 30, relay
+        assert relay["errs"] == 0 and len(relay["lat"]) >= 40, relay
         assert _p99(relay["lat"]) < 250, relay
         assert not [k for k in seen if k.startswith("error_")], seen
         assert got == answered, (got, answered)
     finally:
         _Recorder.outage, _Recorder.retry_after = False, 2
         driver.stop(APP)
+        for app_id, _slot in apps:
+            driver._remove_network(app_id)
 
 
 PROBE_CONNECT = """

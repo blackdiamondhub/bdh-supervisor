@@ -330,7 +330,9 @@ async def test_server_first_bytes_are_not_delayed_under_load(monkeypatch):
         return r, w, "203.0.113.9"
     monkeypatch.setattr(G, "proxy_allowed_from", lambda local, prefix: True)
     monkeypatch.setattr(G, "open_vetted", vetted)
-    gw = G.Gateway("127.0.0.1:1", "10.213", [443])
+    # One test client stands in for many apps: lift the per-app limits.
+    unlimited = G.AppAdmission(rate=1e9, burst=10**9, cap=10**9, total_rate=1e9, total_burst=10**9)
+    gw = G.Gateway("127.0.0.1:1", "10.213", [443], admission=unlimited)
     server, port = await _serve(gw, gw.proxy)
     held, added = [], []
     async with server, up:
@@ -363,6 +365,78 @@ async def test_server_first_bytes_are_not_delayed_under_load(monkeypatch):
     print(f"\nserver-first added latency with {held_n} tunnels held: p50 {added[10]:.2f} ms max {added[-1]:.2f} ms")
     assert added[-1] < 50, added
 
+
+class _Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_an_app_gets_its_burst_then_its_rate():
+    clock = _Clock()
+    a = G.AppAdmission(rate=10, burst=5, cap=100, monotonic=clock)
+    assert [a.admit("10.213.1.254") for _ in range(6)] == [True] * 5 + [False]
+    clock.t += 0.1  # one token back
+    assert a.admit("10.213.1.254") and not a.admit("10.213.1.254")
+    assert a.throttled == 2
+    assert a.admit("10.213.2.254"), "one app's limit throttled another app"
+
+
+def test_all_apps_together_are_held_to_the_gateway_rate():
+    clock = _Clock()
+    a = G.AppAdmission(rate=10, burst=5, cap=100, total_rate=10, total_burst=8, monotonic=clock)
+    got = [a.admit(ip) for ip in ("a", "b") for _ in range(5)]
+    assert got == [True] * 8 + [False] * 2 and (a.throttled, a.throttled_total) == (0, 2)
+    clock.t += 0.1  # one token back in each bucket
+    assert a.admit("b") and not a.admit("c")
+    assert a.apps["b"][1] == 4, "a gateway-wide refusal still took the app's token or slot"
+    assert G.TOTAL_RATE >= G.APP_RATE
+
+
+def test_an_app_cannot_hold_more_than_its_share_of_the_pool():
+    a = G.AppAdmission(rate=1e9, burst=10**9, cap=3, total_rate=1e9, total_burst=10**9, monotonic=_Clock())
+    assert [a.admit("x") for _ in range(4)] == [True, True, True, False]
+    a.release("x")
+    assert a.admit("x") and not a.admit("x")
+    assert G.APP_MAX_PROXY * 2 <= G.MAX_PROXY
+
+
+def test_idle_apps_are_swept_so_the_table_stays_bounded():
+    clock = _Clock()
+    a = G.AppAdmission(rate=10, burst=5, cap=100, monotonic=clock)
+    a.admit("idle")
+    a.release("idle")
+    a.admit("busy")  # still holds a connection
+    clock.t += a.SWEEP + 1
+    a.admit("other")
+    assert set(a.apps) == {"busy", "other"}
+
+
+async def test_a_throttled_app_gets_503_before_anything_is_read(monkeypatch):
+    clock = _Clock()
+    gw = G.Gateway("127.0.0.1:1", "10.213", [443],
+                   admission=G.AppAdmission(rate=1, burst=1, cap=10, monotonic=clock))
+    opened = []
+
+    async def vetted(host, port, allowed):
+        opened.append(host)
+        raise G.Denied(502, "unresolved", "unresolved")
+    monkeypatch.setattr(G, "proxy_allowed_from", lambda local, prefix: True)
+    monkeypatch.setattr(G, "open_vetted", vetted)
+    server, port = await _serve(gw, gw.proxy)
+    async with server:
+        first = await _request(port, b"CONNECT a.example.com:443 HTTP/1.1\r\n\r\n")
+        # No request is sent: the refusal can't depend on reading one.
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        second = await asyncio.wait_for(reader.read(), 5)
+        writer.close()
+    assert first.startswith(b"HTTP/1.1 502") and second.startswith(b"HTTP/1.1 503")
+    assert opened == ["a.example.com"] and gw.apps.throttled == 1
+    assert (gw.active, gw.rejected, gw.stats()["throttled"]) == (0, 0, 1)
+    assert gw.apps.apps["127.0.0.1"][1] == 0, "a finished connection still counts against its app"
+    assert b"Retry-After: 1\r\n" in second
 
 async def _ctl(gw, method, path, body=None, token=TOKEN):
     server, port = await _serve(gw, gw.control)

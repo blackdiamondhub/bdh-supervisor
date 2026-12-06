@@ -56,6 +56,16 @@ CONNECT_TIMEOUT = 15
 MAX_RELAY = 64
 MAX_PROXY = 448
 MAX_CONNECTIONS = MAX_RELAY + MAX_PROXY
+# Per app (per gateway address): no app may hold more than half the proxy
+# pool, and new proxy connections are rate limited, so one app churning
+# connections can't take the shared gateway's CPU from the others' relays.
+APP_MAX_PROXY = MAX_PROXY // 2
+APP_RATE = 50.0  # new proxy connections a second, sustained
+APP_BURST = 100
+# Across all apps. A tunnel costs the gateway ~2 ms of CPU to set up (lookup,
+# connect, ClientHello), so 100 a second keeps it well inside its 0.5 CPU.
+TOTAL_RATE = 100.0
+TOTAL_BURST = 200
 WRITE_HWM = 64 * 1024
 HOP_HEADERS = {"proxy-connection", "proxy-authorization", "connection", "keep-alive"}
 REPORT_PATH = "/_broker/rpc/gateway.egress_report"
@@ -246,9 +256,78 @@ def rewrite_absolute(method, target, version, headers):
     return host, port, "\r\n".join(out).encode("latin-1"), mism
 
 
+class Bucket:
+    """A token bucket: ``rate`` a second, up to ``burst`` saved."""
+
+    __slots__ = ("tokens", "stamp")
+
+    def __init__(self, burst, now):
+        self.tokens = float(burst)
+        self.stamp = now
+
+    def refill(self, rate, burst, now):
+        self.tokens = min(burst, self.tokens + (now - self.stamp) * rate)
+        self.stamp = now
+        return self.tokens
+
+
+class AppAdmission:
+    """Who may open a new proxy connection, decided before anything is read.
+
+    Per gateway address (one per app network): a token bucket plus a cap on
+    connections held. Across all apps: one more bucket, sized so the gateway's
+    share of a CPU keeps headroom for every app's broker relay. A refusal
+    costs one short reply. Bounded: one entry per app address, and idle full
+    entries are dropped on the next sweep.
+    """
+
+    SWEEP = 60.0
+
+    def __init__(self, rate=APP_RATE, burst=APP_BURST, cap=APP_MAX_PROXY, total_rate=TOTAL_RATE,
+                 total_burst=TOTAL_BURST, monotonic=time.monotonic):
+        self.rate, self.burst, self.cap = rate, burst, cap
+        self.total_rate, self.total_burst = total_rate, total_burst
+        self.now = monotonic
+        self.apps = {}  # local ip -> [Bucket, active]
+        self.total = Bucket(total_burst, self.now())
+        self.throttled = 0  # refused by an app's own limit
+        self.throttled_total = 0  # refused by the gateway-wide limit
+        self._swept = self.now()
+
+    def admit(self, key):
+        now = self.now()
+        if now - self._swept > self.SWEEP:
+            self._sweep(now)
+        entry = self.apps.get(key)
+        if entry is None:
+            entry = self.apps[key] = [Bucket(self.burst, now), 0]
+        bucket = entry[0]
+        if bucket.refill(self.rate, self.burst, now) < 1 or entry[1] >= self.cap:
+            self.throttled += 1
+            return False
+        if self.total.refill(self.total_rate, self.total_burst, now) < 1:
+            self.throttled_total += 1
+            return False
+        bucket.tokens -= 1
+        self.total.tokens -= 1
+        entry[1] += 1
+        return True
+
+    def release(self, key):
+        entry = self.apps.get(key)
+        if entry is not None and entry[1] > 0:
+            entry[1] -= 1
+
+    def _sweep(self, now):
+        self._swept = now
+        idle = [k for k, (bucket, active) in self.apps.items()
+                if not active and bucket.refill(self.rate, self.burst, now) >= self.burst]
+        for k in idle:
+            del self.apps[k]
+
 class Gateway:
     def __init__(self, broker_target, prefix, egress_ports, control_net=None, rev="", token="",
-                 slotmap=None, clock=time.time, report_path=REPORT_PATH):
+                 slotmap=None, clock=time.time, report_path=REPORT_PATH, admission=None):
         host, port = split_host_port(broker_target, 8099)
         self.broker = (host, port)
         self.prefix = prefix
@@ -260,6 +339,7 @@ class Gateway:
         self.relay_active = 0
         self.rejected = 0
         self.relay_rejected = 0
+        self.apps = admission or AppAdmission()
         self.map = slotmap or E.SlotMap()
         self.rec = E.Recorder(clock=clock)
         self.reporter = E.Reporter(self.rec, self._post, rev=rev, clock=clock, stats=self.stats) if token else None
@@ -283,7 +363,9 @@ class Gateway:
 
     def stats(self):
         return {"active": self.active, "rejected": self.rejected, "relay_active": self.relay_active,
-                "relay_rejected": self.relay_rejected, "keys": len(self.rec.table),
+                "relay_rejected": self.relay_rejected, "throttled": self.apps.throttled,
+                "throttled_total": self.apps.throttled_total,
+                "keys": len(self.rec.table),
                 "pending_bytes": self.reporter.pending_bytes() if self.reporter else 0,
                 "dropped": self.reporter.dropped if self.reporter else 0,
                 "lost": self.reporter.lost_total if self.reporter else 0, "map_gen": self.map.gen,
@@ -388,13 +470,21 @@ class Gateway:
     # -- proxy ---------------------------------------------------------------
 
     async def proxy(self, reader, writer):
-        if not self._admit():
-            await self._reply(writer, 503, "the gateway is busy")
+        local = (writer.get_extra_info("sockname") or ("",))[0]
+        # Cheap refusals first: no read, no parse, no lookup.
+        if not self.apps.admit(local):
+            await self._reply(writer, 503, "too many new connections", retry_after=1)
             return
         try:
-            await self._proxy(reader, writer)
+            if not self._admit():
+                await self._reply(writer, 503, "the gateway is busy")
+                return
+            try:
+                await self._proxy(reader, writer)
+            finally:
+                self.active -= 1
         finally:
-            self.active -= 1
+            self.apps.release(local)
 
     async def _proxy(self, reader, writer):
         peer = writer.get_extra_info("peername") or ("?",)
@@ -487,9 +577,10 @@ class Gateway:
             flow.close()
 
     @staticmethod
-    async def _reply(writer, status, reason):
+    async def _reply(writer, status, reason, retry_after=None):
         body = (reason + "\n").encode()
-        writer.write(f"HTTP/1.1 {status} Denied\r\nContent-Type: text/plain\r\n"
+        extra = f"Retry-After: {retry_after}\r\n" if retry_after else ""
+        writer.write(f"HTTP/1.1 {status} Denied\r\nContent-Type: text/plain\r\n{extra}"
                      f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
         try:
             await writer.drain()
