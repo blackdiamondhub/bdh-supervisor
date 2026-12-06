@@ -1077,18 +1077,22 @@ def _chunks(*parts):
 
 def _post_to(answer, close=True, timeout=10.0):
     async def go():
+        release = asyncio.Event()
+
         async def handle(reader, writer):
             await reader.readuntil(b"\r\n\r\n")
             writer.write(answer)
             await writer.drain()
-            if close:
-                writer.close()
-            else:
-                await asyncio.sleep(5)
+            if not close:
+                await release.wait()  # hold the connection open until the client has given up
+            writer.close()
         server = await asyncio.start_server(handle, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
         async with server:
-            return await E.http_post("127.0.0.1", port, "/x", "tok", b"", timeout=timeout)
+            try:
+                return await E.http_post("127.0.0.1", port, "/x", "tok", b"", timeout=timeout)
+            finally:
+                release.set()
     return run(go())
 
 
