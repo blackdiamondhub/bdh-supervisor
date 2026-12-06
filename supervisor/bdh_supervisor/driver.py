@@ -71,6 +71,10 @@ class RuntimeDriver(ABC):
         rev, its state and the DNS isolation check. ``{}`` without a gateway."""
         return {}
 
+    def retry_gateway(self):
+        """Retry a held or backing-off gateway update now; returns gateway_health()."""
+        return {}
+
     def rotate_gateway_token(self):
         """Move the gateway to a new token (verify-first swap); ``{"epoch": n}``."""
         raise DriverError("this driver has no gateway")

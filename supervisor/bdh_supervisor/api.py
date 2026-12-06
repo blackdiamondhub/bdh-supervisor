@@ -291,6 +291,12 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
     async def gateway_rotate():
         return await manager.rotate_gateway_token()
 
+    @app.post("/gateway/retry")
+    async def gateway_retry():
+        """Retry a held gateway update now (one that fell back to the previous
+        image waits for this, a new gateway image or a change of app networks)."""
+        return await manager.retry_gateway()
+
     @app.get("/apps")
     async def list_apps():
         return {"apps": [manager.view(rec) for rec in manager.apps.values()]}
