@@ -146,7 +146,7 @@ async def _burst(manager, driver, apps=("alpha", "bravo", "charlie"), readers=6,
             await asyncio.sleep(0)
 
     try:
-        await asyncio.gather(*[installed(manager, a) for a in apps],
+        await asyncio.gather(*[installed(manager, a, slot=3 + i) for i, a in enumerate(apps)],
                              *[poll(a) for a in apps for _ in range(readers)])
     finally:
         driver.state, driver.has_containers = real_state, real_has
