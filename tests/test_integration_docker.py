@@ -857,7 +857,7 @@ async def test_an_app_that_is_not_running_never_keeps_a_container_of_another_bui
     and a start always runs the installed build, never a leftover container."""
     from bdh_supervisor.driver import DriverError
 
-    cfg, driver, catalog, manager = env["cfg"], env["driver"], env["catalog"], env["manager"]
+    driver, catalog, manager = env["driver"], env["catalog"], env["manager"]
     builds, version = env["images"]["hello"], env["images"]["version"]
     rebuild = {**_put_request(version), "mode": "rebuild"}
 
