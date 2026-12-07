@@ -1685,6 +1685,10 @@ async def test_gateway_resource_gate(env):
 POOL_APPS = 3
 POOL_HOLDERS = 200
 PHASE_SECONDS = 30
+# Stalled-reader peers the remote end may leave waiting for the whole phase on a
+# slow runner (seen: 3 of 256). Their tunnels still count in the pool; more than
+# this many is a problem worth a look, not the network.
+SLOW_REMOTE_BUDGET = 16
 POOL_COMMON = """
 import asyncio, collections, json, socket, ssl, time
 GW = {gw!r}
@@ -1785,15 +1789,32 @@ asyncio.run(main())
 """
 STALLED = POOL_COMMON + """
 TLS = ssl.create_default_context()  # one CA store for all of them (96 MB client)
+def left(until):
+    return max(1.0, until - time.monotonic())
 async def stall(until):
     r, w, code = await connect("speed.cloudflare.com", until, rcvbuf=16384)
     if code != "200":
         return
+    stage = "handshake"
     try:
-        await w.start_tls(TLS, server_hostname="speed.cloudflare.com")
+        # The remote end gets the whole phase: 256 handshakes and downloads at
+        # once from a slow runner can take a while to answer.
+        await w.start_tls(TLS, server_hostname="speed.cloudflare.com", ssl_handshake_timeout=left(until))
+        stage = "first_byte"
         w.write(b"GET /__down?bytes={size} HTTP/1.1\\r\\nHost: speed.cloudflare.com\\r\\nConnection: close\\r\\n\\r\\n")
         await w.drain()
-        await asyncio.wait_for(r.read(1), 20)
+        await asyncio.wait_for(r.read(1), left(until))
+    except TimeoutError:
+        # Admitted (the 200 above), but speed.cloudflare.com never got this far
+        # within the phase: the runner's network, not the gateway's pool.
+        seen["slow_remote_" + stage] += 1
+        w.close()
+        return
+    except Exception as e:
+        seen["tls_" + type(e).__name__] += 1
+        w.close()
+        return
+    try:
         seen["stalled"] += 1
         held[0] += 1
         seen["stalled_at_once"] = max(seen["stalled_at_once"], held[0])
@@ -1802,7 +1823,7 @@ async def stall(until):
         finally:
             held[0] -= 1
     except Exception as e:
-        seen["tls_" + type(e).__name__] += 1
+        seen["stall_" + type(e).__name__] += 1
     w.close()
 held = [0]
 async def main():
@@ -1909,12 +1930,23 @@ async def test_gateway_pool_and_slow_peers(env):
         # Slow ClientHellos: the SNI wait gives up; the tunnels were counted.
         assert hello["seen"]["dribbled"] > 0 and unknown_sni > 0
         # Stalled readers: backpressure, so far less than was asked for crossed the gateway.
-        # The whole pool stalled at once: every app's share held a stalled tunnel
-        # at the same moment, and the gateway saw all MAX_PROXY active together.
-        assert stalled["seen"]["stalled"] == G.MAX_PROXY, stalled["seen"]
-        # (Counter.update sums each app's own maximum: 128 + 128.)
-        assert stalled["seen"]["stalled_at_once"] == 2 * G.APP_MAX_PROXY == G.MAX_PROXY, stalled["seen"]
+        # The pool: every peer was admitted exactly once and the gateway held all
+        # MAX_PROXY tunnels together. These are the gateway's own numbers and stay exact.
+        st = stalled["seen"]
+        assert 2 * G.APP_MAX_PROXY == G.MAX_PROXY
+        assert st["code_200"] == G.MAX_PROXY, st
         assert stalled["active"] == G.MAX_PROXY, stalled["active"]
+        # Each admitted peer then either stalled or ran out of phase waiting on
+        # speed.cloudflare.com (TLS handshake or first byte: the runner's network,
+        # not the gateway). Nothing else: a reset or TLS error through the gateway
+        # fails, and so does a peer that's in neither count.
+        slow = st["slow_remote_handshake"] + st["slow_remote_first_byte"]
+        assert not [k for k in st if k.startswith(("tls_", "stall_"))], st
+        assert st["stalled"] + slow == G.MAX_PROXY, st
+        assert slow <= SLOW_REMOTE_BUDGET, st
+        # All that stalled were held at the same moment.
+        # (Counter.update sums each app's own maximum, at most 128 + 128.)
+        assert st["stalled_at_once"] == st["stalled"], st
         assert sum(stalled_down) < 0.5 * stalled["seen"]["stalled"] * 1_000_000, sum(stalled_down)
         for name, ph in phases.items():
             assert max(ph["mem"]) < 48 * 2**20, (name, max(ph["mem"]))
