@@ -17,20 +17,22 @@ networks and one ``none`` network busy once a minute and checks:
 import asyncio
 import json
 import os
-import re
 import time
 
 import pytest
 
 from tests.test_integration_docker import (
     APP,
-    FETCH,
+    FETCH_FIXTURE,
+    FIXTURE_NAME,
     PREFIX,
     TOKEN,
     RegistryCatalog,
     _cgroup,
     _exec_py,
     _outbound,
+    _slow_remote,
+    _slow_remote_cleanup,
     _teardown,
 )
 
@@ -46,9 +48,13 @@ MINUTES = float(os.environ.get("BDH_REHEARSAL_MINUTES", "15"))
 REPORT = os.environ.get("BDH_REHEARSAL_REPORT", "dist/rehearsal.json")
 
 FETCH_VIA = """
-import urllib.request, time
+import ssl, urllib.request, time
 t = time.monotonic()
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({{"https": "http://{gw}:3128"}}))
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE  # the local fixture's throwaway certificate
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({{"https": "http://{gw}:3128"}}),
+                                     urllib.request.HTTPSHandler(context=ctx))
 try:
     with opener.open({url!r}, timeout=20) as r:
         print("HTTP", r.status, int((time.monotonic() - t) * 1000))
@@ -60,7 +66,7 @@ CONNECT_NONE = """
 import socket
 try:
     s = socket.create_connection(({gw!r}, 3128), timeout=5)
-    s.sendall(b"CONNECT example.com:443 HTTP/1.1\\r\\nHost: example.com:443\\r\\n\\r\\n")
+    s.sendall(b"CONNECT none.m4fixture.invalid:443 HTTP/1.1\\r\\nHost: none.m4fixture.invalid:443\\r\\n\\r\\n")
     s.settimeout(5)
     print(s.recv(40).decode("latin-1").splitlines()[0])
 except OSError as e:
@@ -167,6 +173,8 @@ async def test_old_hub_holds_reports_and_apps_are_unaffected(env):
     none, gw_none = _network(env, "rehearse3", 9, "none")
     assert await asyncio.to_thread(driver.push_slots)
     gw = client.containers.get(T.GATEWAY_NAME)
+    # The outbound traffic goes to the local bulk fixture by name, never a public service.
+    await asyncio.to_thread(_slow_remote, env, gw, ("bulk",))
     ids_before = {"gateway": gw.id, "app": app.id}
     started = int(time.time())
     print("rehearsal: hub broker", f"{HUB_HOST}:{HUB_PORT}", "minutes", MINUTES, "ids", ids_before)
@@ -177,8 +185,8 @@ async def test_old_hub_holds_reports_and_apps_are_unaffected(env):
     while time.monotonic() < deadline:
         t0 = time.monotonic()
         # Traffic: the app itself (its own proxy env), a second outbound network, a none network.
-        _, a = _exec_py(app, FETCH.format(url="https://api.github.com/zen"))
-        b = await asyncio.to_thread(_run_on, env, out2, FETCH_VIA.format(gw=gw2, url=f"https://example.com/?m={minute}"))
+        _, a = _exec_py(app, FETCH_FIXTURE.format(url=f"https://{FIXTURE_NAME}/__down?bytes=1000&m={minute}"))
+        b = await asyncio.to_thread(_run_on, env, out2, FETCH_VIA.format(gw=gw2, url=f"https://{FIXTURE_NAME}/__down?bytes=1000&m={minute}"))
         c = await asyncio.to_thread(_run_on, env, none, CONNECT_NONE.format(gw=gw_none))
         fetches += [("app", a), ("net2", b)]
         refused.append(c)
@@ -207,7 +215,7 @@ async def test_old_hub_holds_reports_and_apps_are_unaffected(env):
     mems = [s["mem"] for s in samples]
     warm = mems[2:] or mems
     result = {"minutes": MINUTES, "ids_before": ids_before, "ids_after": ids_after, "samples": samples,
-              "fetch_errors": [f for f in fetches if not re.match(r"HTTP \d{3}\b", f[1])],
+              "fetch_errors": [f for f in fetches if not f[1].startswith("HTTP 200 ")],
               "none_answers": sorted(set(refused)), "gateway_log_lines": len(lines),
               "report_log_lines": len(report_lines), "report_log_sample": report_lines[:12],
               "final_stats": {k: final[k] for k in ("pending_bytes", "dropped", "lost", "keys", "active")},
@@ -230,10 +238,11 @@ async def test_old_hub_holds_reports_and_apps_are_unaffected(env):
         # Flat memory after warm-up (well under the 48 MiB gate, no growth).
         assert max(warm) - min(warm) < 2 * 1048576, warm
         assert max(mems) < 48 * 1048576, mems
-        # Apps unaffected: every fetch got an HTTP answer; none is refused.
+        # Apps unaffected: every fetch got its 200; none is refused.
         assert not result["fetch_errors"], result["fetch_errors"]
         assert all(r.startswith("HTTP/1.1 403") for r in refused), sorted(set(refused))
         # Supervisor-only restart: same gateway, same app container.
         assert ids_after == ids_before, (ids_before, ids_after)
     finally:
         driver.stop(APP)
+        _slow_remote_cleanup(client)
