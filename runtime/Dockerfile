@@ -13,7 +13,12 @@ LABEL org.opencontainers.image.source="https://github.com/blackdiamondhub/bdh-su
       org.opencontainers.image.description="Black Diamond Hub app runtime base (hub API ${HUB_API})" \
       org.opencontainers.image.licenses="MIT" \
       org.blackdiamondlodge.bdh.runtime="1" \
-      org.blackdiamondlodge.bdh.hub_api="${HUB_API}"
+      org.blackdiamondlodge.bdh.hub_api="${HUB_API}" \
+      org.blackdiamondhub.bdh.dns="isolated"
+# org.blackdiamondhub.bdh.dns=isolated: apps built on this base resolve no
+# names themselves (the gateway resolves for the proxy), so the supervisor
+# gives their none/outbound containers dns=127.0.0.1. The label rides the
+# image, so each app picks it up with its own rebuild: no extra restart.
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
