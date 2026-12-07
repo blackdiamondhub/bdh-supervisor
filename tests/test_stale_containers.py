@@ -231,6 +231,51 @@ async def test_the_sweep_skips_apps_mid_upgrade_or_without_an_image_id(manager, 
     assert "hello" not in driver.containers
 
 
+async def test_the_sweep_removes_companions_a_partial_retire_left(manager, driver, catalog, clock, monkeypatch):
+    """The app's own container went, then removing a companion failed: nothing is left for state() to
+    see, but the companion still names the old build until the sweep removes it."""
+    await installed(manager)
+    await idle_on_demand(manager, driver)
+    real = driver.retire
+
+    def partial(app_id):
+        driver.containers.pop(app_id)                 # the app's container was removed...
+        driver.orphans[app_id] = ["go2rtc"]           # ...its companion wasn't
+        raise DriverError("cannot remove bdh-app-hello-go2rtc")
+
+    monkeypatch.setattr(driver, "retire", partial)
+    await _admin_rebuild(manager, catalog, clock)
+    assert "hello" not in driver.containers and driver.has_containers("hello")
+    monkeypatch.setattr(driver, "retire", real)
+    await manager.sweep_stale()
+    assert not driver.has_containers("hello"), "a companion of the old build was left"
+    # An app with no containers at all is left alone (nothing to retire).
+    driver.calls.clear()
+    await manager.sweep_stale()
+    assert not driver.named("retire")
+
+
+async def test_one_apps_docker_error_never_stops_the_sweep(manager, driver, catalog, clock, monkeypatch, caplog):
+    from docker.errors import APIError
+
+    for slot, app_id in enumerate(("a", "b"), start=3):
+        await installed(manager, app_id, slot=slot)
+        await manager.start(app_id, wait=False)
+        await manager.stop(app_id, desired=IDLE)
+        driver.containers[app_id]["image"] = "sha256:id-other"       # both are stale
+    real_state = driver.state
+
+    def state(app_id, plan=None):
+        if app_id == "a":
+            raise APIError("500 Server Error: daemon hiccup")       # not NotFound, not a DriverError
+        return real_state(app_id, plan)
+
+    monkeypatch.setattr(driver, "state", state)
+    await manager.sweep_stale()
+    assert "b" not in driver.containers, "the app after the failing one wasn't swept"
+    assert "a" in driver.containers and "sweeping stale containers failed" in caplog.text
+
+
 # -- the guard: a new path that changes the record's build must be in the matrix above -------------
 
 # Function -> why it's covered. ``_sync`` only renames the registry prefix of the same digest (its

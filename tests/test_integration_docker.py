@@ -902,6 +902,13 @@ async def test_an_app_that_is_not_running_never_keeps_a_container_of_another_bui
         # 3. The normal path: the update itself leaves nothing behind.
         rec = await rebuild_to(1, retire_fails=False)
         assert _app_containers(env) == [], [c.name for c in _app_containers(env)]
+
+        # 4. A partial retire (the app's container removed, a companion not): the sweep still finds it.
+        T = env["T"]
+        env["client"].containers.create(builds[2], name=T.container_name(APP, "leftover"), command=["true"],
+                                        labels={T.MANAGED: "1", "bdh.app": APP}, network_mode="none")
+        await manager.sweep_stale()
+        assert _app_containers(env) == [], [c.name for c in _app_containers(env)]
     finally:
         driver.__dict__.pop("retire", None)
         # Leave what later tests expect: builds[2] installed, builds[1] as N-1, stopped.

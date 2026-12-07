@@ -995,28 +995,47 @@ class Manager:
             log.warning("%s: removing stopped containers failed: %s", app_id, exc)
 
     async def sweep_stale(self):
-        """At startup: retire the stopped containers of apps that aren't wanted running and whose
-        container isn't the installed build (left by an update before :meth:`_retire` existed, or a
-        retire that failed). An app wanted running is the reconcile loop's: its start recreates it."""
+        """At startup: retire the stopped containers of apps that aren't wanted running when they aren't
+        the installed build (left by an update before :meth:`_retire` existed, or a retire that failed),
+        including companions a partial retire left after the app's own container was removed. An app
+        wanted running is the reconcile loop's: its start recreates it. One app's Docker error never
+        stops the others being swept."""
         for app_id in sorted(self.apps):
             rec = self.apps.get(app_id)
             if (rec is None or rec.get("upgrade") or rec.get("desired") == RUNNING
                     or not rec.get("installed_version") or not rec.get("image_id")):
                 continue
-            async with self.lock(app_id):
-                rec = self.apps.get(app_id)
-                if (rec is None or rec.get("upgrade") or rec.get("desired") == RUNNING
-                        or not rec.get("image_id")):
-                    continue
-                try:
-                    state = await self._inspect(app_id, self.driver.state, app_id, timeout=INSPECT_TIMEOUT)
-                except (StateUnknown, TimeoutError):
-                    log.info("%s: Docker didn't answer; stale containers swept on the next start", app_id)
-                    continue
-                if not state.exists or state.running or state.image_id == rec["image_id"]:
-                    continue
-                await self._retire(app_id)
-                await self._gc(app_id)
+            try:
+                await self._sweep_one(app_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - per app: the next one is still swept
+                log.warning("%s: sweeping stale containers failed (%s: %s); its next start replaces them",
+                            app_id, type(exc).__name__, exc)
+
+    async def _sweep_one(self, app_id):
+        async with self.lock(app_id):
+            rec = self.apps.get(app_id)
+            if (rec is None or rec.get("upgrade") or rec.get("desired") == RUNNING
+                    or not rec.get("image_id")):
+                return
+            try:
+                state = await self._inspect(app_id, self.driver.state, app_id, timeout=INSPECT_TIMEOUT)
+                if state.running:
+                    return
+                if state.exists:
+                    stale = state.image_id != rec["image_id"]
+                else:
+                    # No app container, yet some of the app's (companion) containers may be left.
+                    stale = await self._inspect(app_id, self.driver.has_containers, app_id,
+                                                timeout=INSPECT_TIMEOUT)
+            except (StateUnknown, TimeoutError):
+                log.info("%s: Docker didn't answer; stale containers swept on the next start", app_id)
+                return
+            if not stale:
+                return
+            await self._retire(app_id)
+            await self._gc(app_id)
 
     async def _gc(self, app_id):
         try:
