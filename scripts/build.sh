@@ -53,10 +53,15 @@ done
 printf 'FROM python:3.13-slim\nLABEL org.blackdiamondlodge.bdh.app=hello\n' \
     | docker build -q --platform linux/amd64 -t bdh-test-foreign - >/dev/null
 foreign=$(push bdh-test-foreign "$prefix/bdh-app-hello:foreign")
-python3 - "$base" "$version" "$foreign" "${builds[@]}" > dist/images.json <<'EOF'
+# tc and ping for the slow-link test, installed here so the test itself
+# fetches nothing from outside the machine.
+netem=bdh-test-netem:test
+printf 'FROM alpine:3.20\nRUN apk add --no-cache iproute2-tc iputils\n' | docker build -q -t "$netem" - >/dev/null
+python3 - "$base" "$version" "$foreign" "$netem" "${builds[@]}" > dist/images.json <<'EOF'
 import json, sys
-base, version, foreign, *builds = sys.argv[1:]
-print(json.dumps({"base": base, "version": version, "foreign": foreign, "hello": builds}, indent=2))
+base, version, foreign, netem, *builds = sys.argv[1:]
+print(json.dumps({"base": base, "version": version, "foreign": foreign, "netem": netem, "hello": builds},
+                 indent=2))
 EOF
 # The supervisor must pull the app by digest, so keep none of it locally.
 docker rmi -f "bdh-app-hello:build3" "bdh-app-hello:build2" bdh-app-hello:candidate \

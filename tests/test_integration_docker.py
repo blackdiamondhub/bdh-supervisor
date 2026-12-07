@@ -164,6 +164,27 @@ def env(tmp_path_factory):
         dump = os.environ.get("BDH_TEST_POSTS_DUMP", "dist/egress_posts.json")
         if dump:
             Path(dump).write_text(json.dumps([p["body"] for p in _Recorder.posts]))
+    # Reached only when the tests ran to the end: no test may lean on a host
+    # outside this machine (see FIXTURE_NAMES), and the gateway's own reports
+    # show every address it connected to.
+    off = _off_machine(_Recorder.posts)
+    assert not off, f"a test made the gateway reach a host outside this machine: {off}"
+
+
+def _off_machine(posts):
+    """Sorted (host, address) pairs from the gateway's reports whose address is
+    public and not on the test's own bridge (SLOW_SUBNET)."""
+    import ipaddress
+
+    bridge = ipaddress.ip_network(SLOW_SUBNET)
+    found = set()
+    for post in posts:
+        for row in post["body"].get("rows", []):
+            for addr in row.get("addrs") or []:
+                ip = ipaddress.ip_address(addr)
+                if ip.is_global and ip not in bridge:
+                    found.add((row.get("host"), addr))
+    return sorted(found)
 
 
 def _teardown(cfg, driver, client):
@@ -2779,8 +2800,7 @@ print(json.dumps({{"proxy": reply.split(b"\\r\\n")[0].decode("latin-1"), "status
                   "bytes": got, "seconds": round(took, 3), "MBps": round(got / took / 1e6, 2)}}))
 """
 NETEM = """
-for i in 1 2 3; do apk add -q iproute2-tc iputils >/dev/null 2>&1 && break; sleep 5; done
-command -v tc >/dev/null || exit 3
+command -v tc >/dev/null && command -v ping >/dev/null || exit 3
 dev=$(ip -o route get {target} | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p')
 tc qdisc {op} dev "$dev" root {rule} || exit 4
 ping -c 5 -q {target} | tail -n 1
@@ -2791,9 +2811,12 @@ THROUGHPUT_FLOOR = 2_000_000  # bytes a second, one tunnel, at THROUGHPUT_DELAY_
 
 
 def _netem(env, gw, target, op, rule=""):
-    """tc in the gateway's network namespace, on its route to ``target``."""
+    """tc in the gateway's network namespace, on its route to ``target``. The
+    image comes from scripts/build.sh with tc and ping baked in: run here it
+    shares the gateway's network, so installing anything would be a fetch
+    from outside the machine."""
     out = env["client"].containers.run(
-        "alpine:3.20", ["sh", "-c", NETEM.format(op=op, rule=rule, target=target)],
+        env["images"]["netem"], ["sh", "-c", NETEM.format(op=op, rule=rule, target=target)],
         network_mode=f"container:{gw.id}", cap_add=["NET_ADMIN", "NET_RAW"], remove=True)
     return out.decode().strip()
 
