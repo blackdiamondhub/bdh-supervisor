@@ -1493,15 +1493,23 @@ async def test_gateway_memory_under_load(env):
 # a second from an untouched client and from inside an app on its own network.
 SEAL_WAIT = 65  # one SEAL_INTERVAL and a little
 GATE_APPS = 5
-GATE_KEYS = 9000  # either side of any seal boundary holds > 4,096 of them
+# The fill runs until the gateway's own table is past its overflow threshold,
+# not for a fixed number of names: a seal (every SEAL_INTERVAL, and again at
+# each UTC hour) empties the table, so a fixed count can fall either side of
+# one or two seals and never fill any single window.
+FILL_BUDGET = 300  # seconds; at the gateway's rate limits it takes ~40-100 s
+FILL_PAST = 3  # seconds of overflow after the threshold is first passed
 HOLDERS = 150  # per app; 750 against the 256-connection pool
 HOLD_PAUSE = float(os.environ.get("BDH_GATE_HOLD_PAUSE", "0.2"))  # a holder's pause before it reconnects
 LOAD_COMMON = """
 import asyncio, collections, json, time
 GW = {gw!r}
 seen = collections.Counter()
+STOP = asyncio.Event()  # the fill's stop: no new connection once it is set
 async def connect(host):
     while True:
+        if STOP.is_set():
+            return None, None, None
         try:
             r, w = await asyncio.wait_for(asyncio.open_connection(GW, 3128), 10)
             w.write(("CONNECT %s:443 HTTP/1.1\\r\\nHost: %s:443\\r\\n\\r\\n" % (host, host)).encode())
@@ -1525,16 +1533,24 @@ async def connect(host):
             continue
         return r, w, code
 """
+# A new name on every connection until SIGUSR2 (the test sends it once the
+# gateway's table is past its threshold). Each connection in flight finishes
+# and is counted, so the client's count still matches the gateway's rows.
 LOAD_FILL = LOAD_COMMON + """
-async def churn(names):
-    while names:
-        r, w, code = await connect(names.pop())
+import itertools, signal
+NAMES = ("k%d.{tag}.m4gate.invalid" % i for i in itertools.count())
+async def churn():
+    while True:
+        r, w, code = await connect(next(NAMES))
+        if w is None:
+            return
         seen["name_" + code] += 1
         w.close()
 async def main():
-    names = ["k%d.{tag}.m4gate.invalid" % i for i in range({keys})]
+    asyncio.get_running_loop().add_signal_handler(signal.SIGUSR2, STOP.set)
+    print("ready", flush=True)
     t = time.monotonic()
-    await asyncio.gather(*(churn(names) for _ in range(100)))
+    await asyncio.gather(*(churn() for _ in range(100)))
     seen["fill_seconds"] = round(time.monotonic() - t, 1)
     print(json.dumps(seen))
 asyncio.run(main())
@@ -1633,6 +1649,59 @@ def _run_on(env, net, script):
         c.remove(force=True)
 
 
+def _gate_threshold():
+    """The table size past which every new key overflows (egress.Recorder)."""
+    from bdh_supervisor import egress as E
+    return E.MAX_KEYS - max(1, E.MAX_KEYS // 16)
+
+
+def _fill_until_cap(env, started, timeline, t0, budget=FILL_BUDGET, past=FILL_PAST):
+    """Run LOAD_FILL on every app network until the gateway's table has gone
+    past its overflow threshold (a row past the threshold exists only as an
+    overflow row) and stayed over it for ``past`` seconds, then stop the
+    fill. Returns (seen summed, the largest table seen). Fails, with the
+    timeline, if the load never gets there within ``budget``: the load's own
+    precondition, so a weaker load can't pass or fail the gate by luck."""
+    client, driver = env["client"], env["driver"]
+    threshold, cs, reached, top = _gate_threshold(), [], None, 0
+    try:
+        for app_id, net, gw_ip in started:
+            c = client.containers.create(env["images"]["hello"][0],
+                                         ["python", "-c", LOAD_FILL.format(gw=gw_ip, tag=app_id)], entrypoint=[],
+                                         user="10001:10001", network=net.name, read_only=True, mem_limit="96m")
+            c.start()
+            cs.append(c)
+        _barrier_lines(cs, "ready", 60)
+        deadline = time.monotonic() + budget
+        while time.monotonic() < deadline:
+            status, stats = driver._control("GET", "/stats")
+            if status == 200:
+                keys = stats.get("keys", 0)
+                top = max(top, keys)
+                timeline.append((round(time.monotonic() - t0), keys, stats.get("pending_bytes", 0) // 1024,
+                                 stats.get("throttled_total", 0)))
+                if keys > threshold and reached is None:
+                    reached = time.monotonic()
+                if reached is not None and time.monotonic() - reached >= past:
+                    break
+            time.sleep(0.5)
+        for c in cs:
+            c.kill(signal="SIGUSR2")
+        seen = collections.Counter()
+        for c in cs:
+            code = c.wait(timeout=120).get("StatusCode")
+            out = c.logs().decode("utf-8", "replace").strip()
+            assert code == 0, out[-2000:]
+            seen.update(json.loads(out.splitlines()[-1]))
+    finally:
+        for c in cs:
+            c.remove(force=True)
+    assert reached is not None, (
+        f"the fill load never met its precondition: the gateway's table never passed {threshold} keys "
+        f"(peak {top}) within {budget} s; timeline (s, keys, pending KiB, throttled_total) {timeline[::5]}")
+    return seen, top
+
+
 async def test_gateway_resource_gate(env):
     """§4.7: at the 4,096-key outage load the gateway stays under 48 MB, the
     broker relay's p99 stays under 250 ms with the proxy pool oversubscribed,
@@ -1673,6 +1742,7 @@ async def test_gateway_resource_gate(env):
         _Recorder.outage, _Recorder.retry_after = True, 2
         start = len(_Recorder.posts)
         done = threading.Event()
+        timeline, t0 = [], time.monotonic()
 
         def watch():
             while not done.is_set():
@@ -1683,10 +1753,11 @@ async def test_gateway_resource_gate(env):
                 done.wait(1)
         watcher = threading.Thread(target=watch, daemon=True)
         watcher.start()
-        per_app = GATE_KEYS // GATE_APPS
-        fill = merge(await asyncio.gather(*(
-            asyncio.to_thread(_run_on, env, net, LOAD_FILL.format(gw=gw_ip, keys=per_app, tag=app_id))
-            for app_id, net, gw_ip in started)))
+        fill, top = await asyncio.to_thread(_fill_until_cap, env, started, timeline, t0)
+        # The load's preconditions, checked before anything is judged on it:
+        # the fill sent a name per connection and the table went past its cap.
+        assert top > _gate_threshold(), (top, timeline[::5])
+        assert fill["name_502"] > _gate_threshold(), fill
         cpu0, app0 = _cpu(gw), _cpu(app)
         relay = {"lat": [], "errs": 0}
         holds = asyncio.gather(*(
@@ -1723,7 +1794,8 @@ async def test_gateway_resource_gate(env):
               f"relay under load (untouched client) {_summary(relay['lat'])} errs {relay['errs']}; "
               f"relay from inside an app {_summary(inside['lat'])} errs {inside['errs']}; "
               f"refused posts {refused}; answered {answered} reported {got}; slowed {slowed}")
-        assert overflow > 0, "the outage load never reached the table's key cap"
+        print("fill timeline (s, keys, pending KiB, throttled_total):", timeline[::5])
+        assert overflow > 0, "the table went past its cap but no report carried an overflow count"
         # The load asked for more than the gateway admits (its pool or its rate limits).
         assert peaks["rejected"] + peaks["throttled"] + peaks["throttled_total"] > 0, peaks
         assert peak < 48 * 2**20, f"gateway peak {peak / 2**20:.1f} MiB"
