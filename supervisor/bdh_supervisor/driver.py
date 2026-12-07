@@ -113,6 +113,13 @@ class RuntimeDriver(ABC):
         """Remove the app's containers and network (and its data and snapshot
         volumes when ``purge_data``)."""
 
+    @abstractmethod
+    def retire(self, app_id):
+        """Remove the app's stopped containers (the app's and its companions'), keeping its network
+        and volumes: after an update of an app that isn't running, so no container is left naming a
+        build that isn't installed (its next start creates new ones from the record anyway). Removes
+        nothing if any of them runs. Returns the names removed."""
+
     def has_containers(self, app_id):
         """Whether Docker has any container of ``app_id`` (by its label), running or stopped. Raises
         DriverError when Docker can't be asked. A driver that can't tell raises it too: the app's

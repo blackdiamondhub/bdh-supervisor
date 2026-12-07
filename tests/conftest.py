@@ -211,11 +211,21 @@ class FakeDriver(RuntimeDriver):
 
     def gc(self, app_id, keep):
         self.calls.append(("gc", app_id, frozenset(keep)))
-        removed = [i for i, a in self.images.items() if a == app_id and i not in keep]
+        # Like Docker: an image a container (running or stopped) was made from isn't removed.
+        used = {c["image"] for c in self.containers.values()}
+        removed = [i for i, a in self.images.items() if a == app_id and i not in keep and i not in used]
         for i in removed:
             del self.images[i]
         self.removed_images += removed
         return removed
+
+    def retire(self, app_id):
+        self.calls.append(("retire", app_id))
+        c = self.containers.get(app_id)
+        if c is None or c["running"]:
+            return []
+        del self.containers[app_id]
+        return [T.container_name(app_id)] + [T.container_name(app_id, n) for n in c["companions"]]
 
     def start(self, plan):
         self.calls.append(("start", plan))
