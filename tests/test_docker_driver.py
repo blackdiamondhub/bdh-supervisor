@@ -310,3 +310,113 @@ def test_has_containers_counts_stopped_ones_and_fails_closed(cfg):
     d.client.containers.list.side_effect = DockerException("socket gone")
     with pytest.raises(DriverError):
         d.has_containers("hello")
+
+
+# -- DNS hardening label (runtime/Dockerfile -> app image -> container spec) ---------------------
+
+def _hardening_plan(network="outbound"):
+    return AppPlan(app_id="weather", version="1.0.0", image=IMAGE, slot=3, network=network,
+                   memory_mb=96, token="ab" * 32)
+
+
+def _image_labels(isolated):
+    from bdh_supervisor import templates as T
+
+    return {"Config": {"Labels": {T.DNS_LABEL: T.DNS_ISOLATED} if isolated else {}}}
+
+
+def _stamped(cfg, plan, isolated):
+    """A driver whose app container is what ``start(plan)`` would have made for an
+    image that is (or isn't) labelled ``isolated``."""
+    from docker.errors import NotFound
+
+    from bdh_supervisor import templates as T
+
+    d = DockerDriver(cfg, client=mock.MagicMock())
+    spec = T.app_container(cfg, plan, isolated)
+    containers = {spec["name"]: {"State": {"Running": True}, "Image": "sha256:x",
+                                 "Config": {"Labels": {T.SPEC_LABEL: T.spec_hash(spec)}}}}
+
+    def inspect(name):
+        if name not in containers:
+            raise NotFound(name)
+        return containers[name]
+
+    d.api.inspect_container.side_effect = inspect
+    d._image_id = lambda ref: None
+    return d, spec
+
+
+def test_the_runtime_base_carries_the_label_the_supervisor_reads():
+    """The label is set in one place (runtime/Dockerfile) and read in another
+    (templates.DNS_LABEL): a typo in either would silently disable hardening."""
+    import re
+    from pathlib import Path
+
+    from bdh_supervisor import templates as T
+
+    text = (Path(__file__).resolve().parents[1] / "runtime" / "Dockerfile").read_text()
+    label = re.search(r"^LABEL\s((?:.*\\\n)*.*)$", text, re.M).group(1)
+    assert dict(re.findall(r'([\w.]+)="([^"]*)"', label)).get(T.DNS_LABEL) == T.DNS_ISOLATED
+
+
+@pytest.mark.parametrize("network", ["none", "outbound"])
+@pytest.mark.parametrize("isolated", [True, False])
+def test_a_container_matching_its_image_label_is_current_to_a_fresh_supervisor(cfg, network, isolated):
+    """After the one recreation that applies (or doesn't apply) the hardening,
+    neither this supervisor nor a restarted one (empty label cache) restarts it."""
+    plan = _hardening_plan(network)
+    d, spec = _stamped(cfg, plan, isolated)
+    assert (spec["host_config"].get("dns") == ["127.0.0.1"]) is isolated
+    d.api.inspect_image.return_value = _image_labels(isolated)
+    assert d.state(plan.app_id, plan).outdated == []
+    d._image_labels.clear()
+    assert d.state(plan.app_id, plan).outdated == []
+    assert d.api.inspect_image.call_count == 2
+
+
+def test_a_lan_app_is_never_hardened(cfg):
+    plan = _hardening_plan("lan")
+    d, spec = _stamped(cfg, plan, True)
+    assert "dns" not in spec["host_config"]
+    d.api.inspect_image.return_value = _image_labels(True)
+    assert d.state(plan.app_id, plan).outdated == []
+
+
+def test_an_unhardened_container_on_a_labelled_image_is_outdated(cfg):
+    plan = _hardening_plan()
+    d, _ = _stamped(cfg, plan, False)
+    d.api.inspect_image.return_value = _image_labels(True)
+    assert d.state(plan.app_id, plan).outdated == ["app"]
+
+
+@pytest.mark.parametrize("error", ["api", "not_found"])
+@pytest.mark.parametrize("isolated", [True, False])
+def test_an_unknown_dns_label_is_never_a_reason_to_restart(cfg, isolated, error):
+    """Docker failing to answer for the image's labels must not be read as
+    "unlabelled": that would restart a hardened app without its hardening now and
+    with it again once Docker answers. Unknown is asked again, never cached."""
+    from docker.errors import APIError, NotFound
+
+    plan = _hardening_plan()
+    d, _ = _stamped(cfg, plan, isolated)
+    d.api.inspect_image.side_effect = APIError("busy") if error == "api" else NotFound("gone")
+    assert d.dns_isolated(plan.image) is None
+    assert d.state(plan.app_id, plan).outdated == []
+    assert plan.image not in d._image_labels
+    d.api.inspect_image.side_effect = None
+    d.api.inspect_image.return_value = _image_labels(isolated)
+    assert d.state(plan.app_id, plan).outdated == []
+    assert d._image_labels[plan.image] is isolated
+
+
+def test_start_refuses_on_an_unknown_dns_label(cfg):
+    """A start can't wait for the next pass: it stops before touching the running
+    app (retried with the usual backoff) rather than create it on a guess."""
+    from docker.errors import APIError
+
+    d, calls = _driver(cfg)
+    d.api.inspect_image.side_effect = APIError("busy")
+    with pytest.raises(DriverError, match="labels"):
+        d.start(_plan())
+    assert not [c for c in calls if c[0] in ("remove", "create")]
