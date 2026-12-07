@@ -2468,6 +2468,9 @@ SLOW_NET = "zzslowremote"
 SLOW_SUBNET = "11.213.77.0/24"
 SLOW_BLACKHOLE = "11.213.77.250"  # nothing there: the gateway can't connect
 SLOW_SECONDS = 15
+# "bulk" (the throughput test's remote end): :443 finishes TLS and serves
+# GET /__down?bytes=N[&rate=B] and GET /refuse (a short 429).
+SLOW_MODES = ("slow", "data", "bulk")
 SLOW_SERVER = """
 import asyncio, ssl, subprocess, sys
 subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "/tmp/k", "-out", "/tmp/c",
@@ -2490,10 +2493,40 @@ async def eof(r, w):
     except Exception:
         pass
     w.close()
+async def bulk(r, w):
+    # GET /__down?bytes=N[&rate=B] -> 200 with N bytes (paced to B bytes/s if
+    # given); GET /refuse -> a short 429 page, like a public service turning a
+    # client away.
+    try:
+        head = (await r.readuntil(b"\\r\\n\\r\\n")).decode("latin-1")
+        path = head.split(" ", 2)[1]
+        if path.startswith("/refuse"):
+            body = b"rate limited"
+            w.write(b"HTTP/1.1 429 Too Many Requests\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n"
+                    % len(body) + body)
+            await w.drain()
+            return
+        q = dict(kv.split("=", 1) for kv in path.partition("?")[2].split("&") if "=" in kv)
+        n, rate = int(q["bytes"]), int(q.get("rate", 0))
+        w.write(b"HTTP/1.1 200 OK\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n" % n)
+        chunk, sent, t0 = b"x" * 65536, 0, asyncio.get_running_loop().time()
+        while sent < n:
+            part = chunk[:n - sent]
+            w.write(part)
+            await w.drain()
+            sent += len(part)
+            if rate:
+                await asyncio.sleep(max(0.0, t0 + sent / rate - asyncio.get_running_loop().time()))
+    except Exception:
+        pass
+    finally:
+        w.close()
 async def main():
     if sys.argv[1] == "slow":
         await asyncio.start_server(silent, "0.0.0.0", 443, backlog=1024)
         await asyncio.start_server(silent, "0.0.0.0", 80, backlog=1024, ssl=ctx)
+    elif sys.argv[1] == "bulk":
+        await asyncio.start_server(bulk, "0.0.0.0", 443, backlog=1024, ssl=ctx)
     else:
         await asyncio.start_server(data, "0.0.0.0", 443, backlog=1024, ssl=ctx)
         await asyncio.start_server(eof, "0.0.0.0", 80, backlog=1024, ssl=ctx)
@@ -2505,7 +2538,7 @@ asyncio.run(main())
 
 def _slow_remote_cleanup(client, gw=None):
     import docker
-    for mode in ("slow", "data"):
+    for mode in SLOW_MODES:
         try:
             client.containers.get(f"{SLOW_NET}-{mode}").remove(force=True)
         except docker.errors.NotFound:
@@ -2517,15 +2550,15 @@ def _slow_remote_cleanup(client, gw=None):
         net.remove()
 
 
-def _slow_remote(env, gw):
-    """{"slow": ip, "data": ip}, with the gateway attached to their bridge."""
+def _slow_remote(env, gw, modes=("slow", "data")):
+    """{mode: ip} for the given SLOW_MODES, with the gateway attached to their bridge."""
     import docker
     client = env["client"]
     _slow_remote_cleanup(client)
     net = client.networks.create(SLOW_NET, driver="bridge", ipam=docker.types.IPAMConfig(
         pool_configs=[docker.types.IPAMPool(subnet=SLOW_SUBNET)]))
     ips = {}
-    for mode in ("slow", "data"):
+    for mode in modes:
         c = client.containers.run("python:3.13", ["python", "-c", SLOW_SERVER, mode], detach=True,
                                   name=f"{SLOW_NET}-{mode}", network=SLOW_NET)
         deadline = time.monotonic() + 60
@@ -2627,49 +2660,78 @@ async def test_gateway_counts_slow_remotes_apart(env):
             driver._remove_network(app_id)
 
 
+# One download through the gateway from the test's own "bulk" end (see
+# SLOW_MODES), never a public service: speed.cloudflare.com turned GitHub
+# runners away with a ~1 KB page, which read as a slow tunnel. The result
+# carries the HTTP status and Content-Length so a refusal can't pass for (or
+# fail as) a throughput number.
 THROUGHPUT = """
 import json, socket, ssl, time
-HOST, N = "speed.cloudflare.com", {size}
+HOST, PATH = {host!r}, {path!r}
 s = socket.create_connection(({gw!r}, 3128), timeout=30)
 s.sendall(("CONNECT %s:443 HTTP/1.1\\r\\nHost: %s:443\\r\\n\\r\\n" % (HOST, HOST)).encode())
-head = b""
-while not head.endswith(b"\\r\\n\\r\\n"):
-    head += s.recv(1)
-t = ssl.create_default_context().wrap_socket(s, server_hostname=HOST)
-t.sendall(("GET /__down?bytes=%d HTTP/1.1\\r\\nHost: %s\\r\\nConnection: close\\r\\n\\r\\n" % (N, HOST)).encode())
-got, first = 0, None
+reply = b""
+while not reply.endswith(b"\\r\\n\\r\\n"):
+    reply += s.recv(1)
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE  # the test end's throwaway certificate
+t = ctx.wrap_socket(s, server_hostname="bulk.test")
+t.sendall(("GET %s HTTP/1.1\\r\\nHost: bulk.test\\r\\nConnection: close\\r\\n\\r\\n" % PATH).encode())
+buf, first = b"", None
+while b"\\r\\n\\r\\n" not in buf:
+    d = t.recv(1 << 16)
+    if not d:
+        break
+    buf += d
+first = time.monotonic()
+head, _, body = buf.partition(b"\\r\\n\\r\\n")
+lines = head.decode("latin-1").split("\\r\\n")
+status = int(lines[0].split(" ")[1]) if lines[0].startswith("HTTP/") else None
+length = next((int(v) for k, _, v in (h.partition(":") for h in lines[1:]) if k.lower() == "content-length"), None)
+got = len(body)
 while True:
     d = t.recv(1 << 18)
     if not d:
         break
-    if first is None:
-        first = time.monotonic()
     got += len(d)
-took = time.monotonic() - first
-print(json.dumps({{"bytes": got, "seconds": round(took, 3), "MBps": round(got / took / 1e6, 2)}}))
+took = max(time.monotonic() - first, 1e-6)
+print(json.dumps({{"proxy": reply.split(b"\\r\\n")[0].decode("latin-1"), "status": status, "length": length,
+                  "bytes": got, "seconds": round(took, 3), "MBps": round(got / took / 1e6, 2)}}))
 """
 NETEM = """
-apk add -q iproute2-tc iputils >/dev/null 2>&1 || exit 3
-dev=$(ip -o route get 1.1.1.1 | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p')
+for i in 1 2 3; do apk add -q iproute2-tc iputils >/dev/null 2>&1 && break; sleep 5; done
+command -v tc >/dev/null || exit 3
+dev=$(ip -o route get {target} | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p')
 tc qdisc {op} dev "$dev" root {rule} || exit 4
-ping -c 5 -q speed.cloudflare.com | tail -n 1
+ping -c 5 -q {target} | tail -n 1
 """
+THROUGHPUT_SIZE = 20_000_000
 THROUGHPUT_DELAY_MS = 50
 THROUGHPUT_FLOOR = 2_000_000  # bytes a second, one tunnel, at THROUGHPUT_DELAY_MS added round trip
 
 
-def _netem(env, gw, op, rule=""):
-    """tc in the gateway's network namespace, on its route to the internet."""
+def _netem(env, gw, target, op, rule=""):
+    """tc in the gateway's network namespace, on its route to ``target``."""
     out = env["client"].containers.run(
-        "alpine:3.20", ["sh", "-c", NETEM.format(op=op, rule=rule)], network_mode=f"container:{gw.id}",
-        cap_add=["NET_ADMIN", "NET_RAW"], remove=True)
+        "alpine:3.20", ["sh", "-c", NETEM.format(op=op, rule=rule, target=target)],
+        network_mode=f"container:{gw.id}", cap_add=["NET_ADMIN", "NET_RAW"], remove=True)
     return out.decode().strip()
+
+
+def check_download(result, size, floor):
+    """The whole body arrived with a 200, at least ``floor`` bytes a second."""
+    assert result["status"] == 200, f"the remote end didn't serve the download: {result}"
+    assert result["length"] == size and result["bytes"] == size, f"short or wrong-sized download: {result}"
+    assert result["MBps"] * 1e6 >= floor, f"slower than {floor / 1e6} MB/s: {result}"
 
 
 async def test_one_tunnel_downloads_fast_enough_over_a_slow_link(env):
     """§4.7, the other side of the bounded tunnel buffers: one tunnel still
     moves >= 2 MB/s with 50 ms added to every round trip (tc netem on the
-    gateway's internet-facing interface; Sun Peaks sees 30-80 ms)."""
+    gateway's interface toward the remote end; Sun Peaks sees 30-80 ms). The
+    remote end is the test's own, so the number is the gateway's. A refused
+    download and one paced under the floor both fail the check."""
     cfg, client, T = env["cfg"], env["client"], env["T"]
     if not cfg.gateway_image:
         pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
@@ -2679,22 +2741,39 @@ async def test_one_tunnel_downloads_fast_enough_over_a_slow_link(env):
         net, ip = await asyncio.to_thread(_load_network, env, app_id, slot)
         assert await asyncio.to_thread(env["driver"].push_slots)
         gw = client.containers.get(T.GATEWAY_NAME)
-        script = THROUGHPUT.format(gw=ip, size=20_000_000)
+        bulk = (await asyncio.to_thread(_slow_remote, env, gw, ("bulk",)))["bulk"]
+
+        async def fetch(path):
+            code, out = await asyncio.to_thread(_run_on, env, net, THROUGHPUT.format(gw=ip, host=bulk, path=path))
+            assert code == 0, out
+            return json.loads(out.splitlines()[-1])
+
         runs = {}
         for label, rule in (("direct", None), ("+50ms", f"netem delay {THROUGHPUT_DELAY_MS}ms")):
-            rtt = await asyncio.to_thread(_netem, env, gw, "add", rule) if rule else ""
+            rtt = await asyncio.to_thread(_netem, env, gw, bulk, "add", rule) if rule else ""
             try:
-                code, out = await asyncio.to_thread(_run_on, env, net, script)
+                runs[label] = {**await fetch(f"/__down?bytes={THROUGHPUT_SIZE}"), "ping": rtt}
+                if rule:
+                    # Controls under the same delay: a refusal, and a download
+                    # the remote paces at half the floor.
+                    refused = await fetch("/refuse")
+                    paced = await fetch(f"/__down?bytes=3000000&rate={THROUGHPUT_FLOOR // 2}")
             finally:
                 if rule:
-                    await asyncio.to_thread(_netem, env, gw, "del", "")
-            assert code == 0, out
-            runs[label] = {**json.loads(out.splitlines()[-1]), "ping": rtt}
-        print(f"\nthroughput: {runs}")
-        assert runs["+50ms"]["bytes"] >= 20_000_000
-        assert runs["+50ms"]["MBps"] * 1e6 >= THROUGHPUT_FLOOR, runs
+                    await asyncio.to_thread(_netem, env, gw, bulk, "del", "")
+        print(f"\nthroughput: {runs}; controls: refused {refused}, paced {paced}")
+        assert "rtt" in runs["+50ms"]["ping"], runs  # the delay was in place
+        check_download(runs["direct"], THROUGHPUT_SIZE, THROUGHPUT_FLOOR)
+        check_download(runs["+50ms"], THROUGHPUT_SIZE, THROUGHPUT_FLOOR)
+        assert refused["status"] == 429, refused
+        with pytest.raises(AssertionError, match="didn't serve"):
+            check_download(refused, THROUGHPUT_SIZE, THROUGHPUT_FLOOR)
+        assert paced["status"] == 200 and paced["bytes"] == 3_000_000, paced
+        with pytest.raises(AssertionError, match="slower than"):
+            check_download(paced, 3_000_000, THROUGHPUT_FLOOR)
     finally:
         env["driver"].stop(APP)
+        _slow_remote_cleanup(client)
         env["driver"]._remove_network(app_id)
 
 
