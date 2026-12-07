@@ -904,12 +904,18 @@ class DockerDriver(RuntimeDriver):
     # -- DNS isolation -----------------------------------------------------------------
 
     def dns_isolated(self, image):
-        """Does the app image ask for no DNS (DNS_LABEL)? Cached per image ref."""
+        """Does the app image ask for no DNS (DNS_LABEL)? Cached per image ref.
+
+        ``None`` when Docker can't say (not cached, asked again next time): a
+        guess changes the container spec, so one failed inspect would restart
+        a labelled app without its hardening and then again with it.
+        """
         if image not in self._image_labels:
             try:
                 labels = (self.api.inspect_image(image).get("Config") or {}).get("Labels") or {}
-            except (APIError, NotFound):
-                return False
+            except (APIError, NotFound) as exc:
+                log.warning("dns label of %s unknown: %s", image, exc)
+                return None
             self._image_labels[image] = labels.get(T.DNS_LABEL) == T.DNS_ISOLATED
         return self._image_labels[image]
 
@@ -1289,6 +1295,8 @@ class DockerDriver(RuntimeDriver):
                 raise DriverError("the host firewall is not in place; refusing to start app containers")
         self._ensure_image(plan.image)
         isolated = self.dns_isolated(plan.image)
+        if isolated is None:
+            raise DriverError(f"can't read the labels of {plan.image}; not starting it on a guess")
         companions = [T.companion_container(self.cfg, plan, name, isolated) for name in plan.companions]
         for spec in companions:
             # Pull before tearing anything down so a missing image can't leave the app stopped.
@@ -1416,6 +1424,8 @@ class DockerDriver(RuntimeDriver):
         outdated once; their recreation stamps them.
         """
         isolated = self.dns_isolated(plan.image)
+        if isolated is None:
+            return []  # can't tell: never restart on a guess (asked again next pass)
         wanted = {"app": T.app_container(self.cfg, plan, isolated)}
         wanted.update((n, T.companion_container(self.cfg, plan, n, isolated)) for n in plan.companions)
         out = []

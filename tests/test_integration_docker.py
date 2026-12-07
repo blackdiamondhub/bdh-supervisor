@@ -385,6 +385,11 @@ async def test_hello_end_to_end(env):
     assert host["PidsLimit"] == cfg.pids_limit
     assert not host.get("Binds") and not host.get("Privileged")
     assert {m["Destination"]: m["RW"] for m in attrs["Mounts"]} == {"/data": True}
+    # Built by the SDK builder FROM the runtime base: it inherits the DNS label, so
+    # this network=none app gets no resolver at all.
+    image_labels = client.api.inspect_image(images["hello"][0])["Config"]["Labels"]
+    assert image_labels.get(T.DNS_LABEL) == T.DNS_ISOLATED, image_labels
+    assert host["Dns"] == T.DNS_ISOLATED_SERVERS
 
     # The hub's view: unsigned requests are refused, signed ones work.
     status, _ = _get(upstream, "/_bdh/health", signed=False)
@@ -458,6 +463,66 @@ async def test_outbound_app_uses_the_egress_proxy(env):
         assert out.startswith("BLOCKED"), out
     finally:
         driver.stop(APP)
+
+
+RESOLVE = """
+import socket
+try:
+    print("RESOLVED", socket.getaddrinfo({name!r}, 443)[0][4][0])
+except OSError as exc:
+    print("NORESOLVE", exc)
+"""
+
+
+async def test_dns_hardening_follows_the_image_label(env):
+    """The runtime's label gives none/outbound apps dns=127.0.0.1 and never touches
+    a lan app (it resolves names on the host network); an image without the label
+    keeps Docker's default. Each container is current afterwards, to this
+    supervisor and to a restarted one: one recreation, never two."""
+    import io
+
+    from bdh_supervisor.docker_driver import DockerDriver
+    from bdh_supervisor.models import AppPlan
+
+    cfg, driver, client, T = env["cfg"], env["driver"], env["client"], env["T"]
+    labelled = env["images"]["hello"][0]
+    unlabelled = f"{cfg.image_prefix}bdh-app-{APP}:no-dns-label"
+    client.images.build(fileobj=io.BytesIO(
+        f'FROM {labelled}\nLABEL {T.DNS_LABEL}=""\n'.encode()), tag=unlabelled, rm=True)
+    cases = [(labelled, "none", True), (labelled, "outbound", True), (labelled, "lan", False),
+             (unlabelled, "outbound", False)]
+    try:
+        for image, network, hardened in cases:
+            what = f"{network} app on the {'un' if image == unlabelled else ''}labelled image"
+            plan = AppPlan(app_id=APP, version=env["images"]["version"], image=image, slot=SLOT,
+                           network=network, memory_mb=96, token=TOKEN)
+            await asyncio.to_thread(driver.start, plan)
+            for _ in range(120):
+                if driver.health(plan):
+                    break
+                time.sleep(0.5)
+            else:
+                raise AssertionError(f"{what}: {driver.logs(APP, 100)}")
+            app = client.containers.get(T.container_name(APP))
+            dns = app.attrs["HostConfig"].get("Dns") or []
+            assert (dns == T.DNS_ISOLATED_SERVERS) is hardened, f"{what}: Dns={dns}"
+            _, out = _exec_py(app, RESOLVE.format(name="github.com"))
+            print(f"{what}: Dns={dns} {out.strip()}")
+            if network == "lan":
+                assert out.startswith("RESOLVED"), f"{what} can't resolve names: {out}"
+            else:
+                assert out.startswith("NORESOLVE"), f"{what} resolved an external name: {out}"
+            assert driver.state(APP, plan).outdated == [], what
+            fresh = DockerDriver(cfg, client)
+            assert fresh.state(APP, plan).outdated == [], f"{what}: a restarted supervisor would recreate it"
+            assert client.containers.get(T.container_name(APP)).id == app.id
+            driver.stop(APP)
+    finally:
+        driver.stop(APP)
+        try:
+            client.images.remove(unlabelled, force=True)
+        except Exception as exc:  # noqa: BLE001 - teardown
+            print("cleanup:", exc)
 
 
 async def test_quick_restarts_reopen_the_database(env):
