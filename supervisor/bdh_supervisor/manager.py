@@ -154,6 +154,17 @@ class RequestError(Exception):
         return {"detail": str(self), "kind": self.kind}
 
 
+class DesiredChanged(RequestError):
+    """A conditional start (``if_desired``) found the app's ``desired`` state changed: nothing was done."""
+
+    def __init__(self, app_id, wanted, desired):
+        super().__init__(409, "desired_changed", f"{app_id} is {desired}, not {wanted}; not started")
+        self.desired = desired
+
+    def body(self):
+        return {**super().body(), "desired": self.desired}
+
+
 class UnpairedBuild(Exception):
     """A hub-driven app's build the hub didn't name with the token generation it minted for it."""
 
@@ -1355,9 +1366,16 @@ class Manager:
 
     # -- lifecycle -------------------------------------------------------
 
-    async def start(self, app_id, wait=True):
+    async def start(self, app_id, wait=True, if_desired=None):
+        """Start the app. With ``if_desired`` (``idle``, ``stopped`` or ``running``) only when the app's
+        ``desired`` state is that one, compared under the app's lock, the same lock :meth:`stop` takes: a
+        stop either lands first (this start is refused, :class:`DesiredChanged`, and nothing changes) or
+        after (a normal stop). A caller that wakes an app for its own reasons passes ``if_desired="idle"``,
+        so an admin's stop is never undone by a race. Generic: no per-app rule."""
         async with self.lock(app_id):
             rec = self.get(app_id)
+            if if_desired is not None and rec.get("desired") != if_desired:
+                raise DesiredChanged(app_id, if_desired, rec.get("desired"))
             if not rec.get("installed_version") or not rec.get("image"):
                 raise ConflictError(f"{app_id} is not installed ({rec['status']})")
             if rec.get("upgrade"):
