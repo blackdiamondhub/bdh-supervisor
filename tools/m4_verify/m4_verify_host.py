@@ -11,8 +11,10 @@ Never printed: container Env, the supervisor token, the gateway token (only
 the sha256 verifier the supervisor already publishes on /gateway).
 
 usage: m4_verify_host.py <hub-lan-ip> <label>     -> one JSON document on stdout
+(m4_verify.py streams this file to the host over ssh stdin; nothing is uploaded.)
 """
 import json
+import re
 import subprocess
 import sys
 import time
@@ -151,9 +153,12 @@ PROBE = ("import socket; socket.setdefaulttimeout(3)\n"
 
 
 def resolve_probe(container_id):
-    """Does a name resolve inside the running app? Runs one python process in it; changes nothing."""
+    """Does a name resolve inside the running app? Runs one python process in it; changes nothing.
+    Only a clean exit with one of the two known answers counts; anything else is unknown (None)."""
     rc, out, err = sh("docker", "exec", container_id, "python", "-c", PROBE, timeout=20)
     out = out.strip()
+    if rc != 0:
+        return None
     if out == "RESOLVES":
         return True
     if out.startswith("NO:"):
@@ -161,21 +166,66 @@ def resolve_probe(container_id):
     return None  # the probe itself failed (no python, exec refused): unknown, never a pass
 
 
-def last_skips(rebuilds):
-    """app_id -> the newest window's skip code for it (the supervisor's /rebuilds)."""
-    out = {}
-    for w in (rebuilds or {}).get("windows") or []:   # newest first
-        for app_id, entry in (w.get("apps") or {}).items():
-            skip = entry.get("last_skip") or {}
-            if app_id not in out and skip.get("code") and not entry.get("attempts"):
-                out[app_id] = skip["code"]
-    return out
+def image_labels(ref):
+    """The image's labels, or None when it can't be inspected (unknown, never "unlabelled")."""
+    rc, out, _ = sh("docker", "image", "inspect", ref)
+    if rc != 0 or not out.strip():
+        return None
+    try:
+        return ((json.loads(out) or [{}])[0].get("Config") or {}).get("Labels") or {}
+    except (ValueError, AttributeError, IndexError):
+        return None
+
+
+def _digest(ref):
+    return ref.rsplit("@", 1)[-1] if isinstance(ref, str) and "@" in ref else None
+
+
+def last_event(rebuilds, app_id):
+    """The newest /rebuilds event for ``app_id`` across every window: a skip or an update attempt, with
+    the build it was about (``to``). A skip that names no build is tied to the build its window had
+    detected before it, if any. ``None`` when nothing is recorded."""
+    best = None
+    for w in (rebuilds or {}).get("windows") or []:
+        entry = (w.get("apps") or {}).get(app_id)
+        if not isinstance(entry, dict):
+            continue
+        cands = []
+        skip = entry.get("last_skip")
+        if isinstance(skip, dict) and skip.get("code"):
+            to, det = skip.get("to"), entry.get("detected") or {}
+            if to is None and det.get("to") and (det.get("at") or 0) <= (skip.get("at") or 0):
+                to = det["to"]
+            cands.append({"kind": "skip", "at": skip.get("at") or 0, "code": skip["code"], "to": to})
+        for a in entry.get("attempts") or []:
+            if isinstance(a, dict):
+                cands.append({"kind": "attempt", "at": a.get("at") or 0, "result": a.get("result"),
+                              "to": a.get("to")})
+        for c in cands:
+            if best is None or c["at"] > best["at"]:
+                best = c
+    return best
+
+
+def _behind(r, ev):
+    """(category, detail) for an app whose catalog has a newer build than it runs."""
+    want = _digest(r.get("catalog_image"))
+    if ev is None:
+        return PROBLEM, "lagging: a newer catalog build was not applied and nothing was recorded for it"
+    what = f"skip {ev['code']}" if ev["kind"] == "skip" else f"attempt {ev['result']}"
+    if _digest(ev.get("to")) != want:
+        return PROBLEM, f"lagging: the newest record ({what}) is about another build"
+    if ev["kind"] == "skip":
+        return NOT_YET, f"skipped ({ev['code']})"
+    if ev["result"] == "started":
+        return NOT_YET, "updating (an update to the catalog build is running)"
+    return PROBLEM, f"lagging: the update to the catalog build ended {ev['result']}"
 
 
 def categorise(records, containers, rebuilds, labels_of, probe):
     """One row per installed app: (category, detail). ``records`` = /apps, ``containers`` = brief()
-    of the bdh-app-* containers by name, ``labels_of(image) -> dict``, ``probe(container_id) -> bool|None``."""
-    skips = last_skips(rebuilds)
+    of the bdh-app-* containers by name, ``labels_of(image) -> dict | None`` (None: couldn't inspect),
+    ``probe(container_id) -> bool | None``."""
     rows = {}
     for r in sorted(records, key=lambda r: r["app_id"]):
         app_id = r["app_id"]
@@ -188,10 +238,10 @@ def categorise(records, containers, rebuilds, labels_of, probe):
             row["container_build"] = c.get("config_image")
         if running and c.get("config_image") != r.get("image"):
             cat, why = PROBLEM, "running a build that isn't the installed one"
-        elif behind and app_id in skips:
-            cat, why = NOT_YET, f"skipped ({skips[app_id]})"
+        elif r.get("status") == "failed":
+            cat, why = PROBLEM, "the supervisor reports the app failed"
         elif behind:
-            cat, why = PROBLEM, "lagging: a newer catalog build was not applied and no skip was recorded"
+            cat, why = _behind(r, last_event(rebuilds, app_id))
         elif r.get("status") not in ("installed", None) or r.get("upgrade_stage"):
             cat, why = NOT_YET, f"updating ({r.get('status')}, {r.get('upgrade_stage')})"
         elif r.get("network") == "lan":
@@ -199,7 +249,8 @@ def categorise(records, containers, rebuilds, labels_of, probe):
         elif not running:
             cat, why = NOT_YET, "stopped: hasn't run the installed build yet"
         else:
-            labelled = (labels_of(r["image"]) or {}).get(DNS_LABEL) == DNS_ISOLATED
+            labels = labels_of(r["image"])
+            labelled = None if labels is None else labels.get(DNS_LABEL) == DNS_ISOLATED
             hardened = c.get("dns") == HARDENED_DNS
             resolves = probe(c["id"])
             row.update(dns_label=labelled, dns_hardened=hardened, resolves=resolves)
@@ -207,6 +258,8 @@ def categorise(records, containers, rebuilds, labels_of, probe):
                 cat, why = PROBLEM, "the resolve probe failed to run"
             elif resolves:
                 cat, why = PROBLEM, "a name resolves inside the app"
+            elif labelled is None:
+                cat, why = PROBLEM, "couldn't inspect the image, so dns=127.0.0.1 can't be checked"
             elif labelled and not hardened:
                 cat, why = PROBLEM, "labelled image without dns=127.0.0.1"
             else:
@@ -233,8 +286,19 @@ def headroom():
     return info
 
 
+IPV4_RE = re.compile(r"^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$")
+LABEL_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def parse_args(argv):
+    """``[ip, label]``, both checked (they reach a Host header and the output only)."""
+    if len(argv) != 2 or not IPV4_RE.match(argv[0]) or not LABEL_RE.match(argv[1]):
+        raise SystemExit("usage: m4_verify_host.py <hub-lan-ipv4> <label [A-Za-z0-9_-]>")
+    return argv[0], argv[1]
+
+
 def main():
-    ip, label = sys.argv[1], sys.argv[2]
+    ip, label = parse_args(sys.argv[1:])
     cs = all_containers()
     name = lambda c: c.get("Name", "").lstrip("/")  # noqa: E731
     sup = [c for c in cs if "bdh-supervisor" in ((c.get("Config") or {}).get("Image") or "")
@@ -281,9 +345,7 @@ def main():
         rows, counts = {}, {"error": "no /apps from the supervisor"}
     else:
         by_name = {a["name"]: a for a in doc["apps"]}
-        rows, counts = categorise(records, by_name, rebuilds,
-                                  lambda img: (image_inspect(img).get("Config") or {}).get("Labels") or {},
-                                  resolve_probe)
+        rows, counts = categorise(records, by_name, rebuilds, image_labels, resolve_probe)
     doc["verification"] = rows
     dns = gw.get("dns_isolation") or hz.get("dns_isolation") or {}
     doc["summary"] = {

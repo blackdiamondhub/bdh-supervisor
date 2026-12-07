@@ -17,9 +17,9 @@ compare.
 |---|---|
 | `verified` | runs the installed build, and a name lookup inside it fails (and, for an image with the DNS label, it has `dns=127.0.0.1`) |
 | `not yet verified: stopped` | not running, so it hasn't run the installed build yet (idle on-demand, or stopped) |
-| `not yet verified: skipped` | a newer build wasn't applied on purpose; the skip code from `/rebuilds` is shown (e.g. `auto_update_off`) |
+| `not yet verified: skipped` | the newest `/rebuilds` record for the app is a skip of the very build the catalog offers; its code is shown (e.g. `auto_update_off`) |
 | `not yet verified: updating` | an install or update is in progress |
-| `problem` | runs another build, lags with no skip recorded, resolves a name, lacks `dns=127.0.0.1` on a labelled image, or the probe couldn't run |
+| `problem` | runs another build, failed, lags with no skip for the catalog build as the newest record (or the update to it failed), resolves a name, lacks `dns=127.0.0.1` on a labelled image, or a check couldn't run (probe exit, image inspect) |
 | `lan` | host network: the DNS checks don't apply |
 
 Only `verified` is a pass. `not yet verified` is neither a pass nor a problem.
@@ -35,19 +35,28 @@ gateway's token verifier (a sha256 the supervisor already publishes).
 ## Running it
 
 From a PC with ssh access to the hubs and a secret store (the `secrets` skill by default; set
-`BDH_SECRETS_CMD` to any script that prints a secret for `get <name>`):
+`BDH_SECRETS_CMD` to any command that prints a secret for `get <name>`):
 
 ```powershell
-$env:BDH_VERIFY_SITES = "mi=<ssh-dest>=<hub-lan-ip>;sp=<ssh-dest>=<hub-lan-ip>=<jump-host>"
+$env:BDH_VERIFY_SITES = "mi=<ssh-dest>=<hub-lan-ipv4>;sp=<ssh-dest>=<hub-lan-ipv4>=<jump-host>"
 $env:BDH_VERIFY_SUDO  = "<name of the secret with the hosts' sudo password>"
-.\tools\m4_verify\m4_verify.ps1 -Label before -OutDir C:\somewhere\evidence
+python tools/m4_verify/m4_verify.py --label before --out-dir C:\somewhere\evidence
 # ... rollout ...
-.\tools\m4_verify\m4_verify.ps1 -Label after -Compare before -OutDir C:\somewhere\evidence
+python tools/m4_verify/m4_verify.py --label after --compare before --out-dir C:\somewhere\evidence
 ```
 
-Or on one host directly: `sudo python3 m4_verify_host.py <hub-lan-ip> <label>` (one JSON document on stdout).
+How it reaches a host:
+- Every field is checked first: site key `[a-z0-9_-]`, ssh destination and jump host as
+  `[user@]hostname`, the hub address as IPv4, labels `[A-Za-z0-9_-]`. Anything else stops the run.
+- The remote command is always `sudo -S -p '' python3 -`, after `--`. The password line and then the
+  host script (with its two checked arguments set at the top) go over ssh's stdin. Nothing is uploaded.
+- A site whose ssh or script exits non-zero, or whose output isn't the JSON snapshot for that label
+  and address, gets **no** evidence file, and the run exits 1. Files are written whole (temp + rename).
+
+Or on one host directly: `sudo python3 m4_verify_host.py <hub-lan-ipv4> <label>` (one JSON document on stdout).
 
 Hosts and credentials are never stored here: they come from the environment and the secret store.
 The output contains container ids, image digests and LAN addresses, so keep it out of the repo.
 
-Tests: `tests/test_m4_verify_tool.py` (the categories, with fixtures; runs in CI).
+Tests: `tests/test_m4_verify_tool.py` (the categories, the driver's input checks, transfer and exit
+failures; runs in CI, no ssh or Docker).
