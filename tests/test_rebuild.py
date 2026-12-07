@@ -816,3 +816,52 @@ async def test_a_night_of_thirty_rebuilds(cfg, driver, catalog, verifier, clock)
     rec = again.apps["a07"]
     assert rec["image"] == image_for("a07", "1.0.0", "nightly-2") and rec["status"] == INSTALLED
     assert rec["rebuild_failed"] is None and again._available() == []
+
+
+# -- when the catalog build was first seen (m4_verify reads it against the windows' polls) ---------
+
+async def test_the_first_sighting_of_a_build_is_kept_until_the_build_changes(manager, catalog, clock):
+    clock.now = local_ts("2026-12-05 11:00")
+    await rebuilt(manager, catalog)
+    rec = manager.apps["hello"]
+    assert rec["catalog_image"] == OLD and rec["catalog_image_seen"] == clock.now  # the install saw its build
+    await night(manager, clock, "2026-12-05 12:00")
+    first = clock.now
+    assert rec["catalog_image"] == NEW and rec["catalog_image_seen"] == first
+    await night(manager, clock, "2026-12-05 18:00")  # the same build again: not a new sighting
+    assert rec["catalog_image_seen"] == first
+    assert manager.view(rec)["catalog_image_seen"] == first
+    await night(manager, clock)  # applied in the window: still the build first seen at noon
+    assert rec["image"] == NEW and rec["catalog_image_seen"] == first
+    catalog.builds["hello"] = "third"
+    await night(manager, clock, "2026-12-05 19:00")
+    assert rec["catalog_image"] == image_for("hello", "1.0.0", "third") and rec["catalog_image_seen"] == clock.now
+
+
+async def test_no_catalog_build_has_no_sighting_and_the_next_one_is_new(manager, catalog, clock):
+    await rebuilt(manager, catalog)
+    await night(manager, clock, "2026-12-05 12:00")
+    catalog.error = CatalogError("hello 1.0.0 was yanked: broken")
+    await night(manager, clock, "2026-12-05 13:00")
+    rec = manager.apps["hello"]
+    assert rec["catalog_image"] == "" and rec["catalog_image_seen"] is None
+    catalog.error = None
+    await night(manager, clock, "2026-12-05 14:00")
+    assert rec["catalog_image"] == NEW and rec["catalog_image_seen"] == clock.now
+
+
+async def test_a_record_from_before_the_field_gets_the_next_poll_and_keeps_it(manager, cfg, driver, catalog,
+                                                                              verifier, clock):
+    await rebuilt(manager, catalog)
+    await night(manager, clock, "2026-12-05 12:00")
+    raw = json.loads(manager.path.read_text())
+    del raw["apps"]["hello"]["catalog_image_seen"]  # what an older supervisor wrote
+    manager.path.write_text(json.dumps(raw))
+    again = Manager(cfg, driver, catalog, verifier, clock=clock)
+    assert again.apps["hello"]["catalog_image_seen"] is None
+    await night(again, clock, "2026-12-05 13:00")
+    seen = clock.now  # later than the truth (noon), never earlier
+    assert again.apps["hello"]["catalog_image_seen"] == seen
+    third = Manager(cfg, driver, catalog, verifier, clock=clock)  # persisted
+    await night(third, clock, "2026-12-05 14:00")
+    assert third.apps["hello"]["catalog_image_seen"] == seen

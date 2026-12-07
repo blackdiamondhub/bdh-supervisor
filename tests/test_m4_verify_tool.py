@@ -40,10 +40,14 @@ def test_the_tool_reads_the_supervisors_dns_label():
 # -- categories ------------------------------------------------------------------------------------
 
 def rec(app, image="new", catalog=None, network="outbound", status="installed", desired="idle", stage=None,
-        behind=False):
-    return {"app_id": app, "image": img(app, image), "catalog_image": img(app, catalog or image),
-            "network": network, "status": status, "desired": desired, "upgrade_stage": stage,
-            "rebuild_available": behind}
+        behind=False, seen=None, tz="America/Vancouver"):
+    """``seen``: catalog_image_seen; None leaves the field out (a supervisor from before it)."""
+    out = {"app_id": app, "image": img(app, image), "catalog_image": img(app, catalog or image),
+           "network": network, "status": status, "desired": desired, "upgrade_stage": stage,
+           "rebuild_available": behind, "time_zone": tz}
+    if seen is not None:
+        out["catalog_image_seen"] = seen
+    return out
 
 
 def ctr(app, image="new", running=True, dns=("127.0.0.1",)):
@@ -61,17 +65,19 @@ def attempt(result, at, to):
             "started": at, "at": at}
 
 
-def window(apps):
-    """``apps``: app id -> {"last_skip", "attempts", "detected"} (missing keys default empty)."""
-    return {"apps": {a: {"version": None, "from": None, "detected": e.get("detected"),
+def window(apps, polls=(), end=0, tz="America/Vancouver"):
+    """``apps``: app id -> {"last_skip", "attempts", "detected"} (missing keys default empty);
+    ``polls``: (at, outcome) pairs."""
+    return {"time_zone": tz, "end": end, "polls": [{"at": at, "outcome": o, "trigger": "scheduled"} for at, o in polls],
+            "apps": {a: {"version": None, "from": None, "detected": e.get("detected"),
                          "last_skip": e.get("last_skip"), "attempts": e.get("attempts", [])}
                      for a, e in apps.items()}}
 
 
-def run(records, containers, windows=(), labelled=True, resolves=False):
+def run(records, containers, windows=(), labelled=True, resolves=False, now=10_000):
     labels = (lambda image: {M.DNS_LABEL: M.DNS_ISOLATED}) if labelled is True else (
         (lambda image: {}) if labelled is False else (lambda image: None))
-    return M.categorise(records, containers, {"windows": list(windows)}, labels, lambda cid: resolves)
+    return M.categorise(records, containers, {"windows": list(windows)}, labels, lambda cid: resolves, now=now)
 
 
 def cat(rows, app):
@@ -137,6 +143,56 @@ def test_lagging_with_nothing_recorded_is_a_problem():
     rows, _ = run([rec("a", catalog="newer", behind=True)], ctr("a"))
     assert cat(rows, "a")[0] == M.PROBLEM and cat(rows, "a")[1].startswith("lagging")
 
+
+# -- a build no update window has seen yet (catalog_image_seen) ---------------------------------------
+# The morning after a window: the window (polls 100-160) skipped the build it knew of; the catalog
+# was rebuilt at 500. No window has run since, so the app waits for one: not a problem.
+EARLIER = window({"a": {"last_skip": skip("auto_update_off", 120, to=img("a", "middle"))}},
+                 polls=[(100, "no_changes"), (160, "detected")], end=200)
+
+
+def test_a_build_no_window_has_polled_since_waits_for_the_window():
+    rows, counts = run([rec("a", catalog="newer", behind=True, seen=500)], ctr("a"), [EARLIER])
+    assert cat(rows, "a")[0] == M.NOT_YET and cat(rows, "a")[1].startswith("waiting for update window")
+    assert counts == {"not yet verified: waiting for update window": 1}
+    rows, _ = run([rec("a", catalog="newer", behind=True, seen=500)], ctr("a"), [])  # no window ever
+    assert cat(rows, "a")[0] == M.NOT_YET
+    # The same history from a supervisor without the field: no way to tell, so still a problem.
+    rows, _ = run([rec("a", catalog="newer", behind=True)], ctr("a"), [EARLIER])
+    assert cat(rows, "a")[0] == M.PROBLEM and "another build" in cat(rows, "a")[1]
+
+
+def test_a_window_that_polled_after_the_sighting_and_did_nothing_is_a_problem():
+    later = window({}, polls=[(3600, "detected"), (3700, "no_changes")], end=4000)
+    rows, _ = run([rec("a", catalog="newer", behind=True, seen=500)], ctr("a"), [EARLIER, later], now=5000)
+    assert cat(rows, "a")[0] == M.PROBLEM and "recorded neither an update nor a skip" in cat(rows, "a")[1]
+
+
+def test_a_window_still_open_is_still_waiting():
+    open_now = window({}, polls=[(3600, "detected")], end=7200)
+    rows, _ = run([rec("a", catalog="newer", behind=True, seen=500)], ctr("a"), [open_now], now=4000)
+    assert cat(rows, "a")[0] == M.NOT_YET and "open" in cat(rows, "a")[1]
+    rows, _ = run([rec("a", catalog="newer", behind=True, seen=500)], ctr("a"), [open_now], now=8000)
+    assert cat(rows, "a")[0] == M.PROBLEM  # the same window once it has closed
+
+
+def test_only_a_poll_that_read_the_catalog_in_the_apps_own_window_counts():
+    failed = window({}, polls=[(3600, "fetch_failed")], end=4000)
+    other_tz = window({}, polls=[(3600, "detected")], end=4000, tz="Europe/Paris")
+    for w in (failed, other_tz):
+        rows, _ = run([rec("a", catalog="newer", behind=True, seen=500)], ctr("a"), [w], now=5000)
+        assert cat(rows, "a")[0] == M.NOT_YET, w
+
+
+def test_a_record_about_the_build_decides_whatever_the_sighting():
+    w = window({"a": {"last_skip": skip("auto_update_off", 3650, to=img("a", "newer"))}},
+               polls=[(3600, "detected")], end=4000)
+    rows, _ = run([rec("a", catalog="newer", behind=True, seen=500)], ctr("a"), [w], now=5000)
+    assert cat(rows, "a") == (M.NOT_YET, "skipped (auto_update_off)")
+    w = window({"a": {"attempts": [attempt("failed", 3650, img("a", "newer"))]}},
+               polls=[(3600, "detected")], end=4000)
+    rows, _ = run([rec("a", catalog="newer", behind=True, seen=500)], ctr("a"), [w], now=5000)
+    assert cat(rows, "a") == (M.PROBLEM, "lagging: the update to the catalog build ended failed")
 
 def test_running_another_build_or_failed_is_a_problem():
     assert cat(run([rec("a", desired="running")], ctr("a", image="old"))[0], "a")[0] == M.PROBLEM

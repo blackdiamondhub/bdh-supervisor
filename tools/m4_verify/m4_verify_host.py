@@ -207,25 +207,65 @@ def last_event(rebuilds, app_id):
     return best
 
 
-def _behind(r, ev):
-    """(category, detail) for an app whose catalog has a newer build than it runs."""
+# A poll that read the catalog (a fetch_failed poll saw nothing).
+SEEING_POLLS = ("no_changes", "detected", "applied")
+
+
+def window_polls_since(rebuilds, r, since, now):
+    """(polls, open): the times of the update-window polls for ``r``'s time zone that read the catalog at
+    or after ``since``, and whether such a window is still open at ``now``."""
+    tz = r.get("time_zone")
+    polls, still_open = [], False
+    for w in (rebuilds or {}).get("windows") or []:
+        if tz and w.get("time_zone") and w["time_zone"] != tz:
+            continue
+        mine = [p.get("at") or 0 for p in w.get("polls") or []
+                if isinstance(p, dict) and p.get("outcome") in SEEING_POLLS and (p.get("at") or 0) >= since]
+        polls += mine
+        if mine and (w.get("end") or 0) > now:
+            still_open = True
+    return sorted(polls), still_open
+
+
+def _iso(ts):
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts))
+
+
+def _behind(r, ev, rebuilds, now):
+    """(category, detail) for an app whose catalog has a newer build than it runs.
+
+    A record about this build decides it (skip or running update: not yet; an update that ended
+    otherwise: problem). Without one, ``catalog_image_seen`` (when the supervisor first saw the
+    build) says whether an update window has polled since: none has -> not yet, waiting for the
+    window; one has and recorded nothing for the build -> problem. A supervisor without the field
+    gets the old answer: no record about this build is a problem."""
     want = _digest(r.get("catalog_image"))
+    if ev is not None and _digest(ev.get("to")) == want:
+        if ev["kind"] == "skip":
+            return NOT_YET, f"skipped ({ev['code']})"
+        if ev["result"] == "started":
+            return NOT_YET, "updating (an update to the catalog build is running)"
+        return PROBLEM, f"lagging: the update to the catalog build ended {ev['result']}"
+    seen = r.get("catalog_image_seen")
+    if isinstance(seen, (int, float)) and not isinstance(seen, bool):
+        polls, still_open = window_polls_since(rebuilds, r, seen, now)
+        if not polls:
+            return NOT_YET, f"waiting for update window (build first seen {_iso(seen)})"
+        if still_open:
+            return NOT_YET, f"waiting for update window (open; build first seen {_iso(seen)})"
+        return PROBLEM, (f"lagging: an update window polled at {_iso(polls[0])}, after the build was first "
+                         f"seen ({_iso(seen)}), and recorded neither an update nor a skip for it")
     if ev is None:
         return PROBLEM, "lagging: a newer catalog build was not applied and nothing was recorded for it"
     what = f"skip {ev['code']}" if ev["kind"] == "skip" else f"attempt {ev['result']}"
-    if _digest(ev.get("to")) != want:
-        return PROBLEM, f"lagging: the newest record ({what}) is about another build"
-    if ev["kind"] == "skip":
-        return NOT_YET, f"skipped ({ev['code']})"
-    if ev["result"] == "started":
-        return NOT_YET, "updating (an update to the catalog build is running)"
-    return PROBLEM, f"lagging: the update to the catalog build ended {ev['result']}"
+    return PROBLEM, f"lagging: the newest record ({what}) is about another build"
 
 
-def categorise(records, containers, rebuilds, labels_of, probe):
+def categorise(records, containers, rebuilds, labels_of, probe, now=None):
     """One row per installed app: (category, detail). ``records`` = /apps, ``containers`` = brief()
     of the bdh-app-* containers by name, ``labels_of(image) -> dict | None`` (None: couldn't inspect),
-    ``probe(container_id) -> bool | None``."""
+    ``probe(container_id) -> bool | None``, ``now`` the time to judge open windows by (default: now)."""
+    now = time.time() if now is None else now
     rows = {}
     for r in sorted(records, key=lambda r: r["app_id"]):
         app_id = r["app_id"]
@@ -241,7 +281,7 @@ def categorise(records, containers, rebuilds, labels_of, probe):
         elif r.get("status") == "failed":
             cat, why = PROBLEM, "the supervisor reports the app failed"
         elif behind:
-            cat, why = _behind(r, last_event(rebuilds, app_id))
+            cat, why = _behind(r, last_event(rebuilds, app_id), rebuilds, now)
         elif r.get("status") not in ("installed", None) or r.get("upgrade_stage"):
             cat, why = NOT_YET, f"updating ({r.get('status')}, {r.get('upgrade_stage')})"
         elif r.get("network") == "lan":

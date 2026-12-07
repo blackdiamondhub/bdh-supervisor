@@ -46,13 +46,18 @@ PUBLIC_FIELDS = (
     # admitted rebuild is installing and the build that last failed.
     "auto_update", "time_zone", "rebuild_available", "catalog_image", "rebuild_blocked",
     "rebuild_target", "rebuild_failed", "last_catalog_poll",
+    # When a poll (or an install) first saw the build that catalog_image names now: None while
+    # there is none. A report reads it against the update windows' polls in /rebuilds, to tell
+    # "no window has run since" from "a window ran and did nothing".
+    "catalog_image_seen",
     # Hub M2: the token generation the hub paired with the build (expect_image), and whether the hub
     # drives this app's builds (no autonomous rebuild: the nightly pass only reports one).
     "generation", "hub_builds",
 )
 REBUILD_DEFAULTS = {"auto_update": True, "pinned": False, "rebuild_available": None, "catalog_image": "",
                     "rebuild_blocked": "", "rebuild_target": None, "rebuild_failed": None,
-                    "last_catalog_poll": None, "generation": None, "hub_builds": False}
+                    "last_catalog_poll": None, "catalog_image_seen": None, "generation": None,
+                    "hub_builds": False}
 # Docker inspections (an app's state, whether it has containers) run on their own small pool, apart
 # from the threads stop, update and uninstall use, so stalled ones can never starve those. A caller
 # that finds every thread busy waits at most INSPECT_SLOT_WAIT for one to free (healthy inspections take
@@ -238,6 +243,15 @@ MUTATING_DRIVER_CALLS = frozenset({"pull", "snapshot", "restore", "gc", "start",
 # waits for them. tests/test_locks.py enforces both lists.
 SHARED_DRIVER_CALLS = frozenset({"prepare", "refresh_companions", "gateway_tick", "rotate_gateway_token",
                                  "retry_gateway"})
+
+
+def note_catalog_image(rec, image, now):
+    """Set ``catalog_image``; ``catalog_image_seen`` moves only when the build changes. A record from
+    before the field gets the first poll after the upgrade (later than the truth, never earlier)."""
+    if not image:
+        rec.update({"catalog_image": "", "catalog_image_seen": None})
+    elif image != rec.get("catalog_image") or rec.get("catalog_image_seen") is None:
+        rec.update({"catalog_image": image, "catalog_image_seen": now})
 
 
 class Manager:
@@ -1192,8 +1206,9 @@ class Manager:
             "manifest": up.get("manifest") or {}, "upgrade": None, "status": INSTALLED, "error": "",
             "failures": 0, "next_start": 0,
             "rebuild_failed": None, "rebuild_target": None, "rebuild_available": False,
-            "rebuild_blocked": "", "catalog_image": ref.image, "failed_version": None,
+            "rebuild_blocked": "", "failed_version": None,
         })
+        note_catalog_image(rec, ref.image, self.clock())
         restart = rec.get("desired") == RUNNING or rec["manifest"].get("lifecycle") == "always"
         if restart:
             self._want_start(rec, save=False)
@@ -1927,14 +1942,16 @@ class Manager:
                                          rec.get("manifest") or {})
             except CatalogError as exc:
                 log.info("catalog poll: %s %s: %s", app_id, rec["installed_version"], exc)
-                rec.update({"rebuild_available": None, "rebuild_blocked": "unknown", "catalog_image": ""})
+                rec.update({"rebuild_available": None, "rebuild_blocked": "unknown"})
+                note_catalog_image(rec, "", now)
             else:
                 if widened is not None and chk["blocked"]:
                     widened[app_id] = list(chk.get("widened") or [])
                 image = chk["ref"].image
                 differs = not same_image(rec["image"], image, self.cfg.accepted_prefixes)
                 rec.update({"rebuild_available": differs and not chk["blocked"],
-                            "rebuild_blocked": chk["blocked"] if differs else "", "catalog_image": image})
+                            "rebuild_blocked": chk["blocked"] if differs else ""})
+                note_catalog_image(rec, image, now)
             rec["last_catalog_poll"] = now
         self.save()
         available = self._available()
