@@ -90,6 +90,13 @@ class InstallRequest(BaseModel):
         return v
 
 
+class StartRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    if_desired: Literal["idle", "stopped", "running"] | None = Field(
+        None, description="Start only if the app's desired state is this one (409 desired_changed otherwise).")
+
+
 class HoldRequest(BaseModel):
     model_config = {"extra": "forbid"}
 
@@ -266,7 +273,10 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
                 # 3 = a connector's container starts only with the token paired with its build, a
                 # version change waits for a pending stage (409 stage_pending), and every write
                 # carries an operation id whose outcome GET /ops/{op} tells (POST .../dead gives one up).
-                "paired_builds": 3}
+                "paired_builds": 3,
+                # Capability flag (hub M8): POST /apps/{id}/start takes {"if_desired": ...}, compared
+                # under the app's lock (409 desired_changed); the hub's wakes need it.
+                "conditional_start": 1}
 
     @app.get("/ops/{op}")
     async def op_status(op: str):
@@ -339,8 +349,8 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
         return await manager.delete_data(app_id, body.generation)
 
     @app.post("/apps/{app_id}/start")
-    async def start(app_id: str = Depends(app_id_param), wait: bool = True):
-        return await manager.start(app_id, wait=wait)
+    async def start(body: StartRequest | None = None, app_id: str = Depends(app_id_param), wait: bool = True):
+        return await manager.start(app_id, wait=wait, if_desired=body.if_desired if body else None)
 
     @app.post("/apps/{app_id}/stop")
     async def stop(app_id: str = Depends(app_id_param)):
