@@ -48,8 +48,13 @@ python tools/m4_verify/m4_verify.py --label after --compare before --out-dir C:\
 How it reaches a host:
 - Every field is checked first: site key `[a-z0-9_-]`, ssh destination and jump host as
   `[user@]hostname`, the hub address as IPv4, labels `[A-Za-z0-9_-]`. Anything else stops the run.
-- The remote command is always `sudo -S -p '' python3 -`, after `--`. The password line and then the
-  host script (with its two checked arguments set at the top) go over ssh's stdin. Nothing is uploaded.
+- The remote command is a constant, after `--`: `sudo -S -k -p '' python3 -c '<BOOT>'`. Down ssh's stdin
+  go the password line, a fixed sentinel line, then the host script (with its two checked arguments set
+  at the top). Nothing is uploaded. `-k` makes sudo always read the password line, even with cached
+  credentials; where sudo asks for nothing (NOPASSWD) the line reaches python, and BOOT (a constant)
+  drops everything before the sentinel, so the password is never run as code.
+- Remote stderr is never shown. A failure prints the exit code and only BOOT's fixed
+  `M4VERIFY-ERROR: <type> at line <n>` line (password redacted). Output containing the password is refused.
 - A site whose ssh or script exits non-zero, or whose output isn't the JSON snapshot for that label
   and address, gets **no** evidence file, and the run exits 1. Files are written whole (temp + rename).
 
@@ -58,5 +63,8 @@ Or on one host directly: `sudo python3 m4_verify_host.py <hub-lan-ipv4> <label>`
 Hosts and credentials are never stored here: they come from the environment and the secret store.
 The output contains container ids, image digests and LAN addresses, so keep it out of the repo.
 
-Tests: `tests/test_m4_verify_tool.py` (the categories, the driver's input checks, transfer and exit
-failures; runs in CI, no ssh or Docker).
+Tests: `tests/test_m4_verify_tool.py` (the categories, the driver's input checks, framing, transfer and
+exit failures; runs in CI, no ssh or Docker). `tests/test_m4_verify_sudo.py` runs the real remote
+command under real sudo (password required, NOPASSWD, cached credentials, wrong password) and checks
+the password never reaches stdout, stderr or evidence; it needs root and sudo, so run it in a
+throwaway container: `sh tools/m4_verify/sudo_check.sh` (Docker).

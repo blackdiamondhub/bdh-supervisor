@@ -217,14 +217,16 @@ def test_the_remote_command_is_a_constant_after_double_dash():
     site = D.parse_sites(GOOD)[1]
     argv = D.ssh_argv(site)
     assert argv[-3:] == ["--", "user@hub-b.lan", D.REMOTE] and argv[argv.index("-J") + 1] == "jump-1"
-    assert D.REMOTE == "sudo -S -p '' python3 -"
+    assert D.REMOTE.startswith("sudo -S -k -p '' python3 -c '") and D.REMOTE.endswith("'")
+    assert "'" not in D.BOOT                                   # BOOT stays one single-quoted shell word
+    compile(D.BOOT, "boot", "exec")
 
 
-def test_the_payload_is_the_password_then_runnable_python_with_checked_args():
+def test_the_payload_is_the_password_then_the_sentinel_then_runnable_python():
     site = D.parse_sites(GOOD)[0]
     data = D.payload("pw", site, "after", (TOOLS / "m4_verify_host.py").read_text()).decode()
-    first, rest = data.split("\n", 1)
-    assert first == "pw"
+    first, sentinel, rest = data.split("\n", 2)
+    assert (first, sentinel) == ("pw", D.SENTINEL)
     compile(rest, "payload", "exec")                          # the script still parses as sent
     header = rest.split("\n", 2)
     assert header[0] == "import sys" and header[1].startswith("sys.argv = ")
@@ -232,6 +234,51 @@ def test_the_payload_is_the_password_then_runnable_python_with_checked_args():
     assert header[2].startswith("#!/usr/bin/env python3")
     with pytest.raises(D.VerifyError):
         D.payload("pw\nrm -rf /", site, "after", "")
+
+
+DUMMY = "dummy-PW_7q'\"$(x);import os"
+ECHO = "import json, sys\nprint(json.dumps({'argv': sys.argv[1:]}))\n"
+
+
+def boot(data):
+    """BOOT as python3 runs it on a host where sudo asked nothing (NOPASSWD): it gets the password line."""
+    import sys as _sys
+    return subprocess.run([_sys.executable, "-c", D.BOOT], input=data, capture_output=True, timeout=30)
+
+
+def test_boot_never_runs_the_password_line_as_code():
+    site = D.parse_sites(GOOD)[0]
+    p = boot(D.payload(DUMMY, site, "after", ECHO))
+    assert p.returncode == 0 and json.loads(p.stdout) == {"argv": ["10.0.0.10", "after-mi"]}
+    assert DUMMY.encode() not in p.stdout + p.stderr and b"dummy-PW" not in p.stdout + p.stderr
+
+
+@pytest.mark.parametrize("script,rc,line", [
+    ("raise RuntimeError('detail ' + open('/etc/hostname').read())\n", 98, "RuntimeError at line 3"),
+    ("def (:\n", 98, "SyntaxError at line"),
+    ("import sys\nsys.exit(3)\n", 3, None),
+])
+def test_boot_reports_only_a_fixed_line(script, rc, line):
+    site = D.parse_sites(GOOD)[0]
+    p = boot(D.payload(DUMMY, site, "after", script))
+    err = p.stderr.decode()
+    assert p.returncode == rc and b"dummy-PW" not in p.stdout + p.stderr
+    if line:
+        assert err.startswith(D.ERR_TAG) and line in err and "detail" not in err and len(err.splitlines()) == 1
+
+
+def test_boot_without_a_frame_runs_nothing():
+    p = boot(f"{DUMMY}\nprint('ran')\n".encode())
+    assert p.returncode == 97 and p.stdout == b"" and b"dummy-PW" not in p.stderr
+
+
+def test_remote_stderr_and_password_bearing_output_never_reach_the_user(tmp_path):
+    mi, sp = D.parse_sites(GOOD)
+    leak = f"  File \"<stdin>\", line 1\n    s3cret-pw\nSyntaxError: invalid syntax\n{D.ERR_TAG} s3cret-pw x\n"
+    runner = Runner((1, b"", leak.encode()), (0, json.dumps(snapshot("after", sp, note="s3cret-pw")).encode(), b""))
+    rc, text = go(tmp_path, runner)
+    assert rc == 1 and "s3cret-pw" not in text and "<redacted>" in text and "SyntaxError" not in text
+    assert "contains the sudo password" in text and not list(tmp_path.iterdir())
 
 
 def snapshot(label, site, **kw):

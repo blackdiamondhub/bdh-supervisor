@@ -10,10 +10,12 @@ Nothing here names a host or holds a secret:
   python tools/m4_verify/m4_verify.py --label before [--out-dir DIR]
   python tools/m4_verify/m4_verify.py --label after --compare before
 
-Every field is checked before use. The remote command is a constant (``sudo -S -p '' python3 -``):
-the password, then the host script with its two checked arguments, go over ssh's stdin, so nothing
-is uploaded and nothing from the environment reaches a remote shell. A site whose ssh or script exits
-non-zero, or whose output isn't the snapshot asked for, writes no evidence and makes the run fail.
+Every field is checked before use. The remote command is a constant (``sudo -S -k -p '' python3 -c BOOT``):
+the password, a sentinel line, then the host script with its two checked arguments go over ssh's stdin,
+so nothing is uploaded, nothing from the environment reaches a remote shell, and the password is never
+run as code even where sudo doesn't ask for it. Remote stderr is never forwarded, only BOOT's fixed error
+line. A site whose ssh or script exits non-zero, or whose output isn't the snapshot asked for, writes no
+evidence and makes the run fail.
 """
 import argparse
 import json
@@ -27,8 +29,34 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 HOST_SCRIPT = HERE / "m4_verify_host.py"
-REMOTE = "sudo -S -p '' python3 -"
 TIMEOUT = 600
+
+# The stream down ssh's stdin is: the sudo password line, SENTINEL, then the host script. sudo -S -k always
+# asks (ignoring cached credentials) and reads the first line byte by byte. Where sudo asks nothing
+# (NOPASSWD), the password line reaches python instead, so python never runs stdin as code: BOOT, a
+# constant, drops everything up to SENTINEL and runs only what follows. On failure BOOT prints one fixed
+# "M4VERIFY-ERROR:" line (exception type and line, never a message); the driver forwards nothing else.
+SENTINEL = "#@@M4VERIFY-BEGIN-8c1f0b6e@@"
+ERR_TAG = "M4VERIFY-ERROR:"
+BOOT = (
+    "import sys,traceback\n"
+    "d=b\"\\n\"+sys.stdin.buffer.read()\n"
+    f"m=b\"\\n{SENTINEL}\\n\"\n"
+    "i=d.find(m)\n"
+    "if i<0:\n"
+    f" sys.stderr.write(\"{ERR_TAG} no frame\\n\");sys.exit(97)\n"
+    "s=d[i+len(m):]\n"
+    "del d\n"
+    "try:\n"
+    " exec(compile(s,\"m4_verify_host.py\",\"exec\"),{\"__name__\":\"__main__\"})\n"
+    "except SystemExit:\n"
+    " raise\n"
+    "except BaseException as e:\n"
+    " t=traceback.extract_tb(e.__traceback__)\n"
+    f" sys.stderr.write(\"{ERR_TAG} %s at line %s\\n\"%(type(e).__name__,t[-1].lineno if t else 0))\n"
+    " sys.exit(98)\n"
+)
+REMOTE = f"sudo -S -k -p '' python3 -c '{BOOT}'"
 
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,15}$")
 LABEL_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
@@ -88,12 +116,20 @@ def ssh_argv(site):
 
 
 def payload(password, site, label, script):
-    """What goes down ssh's stdin: the sudo password line, then the host script with its arguments
-    set first (both checked; they can't leave the string literal)."""
+    """What goes down ssh's stdin: the sudo password line, SENTINEL, then the host script with its
+    arguments set first (both checked; they can't leave the string literal)."""
     if "\n" in password or "\r" in password:
         raise VerifyError("the sudo password has a line break")
     argv = json.dumps(["m4_verify_host.py", site.ip, f"{label}-{site.key}"])
-    return (password + "\n" + f"import sys\nsys.argv = {argv}\n" + script).encode()
+    return (password + "\n" + SENTINEL + "\n" + f"import sys\nsys.argv = {argv}\n" + script).encode()
+
+
+def failure_detail(stderr, password):
+    """Only BOOT's fixed error lines, with the password removed in case one ever contains it."""
+    text = (stderr or b"").decode("utf-8", "replace")
+    lines = [line.strip() for line in text.splitlines() if line.startswith(ERR_TAG)][-2:]
+    out = " | ".join(lines)
+    return out.replace(password, "<redacted>") if password else out
 
 
 def run_site(site, label, password, script, runner=subprocess.run):
@@ -104,9 +140,10 @@ def run_site(site, label, password, script, runner=subprocess.run):
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise VerifyError(f"{site.key}: ssh didn't run: {type(exc).__name__}") from None
     if p.returncode != 0:
-        err = (p.stderr or b"").decode("utf-8", "replace")
-        err = " | ".join(line for line in err.splitlines()[-5:] if "sudo" not in line.lower())[-300:]
-        raise VerifyError(f"{site.key}: exit {p.returncode}: {err}")
+        detail = failure_detail(p.stderr, password) or "sudo refused, or ssh/python failed (stderr not shown)"
+        raise VerifyError(f"{site.key}: exit {p.returncode}: {detail}")
+    if password and password.encode() in (p.stdout or b""):
+        raise VerifyError(f"{site.key}: the output contains the sudo password; refused")
     try:
         doc = json.loads(p.stdout)
     except ValueError:
