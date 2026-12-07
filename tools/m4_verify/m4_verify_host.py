@@ -125,6 +125,13 @@ def supervisor_api():
     return {"error": f"rc={rc}", "stderr": err}
 
 
+def rebuilds_from(api):
+    """The /rebuilds history from supervisor_api(), or None when it couldn't be read (never an empty
+    history: no windows reads as "no window has polled yet")."""
+    body = (api.get("/rebuilds") or {}).get("json")
+    return body if isinstance(body, dict) else None
+
+
 def broker_sources(hours=6):
     """Q8 read-only: which source addresses the hub's broker sees (Daphne access log)."""
     rc, out, _ = sh("sh", "-c", f"docker logs --since {hours}h {HUB} 2>&1 | grep _broker/rpc/", timeout=120)
@@ -207,20 +214,23 @@ def last_event(rebuilds, app_id):
     return best
 
 
-# A poll that read the catalog (a fetch_failed poll saw nothing).
+# A poll that read the catalog (a fetch_failed poll saw nothing) and could apply what it found: only
+# "scheduled" polls apply; startup and refresh polls only detect (the supervisor enforces it).
 SEEING_POLLS = ("no_changes", "detected", "applied")
+APPLYING_TRIGGERS = ("scheduled",)
 
 
 def window_polls_since(rebuilds, r, since, now):
-    """(polls, open): the times of the update-window polls for ``r``'s time zone that read the catalog at
-    or after ``since``, and whether such a window is still open at ``now``."""
+    """(polls, open): the times of the update-window polls for ``r``'s time zone that read the catalog
+    and could apply, at or after ``since``, and whether such a window is still open at ``now``."""
     tz = r.get("time_zone")
     polls, still_open = [], False
     for w in (rebuilds or {}).get("windows") or []:
         if tz and w.get("time_zone") and w["time_zone"] != tz:
             continue
         mine = [p.get("at") or 0 for p in w.get("polls") or []
-                if isinstance(p, dict) and p.get("outcome") in SEEING_POLLS and (p.get("at") or 0) >= since]
+                if isinstance(p, dict) and p.get("outcome") in SEEING_POLLS
+                and p.get("trigger") in APPLYING_TRIGGERS and (p.get("at") or 0) >= since]
         polls += mine
         if mine and (w.get("end") or 0) > now:
             still_open = True
@@ -280,6 +290,8 @@ def categorise(records, containers, rebuilds, labels_of, probe, now=None):
             cat, why = PROBLEM, "running a build that isn't the installed one"
         elif r.get("status") == "failed":
             cat, why = PROBLEM, "the supervisor reports the app failed"
+        elif behind and rebuilds is None:
+            cat, why = PROBLEM, "update history unavailable: /rebuilds couldn't be read"
         elif behind:
             cat, why = _behind(r, last_event(rebuilds, app_id), rebuilds, now)
         elif r.get("status") not in ("installed", None) or r.get("upgrade_stage"):
@@ -380,7 +392,7 @@ def main():
     gw = (doc["supervisor_api"].get("/gateway") or {}).get("json") or {}
     hz = (doc["supervisor_api"].get("/healthz") or {}).get("json") or {}
     records = ((doc["supervisor_api"].get("/apps") or {}).get("json") or {}).get("apps")
-    rebuilds = (doc["supervisor_api"].get("/rebuilds") or {}).get("json") or {}
+    rebuilds = rebuilds_from(doc["supervisor_api"])
     if records is None:
         rows, counts = {}, {"error": "no /apps from the supervisor"}
     else:

@@ -67,8 +67,9 @@ def attempt(result, at, to):
 
 def window(apps, polls=(), end=0, tz="America/Vancouver"):
     """``apps``: app id -> {"last_skip", "attempts", "detected"} (missing keys default empty);
-    ``polls``: (at, outcome) pairs."""
-    return {"time_zone": tz, "end": end, "polls": [{"at": at, "outcome": o, "trigger": "scheduled"} for at, o in polls],
+    ``polls``: (at, outcome[, trigger]) tuples (trigger defaults to "scheduled")."""
+    return {"time_zone": tz, "end": end,
+            "polls": [{"at": p[0], "outcome": p[1], "trigger": p[2] if len(p) > 2 else "scheduled"} for p in polls],
             "apps": {a: {"version": None, "from": None, "detected": e.get("detected"),
                          "last_skip": e.get("last_skip"), "attempts": e.get("attempts", [])}
                      for a, e in apps.items()}}
@@ -193,6 +194,56 @@ def test_a_record_about_the_build_decides_whatever_the_sighting():
                polls=[(3600, "detected")], end=4000)
     rows, _ = run([rec("a", catalog="newer", behind=True, seen=500)], ctr("a"), [w], now=5000)
     assert cat(rows, "a") == (M.PROBLEM, "lagging: the update to the catalog build ended failed")
+
+
+def test_only_a_poll_that_could_apply_counts():
+    """Startup and refresh polls only detect; a window they alone polled still waits."""
+    detect_only = window({}, polls=[(3600, "detected", "startup"), (3650, "no_changes", "refresh")], end=4000)
+    rows, _ = run([rec("a", catalog="newer", behind=True, seen=500)], ctr("a"), [detect_only], now=5000)
+    assert cat(rows, "a")[0] == M.NOT_YET and cat(rows, "a")[1].startswith("waiting for update window"), rows
+    scheduled = window({}, polls=[(3600, "detected", "startup"), (3700, "no_changes")], end=4000)
+    rows, _ = run([rec("a", catalog="newer", behind=True, seen=500)], ctr("a"), [scheduled], now=5000)
+    assert cat(rows, "a")[0] == M.PROBLEM and "polled at" in cat(rows, "a")[1], rows
+
+
+def test_an_unreadable_history_is_reported_not_waited_on():
+    api = {"/apps": {"json": {"apps": []}}, "/rebuilds": {"error": "SupervisorError", "detail": "503"}}
+    assert M.rebuilds_from(api) is None
+    assert M.rebuilds_from({}) is None and M.rebuilds_from({"/rebuilds": {"json": None}}) is None
+    assert M.rebuilds_from({"/rebuilds": {"json": {"windows": []}}}) == {"windows": []}
+    labels = lambda image: {M.DNS_LABEL: M.DNS_ISOLATED}  # noqa: E731
+    rows, _ = M.categorise([rec("a", catalog="newer", behind=True, seen=500), rec("b", desired="running")],
+                           {**ctr("a"), **ctr("b")}, None, labels, lambda cid: False, now=5000)
+    assert cat(rows, "a") == (M.PROBLEM, "update history unavailable: /rebuilds couldn't be read")
+    assert cat(rows, "b")[0] == M.VERIFIED  # an app that isn't behind doesn't need the history
+    rows, _ = M.categorise([rec("a", catalog="newer", behind=True, seen=500)], ctr("a"), {"windows": []},
+                           labels, lambda cid: False, now=5000)
+    assert cat(rows, "a")[0] == M.NOT_YET  # an empty, readable history: no window yet
+
+
+async def test_the_poll_that_finds_a_build_has_seen_it(cfg, driver, catalog, verifier, clock):
+    """The supervisor's sighting and its poll record share one time, so the window poll that found
+    the build counts for it however long the catalog read took."""
+    from bdh_supervisor.manager import Manager
+
+    from .test_rebuild import NIGHT, night, rebuilt
+
+    manager = Manager(cfg, driver, catalog, verifier, clock=clock)
+    try:
+        await rebuilt(manager, catalog)
+        catalog.clock, catalog.load_delay = clock, 30
+        await night(manager, clock, NIGHT)
+        assert manager.history.flush(5)
+        view = manager.history.view()
+        rec = manager.view(manager.apps["hello"])
+        (win,) = view["windows"]
+        (poll,) = win["polls"]
+        assert poll["trigger"] == "scheduled" and rec["catalog_image_seen"] == poll["at"] < clock.now
+        polls, _ = M.window_polls_since(view, rec, rec["catalog_image_seen"], clock.now)
+        assert polls == [poll["at"]]
+    finally:
+        manager.history.close(0.5)
+
 
 def test_running_another_build_or_failed_is_a_problem():
     assert cat(run([rec("a", desired="running")], ctr("a", image="old"))[0], "a")[0] == M.PROBLEM

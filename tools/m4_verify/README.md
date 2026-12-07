@@ -19,8 +19,8 @@ compare.
 | `not yet verified: stopped` | not running, so it hasn't run the installed build yet (idle on-demand, or stopped) |
 | `not yet verified: skipped` | the newest `/rebuilds` record for the app is a skip of the very build the catalog offers; its code is shown (e.g. `auto_update_off`) |
 | `not yet verified: updating` | an install or update is in progress |
-| `not yet verified` (waiting for update window) | the catalog offers a newer build than the app runs, and no update window has read the catalog since the supervisor first saw that build (`catalog_image_seen`), or the window is still open |
-| `problem` | runs another build, failed, lags (an update window read the catalog after the build was first seen and recorded neither an update nor a skip; on a supervisor without `catalog_image_seen`, any lag with no skip as the newest record), the update to it failed, resolves a name, lacks `dns=127.0.0.1` on a labelled image, or a check couldn't run (probe exit, image inspect) |
+| `not yet verified` (waiting for update window) | the catalog offers a newer build than the app runs, and no update window has read the catalog in a poll that could apply it (a `scheduled` poll; startup and refresh polls only detect) since the supervisor first saw that build (`catalog_image_seen`, stamped with the time of the poll that found it), or that window is still open |
+| `problem` | runs another build, failed, lags (an update window read the catalog after the build was first seen and recorded neither an update nor a skip; on a supervisor without `catalog_image_seen`, any lag with no skip as the newest record), the update to it failed, resolves a name, lacks `dns=127.0.0.1` on a labelled image, or a check couldn't run (probe exit, image inspect, or `/rebuilds` unreadable for an app behind the catalog: "update history unavailable") |
 | `lan` | host network: the DNS checks don't apply |
 
 Only `verified` is a pass. `not yet verified` is neither a pass nor a problem.

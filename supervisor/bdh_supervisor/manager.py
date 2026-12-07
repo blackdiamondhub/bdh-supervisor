@@ -1880,6 +1880,9 @@ class Manager:
         ``trigger`` (startup, refresh, scheduled) only labels them there.
         """
         trigger = trigger or ("scheduled" if apply else "refresh")
+        # The history's contract (m4_verify relies on it): "scheduled" polls, and only they, may apply.
+        if (trigger == "scheduled") != bool(apply):
+            raise ValueError(f"a {trigger!r} poll {'may' if apply else 'may not'} apply")
         polled_at = self.clock()
         opened = self._open_windows(polled_at)
         try:
@@ -1892,7 +1895,9 @@ class Manager:
             return {"rebuild_available": self._available(), "error": str(exc)}
         fetched_at = self.clock()
         widened = {}
-        available = self._detect(data, widened)
+        # A build is first seen at this poll's own time, the one its history record carries, so
+        # the poll that found it counts as having seen it however long the catalog read took.
+        available = self._detect(data, widened, seen_at=polled_at)
         self.last_poll = self.clock()
         self._emit_detected(opened, widened)
         # Per window: what this poll found there, then what the pass actually did there.
@@ -1932,8 +1937,9 @@ class Manager:
     def _available(self):
         return sorted(a for a, rec in self.apps.items() if rec.get("rebuild_available"))
 
-    def _detect(self, data, widened=None):
+    def _detect(self, data, widened=None, seen_at=None):
         now = self.clock()
+        seen_at = now if seen_at is None else seen_at
         for app_id, rec in sorted(self.apps.items()):
             if not rec.get("installed_version") or not rec.get("image"):
                 continue
@@ -1943,7 +1949,7 @@ class Manager:
             except CatalogError as exc:
                 log.info("catalog poll: %s %s: %s", app_id, rec["installed_version"], exc)
                 rec.update({"rebuild_available": None, "rebuild_blocked": "unknown"})
-                note_catalog_image(rec, "", now)
+                note_catalog_image(rec, "", seen_at)
             else:
                 if widened is not None and chk["blocked"]:
                     widened[app_id] = list(chk.get("widened") or [])
@@ -1951,7 +1957,7 @@ class Manager:
                 differs = not same_image(rec["image"], image, self.cfg.accepted_prefixes)
                 rec.update({"rebuild_available": differs and not chk["blocked"],
                             "rebuild_blocked": chk["blocked"] if differs else ""})
-                note_catalog_image(rec, image, now)
+                note_catalog_image(rec, image, seen_at)
             rec["last_catalog_poll"] = now
         self.save()
         available = self._available()

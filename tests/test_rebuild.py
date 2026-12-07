@@ -865,3 +865,24 @@ async def test_a_record_from_before_the_field_gets_the_next_poll_and_keeps_it(ma
     third = Manager(cfg, driver, catalog, verifier, clock=clock)  # persisted
     await night(third, clock, "2026-12-05 14:00")
     assert third.apps["hello"]["catalog_image_seen"] == seen
+
+
+async def test_only_scheduled_polls_apply(manager, catalog, clock):
+    """The history's contract m4_verify relies on: a "scheduled" poll applies; startup and refresh
+    polls only detect, and no caller can mix them."""
+    await rebuilt(manager, catalog)
+    clock.now = local_ts(NIGHT)
+    for apply, trigger in ((True, "startup"), (True, "refresh"), (False, "scheduled")):
+        with pytest.raises(ValueError):
+            await manager.poll_catalog(apply=apply, trigger=trigger)
+    for trigger in ("startup", "refresh"):
+        await manager.poll_catalog(apply=False, trigger=trigger)
+        await settle(manager)
+        assert manager.apps["hello"]["image"] == OLD, trigger  # detected in the window, not applied
+    await manager.poll_catalog(apply=True, trigger="scheduled")
+    await settle(manager)
+    assert manager.apps["hello"]["image"] == NEW
+    assert manager.history.flush(5)
+    triggers = [p["trigger"] for w in manager.history.view()["windows"] for p in w["polls"]]
+    assert triggers == ["startup", "refresh", "scheduled"], triggers
+    manager.history.close(0.5)
