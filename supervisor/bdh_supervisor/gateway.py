@@ -92,10 +92,32 @@ WRITE_HWM = 64 * 1024  # the broker relay (at most MAX_RELAY of them)
 # queue), even while the app reader is stalled, so at most GRANTS big
 # windows can ever be queued at once. Uploads (app -> internet) are small
 # for home apps and keep small buffers both ends.
-UPSTREAM_RCVBUF = 128 * 1024  # the kernel doubles it: room for WINDOW_BIG
+#
+# The window a receive buffer allows is only part of it: Linux 6.7+ sizes it
+# by the ratio of payload to skb truesize seen on that connection (the same
+# 2x128 KB buffer gave 100, 145 and 180 KB windows on builder.mi's 6.8, so
+# 2.0-3.6 MB/s at 50 ms), and older kernels by tcp_adv_win_scale (half). So
+# the buffer is the largest an unprivileged socket may ask for: the worst
+# ratio seen (~0.4) still gets ~166 KB, a usual one reaches the WINDOW_BIG
+# clamp. SO_RCVBUF is capped at net.core.rmem_max, 208 KB by default, which
+# the kernel then doubles.
+UPSTREAM_RCVBUF = 208 * 1024  # the default net.core.rmem_max; ~416 KB after doubling
+# The small window is a clamp on what is offered from now on; what the SYN
+# offered is already promised, and a sender in slow start uses it (10
+# segments, then 20 back to back). The SYN offers about half the socket's
+# default receive buffer, net.ipv4.tcp_rmem[1]: 128 KB by default, so ~64 KB,
+# whose second flight (29 KB) a 2 x 8 KB buffer dropped on every download
+# over 30 KB (10 resends from 45 KB up, on builder.mi); the halved congestion
+# window then cost seconds of ramp at 50 ms (2.0-3.6 MB/s). Holding 64 KB
+# instead costs ~2 x 64 KB per stalled tunnel (kernel, plus what one recv
+# takes into user space), over the memory budget. So the supervisor sets
+# tcp_rmem[1] in the gateway's network namespace to SYN_RMEM: the SYN offers
+# no more than WINDOW_SMALL, which the small buffer already holds. The
+# window scale is unaffected (it comes from tcp_rmem[2] and rmem_max).
 WINDOW_SMALL = 8 * 1024
+SYN_RMEM = 2 * WINDOW_SMALL  # templates.GATEWAY_SYSCTLS
 WINDOW_BIG = 192 * 1024
-GRANTS = 8  # 8 big windows queued at once is ~3 MiB of kernel memory
+GRANTS = 8  # 8 big windows queued at once: at most 8 x 416 KB (3.3 MiB) of kernel memory
 GRANTS_PER_APP = 4
 GRANT_AFTER = 32 * 1024  # bytes down before a tunnel asks for a grant
 GRANT_IDLE = 2.0

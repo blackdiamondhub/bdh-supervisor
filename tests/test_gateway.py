@@ -5,6 +5,7 @@ import socket
 import pytest
 
 from bdh_supervisor import gateway as G
+from bdh_supervisor import templates as T
 
 
 @pytest.mark.parametrize(("addr", "ok"), [
@@ -152,9 +153,63 @@ async def test_an_upstream_keeps_its_window_scale_but_starts_small(monkeypatch):
             writer.close()
     rcv_wscale = info[6] >> 4
     assert rcv_wscale >= 5, rcv_wscale           # room for windows of MBs
-    assert rcvbuf <= 4 * G.TUNNEL_SOCKBUF
+    assert rcvbuf == 2 * G.TUNNEL_SOCKBUF
     assert window <= G.WINDOW_SMALL
 
+
+# The lowest payload-to-truesize ratio Linux 6.7+ was seen to apply to a
+# granted upstream's receive buffer (builder.mi, 6.8: a 2 x 128 KB buffer
+# advertised a 100 KB window).
+WORST_SCALING_RATIO = 0.39
+
+
+async def test_a_granted_window_is_fast_enough_on_any_kernel(monkeypatch):
+    """A grant's real window is its receive buffer times a ratio the kernel
+    picks per connection (or half of it before 6.7), not the clamp. With the
+    worst ratio seen it must still move >= 3 MB/s at 50 ms (the integration
+    floor is 2), and the kernel must give the buffer asked for: SO_RCVBUF
+    over net.core.rmem_max is cut back silently."""
+    async def accept(reader, writer):
+        await reader.read()
+        writer.close()
+    server = await asyncio.start_server(accept, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def public(host, port, loop=None):
+        return [(socket.AF_INET, "127.0.0.1")]
+    monkeypatch.setattr(G, "resolve_public", public)
+    async with server:
+        _, writer, _ = await G.open_vetted("example.com", port, frozenset({port}))
+        sock = writer.get_extra_info("socket")
+        try:
+            G.widen(sock, True)
+            rcvbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+            window = sock.getsockopt(socket.IPPROTO_TCP, G.TCP_WINDOW_CLAMP)
+        finally:
+            writer.close()
+    assert rcvbuf == 2 * G.UPSTREAM_RCVBUF, (rcvbuf, G.UPSTREAM_RCVBUF)  # not capped by rmem_max
+    assert window == G.WINDOW_BIG
+    worst = min(rcvbuf * WORST_SCALING_RATIO, rcvbuf / 2, window)
+    assert worst / 0.050 >= 3e6, f"a granted tunnel may move only {worst / 0.050 / 1e6:.2f} MB/s at 50 ms"
+
+
+def test_the_syn_offers_no_more_than_the_small_buffer_holds():
+    """The clamp limits windows offered from now on; what the SYN offered (about
+    half the namespace's default receive buffer, tcp_rmem[1]) a sender's
+    slow-start flights use before the clamp is seen. With the kernel default
+    (128 KB, so ~64 KB) a 2 x 8 KB buffer dropped the second flight's tail on
+    every download over 30 KB. The supervisor sets the gateway's tcp_rmem so
+    the SYN offers no more than WINDOW_SMALL, without touching the window
+    scale (from tcp_rmem[2]) that grants need."""
+    low, default, high = (int(v) for v in T.GATEWAY_SYSCTLS["net.ipv4.tcp_rmem"].split())
+    assert default == G.SYN_RMEM
+    assert default // 2 <= G.WINDOW_SMALL          # the SYN's window, at the kernel's starting ratio
+    assert default <= 2 * G.TUNNEL_SOCKBUF         # fits what a small upstream holds
+    assert low <= default and high >= 4 * 2**20    # scale >= 7, as on a default kernel
+    # (test_templates: the gateway's container gets T.GATEWAY_SYSCTLS.)
+    # Still small: 256 stalled tunnels' receive buffers stay well inside the
+    # gateway's 48 MiB peak budget.
+    assert 256 * 2 * G.TUNNEL_SOCKBUF <= 4 * 2**20
 
 def test_grants_cap_the_pool_and_each_app():
     g = G.Grants(total=3, per_app=2)
@@ -227,7 +282,8 @@ async def test_an_idle_download_gives_its_grant_back(monkeypatch):
     await asyncio.sleep(0.01)
     assert w.granted
     await asyncio.sleep(0.15)                        # nothing more arrives
-    assert not w.granted and grants.held == 0 and sock.clamps[-2:] == [G.WINDOW_SMALL, ("rcvbuf", G.TUNNEL_SOCKBUF)]
+    assert not w.granted and grants.held == 0
+    assert sock.clamps[-2:] == [G.WINDOW_SMALL, ("rcvbuf", G.TUNNEL_SOCKBUF)]
     reader.feed_data(b"y" * 10)                       # the read it was waiting on is not lost
     reader.feed_eof()
     await asyncio.wait_for(task, 1)

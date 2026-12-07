@@ -44,6 +44,11 @@ GATEWAY_REV_LABEL = "org.blackdiamondhub.bdh.gateway_rev"
 # sha256 of the gateway's token (not secret): rotation and crash recovery compare it.
 TOKEN_VERIFIER_LABEL = "bdh.gateway.token_verifier"  # noqa: S105 - a label name
 GATEWAY_TOKEN_ENV = "BDH_GATEWAY_TOKEN"  # noqa: S105 - a variable name
+# The gateway's own network namespace: sockets start with a 16 KB receive
+# buffer (gateway.SYN_RMEM), so an upstream connect's SYN offers no more
+# window than the small tunnel buffer holds. min and max are the kernel's
+# defaults (max sets the window scale, which big grants need).
+GATEWAY_SYSCTLS = {"net.ipv4.tcp_rmem": "4096 16384 6291456"}
 # App images built FROM a runtime carrying this label get no DNS at all on
 # none/outbound networks (dns=127.0.0.1: the embedded resolver forwards to a
 # closed port in the app's own namespace). Keyed on the image so a supervisor
@@ -476,7 +481,8 @@ def gateway_container(cfg, image, candidate=False, token=""):
         "user": UID,
         "environment": env,
         "labels": labels(None, "gateway", extra),
-        "host_config": {**_hardened(64, 64, 8, EGRESS_NETWORK, 0.5), "restart_policy": {"Name": "unless-stopped"}},
+        "host_config": {**_hardened(64, 64, 8, EGRESS_NETWORK, 0.5), "restart_policy": {"Name": "unless-stopped"},
+                        "sysctls": dict(GATEWAY_SYSCTLS)},
         "mounts": [],
         "network": EGRESS_NETWORK,
         "ipv4_address": host_ip(cfg, 255, GATEWAY_SPARE_HOST if candidate else GATEWAY_HOST),

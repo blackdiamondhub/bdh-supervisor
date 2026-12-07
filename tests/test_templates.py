@@ -231,6 +231,15 @@ def test_gateway_candidate_differs_only_in_name_and_address(cfg):
     assert env["BDH_GATEWAY_CONTROL_NET"] == cfg.egress_cidr
 
 
+def test_the_gateway_starts_its_sockets_small(cfg):
+    """Its own network namespace's tcp_rmem (see gateway.SYN_RMEM); both the
+    final and the candidate container get it, so a swap keeps it."""
+    for candidate in (False, True):
+        host = T.gateway_container(cfg, "img", candidate=candidate)["host_config"]
+        assert host["sysctls"] == T.GATEWAY_SYSCTLS == {"net.ipv4.tcp_rmem": "4096 16384 6291456"}
+        assert host["network_mode"] != "host"  # a namespaced sysctl needs the gateway's own namespace
+
+
 # -- DNS isolation (M4) ----------------------------------------------------------------
 
 @pytest.mark.parametrize("network", ["none", "outbound", "lan"])

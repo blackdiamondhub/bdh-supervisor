@@ -2549,8 +2549,12 @@ SLOW_SECONDS = 15
 SLOW_MODES = ("slow", "data", "bulk", "idle")
 IDLE_SECONDS = 10
 SLOW_SERVER = """
-import asyncio, ssl, subprocess, sys
+import asyncio, json, socket, ssl, struct, subprocess, sys
 IDLE_SECONDS = """ + str(IDLE_SECONDS) + """
+def retrans(w):
+    # tcp_info: tcpi_unacked at byte 24, tcpi_total_retrans at byte 100.
+    info = w.get_extra_info("socket").getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+    return struct.unpack_from("I", info, 24)[0], struct.unpack_from("I", info, 100)[0]
 subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "/tmp/k", "-out", "/tmp/c",
                 "-days", "1", "-subj", "/CN=slow.test"], check=True, capture_output=True)
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -2595,6 +2599,14 @@ async def bulk(r, w):
             sent += len(part)
             if rate:
                 await asyncio.sleep(max(0.0, t0 + sent / rate - asyncio.get_running_loop().time()))
+        # Once all is acked, how many segments the sender had to resend (the
+        # throughput test's check that the gateway drops nothing it invited).
+        for _ in range(100):
+            unacked, total = retrans(w)
+            if not unacked:
+                break
+            await asyncio.sleep(0.05)
+        print(json.dumps({"path": path, "retrans": total, "unacked": unacked}), flush=True)
     except Exception:
         pass
     finally:
@@ -2808,16 +2820,17 @@ ping -c 5 -q {target} | tail -n 1
 THROUGHPUT_SIZE = 20_000_000
 THROUGHPUT_DELAY_MS = 50
 THROUGHPUT_FLOOR = 2_000_000  # bytes a second, one tunnel, at THROUGHPUT_DELAY_MS added round trip
+OFFERED_BYTES = 60_000  # + headers: inside the ~64 KB a SYN offers on a default kernel
 
 
-def _netem(env, gw, target, op, rule=""):
-    """tc in the gateway's network namespace, on its route to ``target``. The
+def _netem(env, box, target, op, rule=""):
+    """tc in ``box``'s network namespace (a container), on its route to ``target``. The
     image comes from scripts/build.sh with tc and ping baked in: run here it
-    shares the gateway's network, so installing anything would be a fetch
-    from outside the machine."""
+    shares the box's network, so installing anything would be a fetch from
+    outside the machine."""
     out = env["client"].containers.run(
         env["images"]["netem"], ["sh", "-c", NETEM.format(op=op, rule=rule, target=target)],
-        network_mode=f"container:{gw.id}", cap_add=["NET_ADMIN", "NET_RAW"], remove=True)
+        network_mode=f"container:{box.id}", cap_add=["NET_ADMIN", "NET_RAW"], remove=True)
     return out.decode().strip()
 
 
@@ -2828,6 +2841,22 @@ def check_download(result, size, floor):
     assert result["MBps"] * 1e6 >= floor, f"slower than {floor / 1e6} MB/s: {result}"
 
 
+def check_no_resends(result):
+    """On a link that loses nothing, the sender resent nothing: every segment
+    it was invited to send fit in the gateway's receive buffer."""
+    assert result["retrans"] == 0, f"the gateway dropped data it had invited: {result}"
+
+
+def _bulk_sent(client, path, settled=True):
+    """The bulk end's own report of its latest download of ``path`` (with
+    ``settled``, one whose every segment was acked when it was counted)."""
+    logs = client.containers.get(f"{SLOW_NET}-bulk").logs().decode("utf-8", "replace")
+    rows = [json.loads(line) for line in logs.splitlines() if line.startswith("{")]
+    row = next((r for r in reversed(rows) if r["path"] == path), None)
+    assert row is not None and (row["unacked"] == 0 or not settled), (path, rows[-3:])
+    return row
+
+
 async def test_one_tunnel_downloads_fast_enough_over_a_slow_link(env):
     """§4.7, the other side of the bounded tunnel buffers: one tunnel still
     moves >= 2 MB/s with 50 ms added to every round trip (tc netem on the
@@ -2835,11 +2864,26 @@ async def test_one_tunnel_downloads_fast_enough_over_a_slow_link(env):
     remote end is the test's own, so the number is the gateway's. A refused
     download and one paced under the floor both fail the check.
 
-    Measured on builder.mi (16 vCPU, Docker 29), 20 runs: direct 12-64 MB/s;
-    +50 ms (ping 50-65 ms) 2.89-3.59 MB/s, against a ceiling of about
-    3.8 MB/s (the 192 KB tunnel window per round trip). The 2 MB/s floor
-    leaves room for a slower CI runner; with the window fix undone the
-    +50 ms run drops to 0.16 MB/s."""
+    The remote end also counts what it had to resend. A gateway receive
+    buffer (2 x 8 KB) smaller than the window its SYN offered (~64 KB, half
+    the kernel's default 128 KB socket buffer) dropped the tail of slow
+    start's second flight on every download over 30 KB (10 resends from 45 KB
+    up), and the halved congestion window cost seconds at 50 ms (2.0-3.6
+    MB/s; 1 run in 10 sat on the floor). The gateway's namespace now starts
+    sockets at 16 KB (templates.GATEWAY_SYSCTLS), so its SYNs offer what the
+    small buffer holds; holding 64 KB instead put 256 stalled tunnels 11 MiB
+    over the memory budget. So five downloads the size of a default SYN's
+    window, on the delayed link that loses nothing, must need no resend. The
+    control loses a fifth of the remote's packets and must see resends. The
+    20 MB runs only report theirs: once the window is granted it can briefly
+    outrun the buffer's truesize allowance (direct 4-11 resends in 20 MB), at
+    no cost to the rate.
+
+    Measured on builder.mi (16 vCPU, Docker 29, kernel 6.8), 20 runs: direct
+    37-66 MB/s (median 56); +50 ms 3.63-3.66 MB/s, 0-6 resends in 20 MB, so
+    the 2 MB/s floor keeps a 1.8x margin; offered downloads 0 resends in all
+    100; the paced control 1.0 MB/s; the lossy control 0.08-0.13 MB/s with
+    394-534 resends."""
     cfg, client, T = env["cfg"], env["client"], env["T"]
     if not cfg.gateway_image:
         pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
@@ -2850,11 +2894,20 @@ async def test_one_tunnel_downloads_fast_enough_over_a_slow_link(env):
         assert await asyncio.to_thread(env["driver"].push_slots)
         gw = client.containers.get(T.GATEWAY_NAME)
         bulk = (await asyncio.to_thread(_slow_remote, env, gw, ("bulk",)))["bulk"]
+        bulk_box = client.containers.get(f"{SLOW_NET}-bulk")
+        gw.reload()
+        gw_on_bridge = gw.attrs["NetworkSettings"]["Networks"][SLOW_NET]["IPAddress"]
+        # Docker applied the gateway's own tcp_rmem (what its SYNs offer).
+        code, rmem = gw.exec_run(["cat", "/proc/sys/net/ipv4/tcp_rmem"])
+        assert code == 0 and rmem.decode().split() == T.GATEWAY_SYSCTLS["net.ipv4.tcp_rmem"].split(), rmem
 
-        async def fetch(path):
+        async def fetch(path, settled=True):
             code, out = await asyncio.to_thread(_run_on, env, net, THROUGHPUT.format(gw=ip, host=bulk, path=path))
             assert code == 0, out
-            return json.loads(out.splitlines()[-1])
+            result = json.loads(out.splitlines()[-1])
+            if result["status"] == 200:
+                result["retrans"] = (await asyncio.to_thread(_bulk_sent, client, path, settled))["retrans"]
+            return result
 
         runs = {}
         for label, rule in (("direct", None), ("+50ms", f"netem delay {THROUGHPUT_DELAY_MS}ms")):
@@ -2862,6 +2915,10 @@ async def test_one_tunnel_downloads_fast_enough_over_a_slow_link(env):
             try:
                 runs[label] = {**await fetch(f"/__down?bytes={THROUGHPUT_SIZE}"), "ping": rtt}
                 if rule:
+                    # Downloads the size of the window a default SYN would
+                    # offer, each on a new tunnel: slow start would send them
+                    # in two flights.
+                    offered = [await fetch(f"/__down?bytes={OFFERED_BYTES + i}") for i in range(5)]
                     # Controls under the same delay: a refusal, and a download
                     # the remote paces at half the floor.
                     refused = await fetch("/refuse")
@@ -2869,16 +2926,31 @@ async def test_one_tunnel_downloads_fast_enough_over_a_slow_link(env):
             finally:
                 if rule:
                     await asyncio.to_thread(_netem, env, gw, bulk, "del", "")
-        print(f"\nthroughput: {runs}; controls: refused {refused}, paced {paced}")
+        # The resend count's control: a fifth of the remote's packets get
+        # lost (even as 46 GSO bursts of 64 KB, P(no loss) < 1e-4). Its tail
+        # may still be unacked when counted.
+        await asyncio.to_thread(_netem, env, bulk_box, gw_on_bridge, "add", "netem loss 20%")
+        try:
+            lossy = await fetch("/__down?bytes=3000001", settled=False)
+        finally:
+            await asyncio.to_thread(_netem, env, bulk_box, gw_on_bridge, "del", "")
+        print(f"\nthroughput: {runs}; offered: {[f['retrans'] for f in offered]}; "
+              f"controls: refused {refused}, paced {paced}, lossy {lossy}")
         assert "rtt" in runs["+50ms"]["ping"], runs  # the delay was in place
         check_download(runs["direct"], THROUGHPUT_SIZE, THROUGHPUT_FLOOR)
         check_download(runs["+50ms"], THROUGHPUT_SIZE, THROUGHPUT_FLOOR)
+        for i, download in enumerate(offered):
+            assert download["status"] == 200 and download["bytes"] == OFFERED_BYTES + i, download
+            check_no_resends(download)
         assert refused["status"] == 429, refused
         with pytest.raises(AssertionError, match="didn't serve"):
             check_download(refused, THROUGHPUT_SIZE, THROUGHPUT_FLOOR)
         assert paced["status"] == 200 and paced["bytes"] == 3_000_000, paced
         with pytest.raises(AssertionError, match="slower than"):
             check_download(paced, 3_000_000, THROUGHPUT_FLOOR)
+        assert lossy["status"] == 200 and lossy["bytes"] == 3_000_001, lossy
+        with pytest.raises(AssertionError, match="dropped data"):
+            check_no_resends(lossy)
     finally:
         env["driver"].stop(APP)
         _slow_remote_cleanup(client)
