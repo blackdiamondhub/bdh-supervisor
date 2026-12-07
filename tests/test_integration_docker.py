@@ -1663,28 +1663,26 @@ def _fill_until_cap(env, started, timeline, t0, budget=FILL_BUDGET, past=FILL_PA
     timeline, if the load never gets there within ``budget``: the load's own
     precondition, so a weaker load can't pass or fail the gate by luck."""
     client, driver = env["client"], env["driver"]
-    threshold, cs, reached, top = _gate_threshold(), [], None, 0
+    threshold, cs = _gate_threshold(), []
+
+    def read_keys():
+        status, stats = driver._control("GET", "/stats")
+        if status != 200:
+            return None
+        timeline.append((round(time.monotonic() - t0), stats.get("keys", 0), stats.get("pending_bytes", 0) // 1024,
+                         stats.get("throttled_total", 0)))
+        return stats.get("keys", 0)
+
     try:
         for app_id, net, gw_ip in started:
             c = client.containers.create(env["images"]["hello"][0],
                                          ["python", "-c", LOAD_FILL.format(gw=gw_ip, tag=app_id)], entrypoint=[],
-                                         user="10001:10001", network=net.name, read_only=True, mem_limit="96m")
+                                         user="10001:10001", network=net.name, read_only=True, mem_limit="96m",
+                                         labels={GATE_FILL_LABEL: "1"})
+            cs.append(c)  # tracked before start, so a failed start is still removed
             c.start()
-            cs.append(c)
         _barrier_lines(cs, "ready", 60)
-        deadline = time.monotonic() + budget
-        while time.monotonic() < deadline:
-            status, stats = driver._control("GET", "/stats")
-            if status == 200:
-                keys = stats.get("keys", 0)
-                top = max(top, keys)
-                timeline.append((round(time.monotonic() - t0), keys, stats.get("pending_bytes", 0) // 1024,
-                                 stats.get("throttled_total", 0)))
-                if keys > threshold and reached is None:
-                    reached = time.monotonic()
-                if reached is not None and time.monotonic() - reached >= past:
-                    break
-            time.sleep(0.5)
+        held, top = _await_cap(read_keys, budget, threshold, past)
         for c in cs:
             c.kill(signal="SIGUSR2")
         seen = collections.Counter()
@@ -1694,12 +1692,128 @@ def _fill_until_cap(env, started, timeline, t0, budget=FILL_BUDGET, past=FILL_PA
             assert code == 0, out[-2000:]
             seen.update(json.loads(out.splitlines()[-1]))
     finally:
-        for c in cs:
-            c.remove(force=True)
-    assert reached is not None, (
-        f"the fill load never met its precondition: the gateway's table never passed {threshold} keys "
-        f"(peak {top}) within {budget} s; timeline (s, keys, pending KiB, throttled_total) {timeline[::5]}")
+        failed = _remove_all(cs)
+    assert not failed, f"fill containers left behind: {failed}"
+    assert held, (
+        f"the fill load never met its precondition: the gateway's table never stayed past {threshold} keys "
+        f"for {past} s (peak {top}) within {budget} s; timeline (s, keys, pending KiB, throttled_total) "
+        f"{timeline[::5]}")
     return seen, top
+
+
+GATE_FILL_LABEL = "bdh.test.gate-fill"
+
+
+def _remove_all(containers):
+    """Try to remove every container, whatever happens to any one of them;
+    returns the ones that failed (with why)."""
+    import docker
+
+    failed = []
+    for c in containers:
+        try:
+            c.remove(force=True)
+        except docker.errors.NotFound:
+            pass
+        except Exception as e:  # noqa: BLE001
+            failed.append((c.name, repr(e)))
+    return failed
+
+
+def _await_cap(read_keys, budget, threshold, past, clock=time.monotonic, sleep=time.sleep, every=0.5):
+    """Sample the table until it has stayed past ``threshold`` for ``past``
+    seconds without a break. A sample at or under the threshold (a seal took
+    the rows) restarts the hold; a hold still running at ``budget`` doesn't
+    count. Returns (held, the largest table seen)."""
+    deadline, since, top = clock() + budget, None, 0
+    while clock() < deadline:
+        keys = read_keys()
+        if keys is not None:
+            top = max(top, keys)
+            now = clock()
+            if keys <= threshold:
+                since = None
+            elif since is None:
+                since = now
+            elif now - since >= past:
+                return True, top
+        sleep(every)
+    return False, top
+
+
+async def test_await_cap_needs_an_unbroken_hold():
+    """_await_cap passes only on a completed hold past the threshold: not on a
+    hold a seal broke, and not on one still running at the deadline."""
+    def run(trace, budget=30, threshold=100, past=3):
+        # trace: [(from_t, keys)], the table from that time on (fake clock, 0.5 s samples)
+        t = [0.0]
+
+        def read_keys():
+            return [k for start, k in trace if start <= t[0]][-1]
+
+        def sleep(s):
+            t[0] += s
+        return _await_cap(read_keys, budget, threshold, past, clock=lambda: t[0], sleep=sleep)
+
+    assert run([(0, 50), (10, 101)]) == (True, 101)
+    # A seal at 12 s breaks the hold that began at 10 s; the next starts at 20 s
+    # and is not complete until 23 s, after the deadline.
+    assert run([(0, 50), (10, 101), (12, 5), (20, 101)], budget=22.5) == (False, 101)
+    assert run([(0, 50), (10, 101), (12, 5), (20, 101)], budget=24) == (True, 101)
+    # Exactly at the threshold is not past it.
+    assert run([(0, 100)]) == (False, 100)
+    # A crossing a second before the deadline is not a hold.
+    assert run([(0, 50), (29, 120)]) == (False, 120)
+    # Failed reads are skipped, not counted as a drop or as a hold.
+    assert run([(0, 50), (10, 101), (11, None), (12, 101)], budget=14) == (True, 101)
+
+
+async def test_remove_all_survives_a_failed_removal():
+    """One container that can't be removed doesn't keep the rest."""
+    removed = []
+
+    class C:
+        def __init__(self, name, fail):
+            self.name, self.fail = name, fail
+
+        def remove(self, force):
+            if self.fail:
+                raise RuntimeError("busy")
+            removed.append(self.name)
+    failed = _remove_all([C("a", False), C("b", True), C("c", False)])
+    assert removed == ["a", "c"]
+    assert failed == [("b", "RuntimeError('busy')")]
+
+
+async def test_gate_fill_leaves_nothing_on_start_error(env):
+    """A container whose start fails is removed with the rest."""
+    real = env["client"]
+
+    class Boom(Exception):
+        pass
+
+    class Client:  # the second container's start fails
+        def __init__(self):
+            self.n, self.containers = 0, self
+
+        def create(self, *a, **kw):
+            c = real.containers.create(*a, **kw)
+            self.n += 1
+            if self.n == 2:
+                def start():
+                    raise Boom("forced start error")
+                c.start = start
+            return c
+
+    class Net:
+        name = "bridge"
+
+    started = [(f"zzclean{i}", Net(), "127.0.0.1") for i in range(3)]
+    await asyncio.to_thread(real.images.pull, env["images"]["hello"][0])  # when run on its own
+    with pytest.raises(Boom):
+        await asyncio.to_thread(_fill_until_cap, {**env, "client": Client()}, started, [], time.monotonic())
+    left = real.containers.list(all=True, filters={"label": GATE_FILL_LABEL})
+    assert not left, [c.name for c in left]
 
 
 async def test_gateway_resource_gate(env):
@@ -1729,6 +1843,7 @@ async def test_gateway_resource_gate(env):
             seen.update(json.loads(out.splitlines()[-1]))
         return seen
 
+    done, watcher = threading.Event(), None
     try:
         app = await _outbound(env)
         for app_id, slot in apps:
@@ -1741,10 +1856,9 @@ async def test_gateway_resource_gate(env):
         await asyncio.sleep(SEAL_WAIT)  # earlier tests' rows go out before the outage
         _Recorder.outage, _Recorder.retry_after = True, 2
         start = len(_Recorder.posts)
-        done = threading.Event()
         timeline, t0 = [], time.monotonic()
 
-        def watch():
+        def watch():  # stopped and joined in finally, whatever fails
             while not done.is_set():
                 status, stats = driver._control("GET", "/stats")
                 if status == 200:
@@ -1807,6 +1921,9 @@ async def test_gateway_resource_gate(env):
         # Refusals land on each app's throttled row (or in spill past the key cap).
         assert 0 < slowed <= seen["busy_rate"], (slowed, seen)
     finally:
+        done.set()
+        if watcher is not None:
+            watcher.join(5)
         _Recorder.outage, _Recorder.retry_after = False, 2
         driver.stop(APP)
         for app_id, _slot in apps:
