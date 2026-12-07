@@ -232,7 +232,7 @@ def _identity(volume):
 # go through ``Manager._docker``, so a caller cancelled under a per-app lock
 # keeps that lock until Docker is done, and shutdown waits for them.
 MUTATING_DRIVER_CALLS = frozenset({"pull", "snapshot", "restore", "gc", "start", "stop", "remove",
-                                   "remove_volume"})
+                                   "remove_volume", "retire"})
 # Driver calls that change shared state (firewall, networks, gateway, companion
 # images). No per-app lock, but they go through ``_docker`` too so shutdown
 # waits for them. tests/test_locks.py enforces both lists.
@@ -982,6 +982,61 @@ class Manager:
         keep.discard("")
         return keep
 
+    async def _retire(self, app_id):
+        """Remove the stopped containers of an app that isn't (re)started after an update or rollback:
+        they name a build that is no longer installed. Never breaks the update (logged, and the
+        startup sweep tries again)."""
+        try:
+            removed = await self._docker("retire", app_id)
+            if removed:
+                log.info("%s: removed stopped containers of a build no longer installed: %s",
+                         app_id, ", ".join(removed))
+        except Exception as exc:  # noqa: BLE001 - must never break an install
+            log.warning("%s: removing stopped containers failed: %s", app_id, exc)
+
+    async def sweep_stale(self):
+        """At startup: retire the stopped containers of apps that aren't wanted running when they aren't
+        the installed build (left by an update before :meth:`_retire` existed, or a retire that failed),
+        including companions a partial retire left after the app's own container was removed. An app
+        wanted running is the reconcile loop's: its start recreates it. One app's Docker error never
+        stops the others being swept."""
+        for app_id in sorted(self.apps):
+            rec = self.apps.get(app_id)
+            if (rec is None or rec.get("upgrade") or rec.get("desired") == RUNNING
+                    or not rec.get("installed_version") or not rec.get("image_id")):
+                continue
+            try:
+                await self._sweep_one(app_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - per app: the next one is still swept
+                log.warning("%s: sweeping stale containers failed (%s: %s); its next start replaces them",
+                            app_id, type(exc).__name__, exc)
+
+    async def _sweep_one(self, app_id):
+        async with self.lock(app_id):
+            rec = self.apps.get(app_id)
+            if (rec is None or rec.get("upgrade") or rec.get("desired") == RUNNING
+                    or not rec.get("image_id")):
+                return
+            try:
+                state = await self._inspect(app_id, self.driver.state, app_id, timeout=INSPECT_TIMEOUT)
+                if state.running:
+                    return
+                if state.exists:
+                    stale = state.image_id != rec["image_id"]
+                else:
+                    # No app container, yet some of the app's (companion) containers may be left.
+                    stale = await self._inspect(app_id, self.driver.has_containers, app_id,
+                                                timeout=INSPECT_TIMEOUT)
+            except (StateUnknown, TimeoutError):
+                log.info("%s: Docker didn't answer; stale containers swept on the next start", app_id)
+                return
+            if not stale:
+                return
+            await self._retire(app_id)
+            await self._gc(app_id)
+
     async def _gc(self, app_id):
         try:
             removed = await self._docker("gc", app_id, self._keep())
@@ -1146,6 +1201,10 @@ class Manager:
         if closed:
             self._emit(closed)
         log.info("installed %s %s (%s)", app_id, ref.version, ref.image)
+        if previous and not restart:
+            # Not running and not started now: its next start makes new containers from the record,
+            # so the stopped ones (the previous build's) go now, before GC (they'd pin its image).
+            await self._retire(app_id)
         await self._gc(app_id)
         return restart
 
@@ -1225,6 +1284,8 @@ class Manager:
             self._want_start(rec, save=False)
         self.save()
         log.warning("rolled %s back to %s", app_id, prev["version"])
+        if not restart:
+            await self._retire(app_id)  # the stopped containers are the newer build's
         return restart
 
     def _want_start(self, rec, save=True):
@@ -1786,6 +1847,13 @@ class Manager:
                 log.info("resuming sync of %s", app_id)
                 self._spawn(self._sync(app_id))
         self.resumed = True
+        self._spawn(self._sweep_quietly())
+
+    async def _sweep_quietly(self):
+        try:
+            await self.sweep_stale()
+        except Exception:  # noqa: BLE001 - a sweep never takes the supervisor down
+            log.exception("sweeping stale containers failed")
 
     async def poll_catalog(self, apply=True, trigger=None):
         """Record which apps have a new build of their installed version, then

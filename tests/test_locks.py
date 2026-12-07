@@ -122,6 +122,21 @@ async def _rollback(manager, driver):
     return lambda: manager.rollback("hello")
 
 
+async def _upgrade_idle(manager, driver):
+    await installed(manager)
+    await manager.start("hello")
+    await manager.stop("hello", desired="idle")
+    return _synced(manager, request(version="2.0.0"))
+
+
+async def _rollback_idle(manager, driver):
+    await installed(manager)
+    await manager.start("hello")
+    await installed(manager, version="2.0.0")
+    await manager.stop("hello", desired="idle")
+    return lambda: manager.rollback("hello")
+
+
 async def _stop(manager, driver):
     await installed(manager)
     await manager.start("hello")
@@ -184,6 +199,8 @@ CASES = [
     ("rollback", _rollback, "stop", "running"),
     ("rollback", _rollback, "restore", "running"),
     ("rollback", _rollback, "start", "running"),
+    ("upgrade_idle", _upgrade_idle, "retire", "stopped"),
+    ("rollback_idle", _rollback_idle, "retire", "stopped"),
     ("nightly_rebuild", _nightly_rebuild, "pull", "running"),
     ("nightly_rebuild", _nightly_rebuild, "snapshot", "running"),
     ("nightly_rebuild", _nightly_rebuild, "start", "running"),
@@ -304,6 +321,8 @@ def test_shutdown_waits_for_docker_work_in_flight(cfg, driver, catalog, verifier
                     on_return=lambda: events.append(("docker done", manager.lock("hello").locked())))
             running = asyncio.create_task(op())  # left running, as uvicorn's handler would be
             while not entered.is_set():
+                # The operation must reach the held-up call; finishing without it is a failure, not a hang.
+                assert not running.done(), f"{method} was never called: {running.result()!r}"
                 await asyncio.sleep(0.01)
             threading.Timer(0.3, release.set).start()
         events.append("shutdown done")

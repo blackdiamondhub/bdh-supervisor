@@ -91,6 +91,7 @@ class FakeDriver(RuntimeDriver):
     def __init__(self):
         self.calls = []
         self.containers = {}
+        self.orphans = {}  # app id -> companion names left without the app's own container (a partial retire)
         self.manifests = {}
         self.pull_error = None
         self.snapshot_error = None
@@ -211,17 +212,31 @@ class FakeDriver(RuntimeDriver):
 
     def gc(self, app_id, keep):
         self.calls.append(("gc", app_id, frozenset(keep)))
-        removed = [i for i, a in self.images.items() if a == app_id and i not in keep]
+        # Like Docker: an image a container (running or stopped) was made from isn't removed.
+        used = {c["image"] for c in self.containers.values()}
+        removed = [i for i, a in self.images.items() if a == app_id and i not in keep and i not in used]
         for i in removed:
             del self.images[i]
         self.removed_images += removed
         return removed
+
+    def retire(self, app_id):
+        self.calls.append(("retire", app_id))
+        c = self.containers.get(app_id)
+        if c is not None and c["running"]:
+            return []
+        orphans = self.orphans.pop(app_id, [])
+        if c is None:
+            return [T.container_name(app_id, n) for n in orphans]
+        del self.containers[app_id]
+        return [T.container_name(app_id)] + [T.container_name(app_id, n) for n in [*c["companions"], *orphans]]
 
     def start(self, plan):
         self.calls.append(("start", plan))
         if self.start_error:
             raise DriverError(self.start_error)
         self._ensure_volume(plan.app_id, "data")
+        self.orphans.pop(plan.app_id, None)  # like Docker's start: every container of the app is replaced
         self.containers[plan.app_id] = {"running": True, "plan": plan, "exit": None, "oom": False,
                                         "image": self.image_id(plan.image), "token": plan.token,
                                         "companions": {n: True for n in plan.companions}, "stale": [],
@@ -236,6 +251,7 @@ class FakeDriver(RuntimeDriver):
     def remove(self, app_id, purge_data=False):
         self.calls.append(("remove", app_id, purge_data))
         self.containers.pop(app_id, None)
+        self.orphans.pop(app_id, None)
         if purge_data:
             for role in T.DATA_ROLES.values():
                 self.volumes.pop(role(app_id), None)
@@ -244,7 +260,7 @@ class FakeDriver(RuntimeDriver):
         self.calls.append(("has_containers", app_id))
         if self.list_error:
             raise DriverError(self.list_error)
-        return app_id in self.containers
+        return app_id in self.containers or bool(self.orphans.get(app_id))
 
     def crash(self, app_id, code=1, oom=False):
         self.containers[app_id].update(running=False, exit=code, oom=oom)

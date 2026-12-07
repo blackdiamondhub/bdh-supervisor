@@ -841,6 +841,85 @@ async def test_interrupted_upgrade_resumes(env):
     assert rec["image"] == images["hello"][2] and rec["previous"]["image"] == images["hello"][1]
     assert rec["upgrade"] is None
     env["manager"] = restarted
+    # The app was stopped: the resumed upgrade doesn't start it, so it removes the old build's container.
+    assert restarted.get(APP)["desired"] != "running"
+    assert _app_containers(env) == [], [c.name for c in _app_containers(env)]
+
+
+def _app_containers(env):
+    T = env["T"]
+    return env["client"].containers.list(all=True, filters={"label": [f"{T.MANAGED}=1", f"bdh.app={APP}"]})
+
+
+async def test_an_app_that_is_not_running_never_keeps_a_container_of_another_build(env):
+    """An update or rollback of a stopped or idle on-demand app removes its stopped containers (they
+    name the old build and pin its image); a removal that fails is finished by the startup sweep;
+    and a start always runs the installed build, never a leftover container."""
+    from bdh_supervisor.driver import DriverError
+
+    driver, catalog, manager = env["driver"], env["catalog"], env["manager"]
+    builds, version = env["images"]["hello"], env["images"]["version"]
+    rebuild = {**_put_request(version), "mode": "rebuild"}
+
+    # Self-contained start: whatever an earlier test left, the app is stopped here.
+    await manager.stop(APP)
+
+    def failing(app_id):
+        raise DriverError("injected: cannot remove")
+
+    async def rebuild_to(build, retire_fails):
+        await manager.start(APP, wait=True)
+        await manager.stop(APP, desired="idle")
+        if retire_fails:
+            driver.retire = failing
+        try:
+            catalog.build = build
+            await manager.put(APP, rebuild)
+            rec = await _settled(manager, APP)
+        finally:
+            driver.__dict__.pop("retire", None)
+        assert rec["image"] == builds[build], rec
+        return rec
+
+    try:
+        # 1. A removal that fails never breaks the update, and leaves the old build's container...
+        rec = await rebuild_to(1, retire_fails=True)
+        left = _app_containers(env)
+        assert left and all(c.status != "running" for c in left)
+        assert {c.attrs["Image"] for c in left} != {rec["image_id"]}, "the leftover should be the old build"
+        # ...but the next start still runs the installed build, never the leftover.
+        await manager.start(APP, wait=True)
+        app = env["client"].containers.get(env["T"].container_name(APP))
+        assert app.attrs["Image"] == manager.get(APP)["image_id"], (app.attrs["Image"], manager.get(APP))
+
+        # 2. The startup sweep finishes a removal that failed.
+        await manager.stop(APP, desired="idle")
+        rec = await rebuild_to(2, retire_fails=True)
+        assert _app_containers(env), "the injected failure should have left a container"
+        await manager.sweep_stale()
+        assert _app_containers(env) == [], [c.name for c in _app_containers(env)]
+
+        # 3. The normal path: the update itself leaves nothing behind.
+        rec = await rebuild_to(1, retire_fails=False)
+        assert _app_containers(env) == [], [c.name for c in _app_containers(env)]
+
+        # 4. A partial retire (the app's container removed, a companion not): the sweep still finds it.
+        T = env["T"]
+        env["client"].containers.create(builds[2], name=T.container_name(APP, "leftover"), command=["true"],
+                                        labels={T.MANAGED: "1", "bdh.app": APP}, network_mode="none")
+        await manager.sweep_stale()
+        assert _app_containers(env) == [], [c.name for c in _app_containers(env)]
+    finally:
+        driver.__dict__.pop("retire", None)
+        # Leave what later tests expect: builds[2] installed, builds[1] as N-1, stopped.
+        if manager.get(APP)["image"] != builds[2]:
+            await manager.stop(APP, desired="idle")
+            catalog.build = 2
+            await manager.put(APP, rebuild)
+            await _settled(manager, APP)
+        await manager.stop(APP)
+    rec = manager.get(APP)
+    assert rec["image"] == builds[2] and rec["previous"]["image"] == builds[1], rec
 
 
 async def test_pull_rejects_an_image_not_built_on_its_base(env):

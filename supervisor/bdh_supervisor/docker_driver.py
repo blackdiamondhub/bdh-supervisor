@@ -1378,6 +1378,28 @@ class DockerDriver(RuntimeDriver):
             if c.status == "running":
                 c.stop(timeout=10)
 
+    def retire(self, app_id):
+        try:
+            containers = self._app_containers(app_id)
+        except DockerException as exc:
+            raise DriverError(f"cannot list {app_id}'s containers: {exc}") from exc
+        if any(c.status not in ("exited", "created", "dead") for c in containers):
+            return []  # something runs (or is starting): only a start replaces it
+        removed, failed = [], []
+        for c in containers:
+            try:
+                c.remove(force=False)
+            except NotFound:
+                continue
+            except DockerException as exc:
+                failed.append(f"{c.name}: {exc}")
+                continue
+            removed.append(c.name)
+        if failed:
+            raise DriverError(f"cannot remove {app_id}'s stopped containers ({'; '.join(failed)}); "
+                              f"removed {removed or 'none'}")
+        return removed
+
     def remove(self, app_id, purge_data=False):
         self._remove_app_containers(app_id)
         self._remove_network(app_id)
