@@ -574,6 +574,7 @@ class Gateway:
         self.rev = rev
         self.token = token
         self.active = 0  # proxy connections
+        self.pool_full = 0  # times the proxy pool filled (active reached MAX_PROXY)
         self.relay_active = 0
         self.rejected = 0
         self.relay_rejected = 0
@@ -594,7 +595,8 @@ class Gateway:
         return True
 
     def stats(self):
-        return {"active": self.active, "rejected": self.rejected, "relay_active": self.relay_active,
+        return {"active": self.active, "pool_full": self.pool_full, "rejected": self.rejected,
+                "relay_active": self.relay_active,
                 "relay_rejected": self.relay_rejected, "throttled": self.apps.throttled,
                 "throttled_total": self.apps.throttled_total,
                 "keys": len(self.rec.table),
@@ -711,6 +713,9 @@ class Gateway:
             self.rejected += 1  # the pool is checked first, so a full pool spends no tokens
         elif self.apps.admit(local):
             self.active += 1
+            if self.active == MAX_PROXY:
+                # Counted here, not sampled: a full pool can last less than any poll.
+                self.pool_full += 1
             return True
         self.rec.event(self.map.lookup(local) or E.unmapped(), "proxy", N.OTHER, N.OTHER, 0, "throttled")
         return False
