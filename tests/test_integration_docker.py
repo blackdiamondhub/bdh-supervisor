@@ -1119,28 +1119,49 @@ async def test_leftover_data_an_error_reply_with_the_volume_gone_is_unknown(env)
 # --- M4: connection reports, the control port and DNS isolation --------------
 
 LOAD = """
-import asyncio, collections
-async def one(kind, host, port, hold, wait):
-    try:
-        r, w = await asyncio.wait_for(asyncio.open_connection({gw!r}, 3128), 5)
-    except Exception as e:
-        return "gateway " + type(e).__name__  # the gateway itself didn't take it
-    try:
-        w.write(("CONNECT %s:%d HTTP/1.1\\r\\nHost: %s:%d\\r\\n\\r\\n" % (host, port, host, port)).encode())
-        await w.drain()
-        line = await asyncio.wait_for(r.readline(), wait)
-        if hold and line.startswith(b"HTTP/1.1 200"):
-            await asyncio.sleep(hold)
-        w.close()
-        return kind + " " + line[:12].decode("latin-1").strip()
-    except Exception as e:
-        return kind + " " + type(e).__name__
+import asyncio, collections, json, time
+paced = collections.Counter()
+async def one(kind, host, port, hold, wait, until):
+    while True:
+        try:
+            r, w = await asyncio.wait_for(asyncio.open_connection({gw!r}, 3128), 5)
+        except Exception as e:
+            return "gateway " + type(e).__name__  # the gateway itself didn't take it
+        try:
+            w.write(("CONNECT %s:%d HTTP/1.1\\r\\nHost: %s:%d\\r\\n\\r\\n" % (host, port, host, port)).encode())
+            await w.drain()
+            head = await asyncio.wait_for(r.readuntil(b"\\r\\n\\r\\n"), wait)
+            code = head[9:12].decode("latin-1")
+            if code == "503" and b"\\r\\nRetry-After:" in head and time.monotonic() < until:
+                # The gateway's rate limit, at accept (before any name): paced
+                # and asked again, the way a well-behaved client would.
+                paced[kind] += 1
+                w.close()
+                await asyncio.sleep(1)
+                continue
+            if code == "200":
+                if hold:
+                    await asyncio.sleep(hold)
+                w.close()
+                return kind + " 200"
+            body = await asyncio.wait_for(r.read(), 5)
+            w.close()
+            if code == "502" and body.startswith(b"cannot resolve"):
+                return kind + " unresolved"
+            if code == "502" and body.startswith(b"cannot connect"):
+                return kind + " connect_failed"
+            return kind + " " + code + " " + body[:40].decode("latin-1").strip()
+        except Exception as e:
+            w.close()
+            return kind + " " + type(e).__name__
 async def main():
-    jobs = [one("local", "h%d.m4load.invalid" % i, 443, 0, 15) for i in range({local})]
-    # A remote CONNECT waits past the gateway's own connect timeout, so the
-    # gateway always answers it (200, or 502 when the remote end is slow).
-    jobs += [one("remote", host, port, 4, {remote_wait}) for host, port, n in {remotes!r} for _ in range(n)]
-    print(dict(collections.Counter(await asyncio.gather(*jobs))))
+    until = time.monotonic() + {pace_seconds}
+    # The remote tunnels first, held while the local names are paced through.
+    jobs = [one("remote", host, port, {remote_hold}, {remote_wait}, until) for host, port, n in {remotes!r}
+            for _ in range(n)]
+    jobs += [one("local", "h%d.m4load.invalid" % i, 443, 0, 15, until) for i in range({local})]
+    outcomes = collections.Counter(await asyncio.gather(*jobs))
+    print(json.dumps({{"outcomes": outcomes, "paced": paced}}))
 asyncio.run(main())
 """
 
@@ -1398,28 +1419,45 @@ async def test_apps_cannot_reach_the_gateway_control_port(env):
         driver.stop(APP)
 
 
-# Remote CONNECTs in the load test that a slow runner's network may leave
-# unconnected for the gateway's whole CONNECT_TIMEOUT (it then answers 502).
+# Remote CONNECTs in the load test (public network only: 1.1.1.1) that a slow
+# runner's network may leave unconnected for the gateway's whole
+# CONNECT_TIMEOUT (it then answers 502 "cannot connect").
 LOAD_REMOTE_BUDGET = 8
 
 
-def _load_script(gw, local, remotes):
+def _load_script(gw, local, remotes, remote_hold=4):
     from bdh_supervisor import gateway as G
-    return LOAD.format(gw=gw, local=local, remotes=remotes, remote_wait=G.CONNECT_TIMEOUT + 15)
+    return LOAD.format(gw=gw, local=local, remotes=remotes, remote_wait=G.CONNECT_TIMEOUT + 15,
+                       remote_hold=remote_hold, pace_seconds=60)
 
 
-def check_load(outcomes, local, remote, budget):
-    """Every connection got the gateway's answer. The ``local`` ones (names
-    that never resolve) are the gateway's alone and stay exact. Of the
-    ``remote`` ones, a 502 means the remote end didn't connect within the
-    gateway's timeout: the network, counted apart, at most ``budget``.
-    Anything else (no answer, a reset, the gateway refusing the socket) fails."""
-    assert sum(n for k, n in outcomes.items() if k.startswith("local HTTP/1.1")) == local, outcomes
-    slow = outcomes.get("remote HTTP/1.1 502", 0)
-    answered = sum(n for k, n in outcomes.items() if k.startswith("remote HTTP/1.1") and k != "remote HTTP/1.1 502")
-    assert answered + slow == remote, outcomes
-    assert slow <= budget, outcomes
-    assert sum(outcomes.values()) == local + remote, outcomes
+def check_load(result, local, remote, budget):
+    """Every connection got the answer it was meant to. The ``local`` ones
+    (names that never resolve) are the gateway's own "cannot resolve" 502 and
+    stay exact. The ``remote`` ones are 200s, except at most ``budget`` that
+    the gateway couldn't connect within its timeout (a 502 "cannot connect":
+    the network). Rate-limit replies were paced and retried by the client, so
+    a refusal, a reset or any other answer here fails."""
+    o = result["outcomes"]
+    assert o.get("local unresolved", 0) == local, result
+    slow = o.get("remote connect_failed", 0)
+    assert o.get("remote 200", 0) + slow == remote, result
+    assert slow <= budget, result
+    assert sum(o.values()) == local + remote, result
+
+
+async def test_check_load_rejects_refusals():
+    """The checks above, on outcomes the gateway mustn't produce (no Docker)."""
+    good = {"outcomes": {"local unresolved": 380, "remote 200": 97, "remote connect_failed": 3}}
+    check_load(good, 380, 100, 8)
+    for bad in ({"local 503 too many new connections": 380, "remote 503 too many new connections": 100},
+                {"local unresolved": 380, "remote 503 too many new connections": 100},
+                {"local unresolved": 379, "local ConnectionResetError": 1, "remote 200": 100},
+                {"local connect_failed": 380, "remote 200": 100},
+                {"local unresolved": 380, "remote unresolved": 100},
+                {"local unresolved": 380, "remote 200": 91, "remote connect_failed": 9}):
+        with pytest.raises(AssertionError):
+            check_load({"outcomes": bad}, 380, 100, 8)
 
 
 async def test_gateway_memory_under_load(env):
@@ -1432,9 +1470,12 @@ async def test_gateway_memory_under_load(env):
         pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
     app = await _outbound(env)
     try:
-        _, out = _exec_py(app, _load_script(T.gateway_ip(cfg, SLOT, "outbound"), 380, [("1.1.1.1", 443, 100)]))
+        # The 100 tunnels are held while the 380 names are paced through the
+        # app's rate limit (50 a second), so they're all in the gateway together.
+        _, out = _exec_py(app, _load_script(T.gateway_ip(cfg, SLOT, "outbound"), 380, [("1.1.1.1", 443, 100)],
+                                            remote_hold=15))
         print("load:", out)
-        check_load(json.loads(out.replace("'", '"')), 380, 100, LOAD_REMOTE_BUDGET)
+        check_load(json.loads(out.splitlines()[-1]), 380, 100, LOAD_REMOTE_BUDGET)
         gw = client.containers.get(T.GATEWAY_NAME)
         peak = _gateway_peak(gw)
         status, stats = await asyncio.to_thread(driver._control, "GET", "/stats")
@@ -1815,7 +1856,27 @@ async def main():
     print(json.dumps(seen))
 asyncio.run(main())
 """
-STALLED = POOL_COMMON + """
+# The shared barrier for scripts run by ``_run_barrier``: each prints "ready",
+# starts on SIGUSR1 (sent to all of them together), prints "settled <json>" once
+# every peer has its outcome, and holds every tunnel it still has until SIGUSR2,
+# which the test sends only after it has read the gateway's own count.
+BARRIER = """
+import signal
+START, RELEASE = asyncio.Event(), asyncio.Event()
+async def barrier(run):
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGUSR1, START.set)
+    loop.add_signal_handler(signal.SIGUSR2, RELEASE.set)
+    print("ready", flush=True)
+    await asyncio.wait_for(START.wait(), 300)
+    held = [w for w in await run() if w]
+    print("settled " + json.dumps(seen), flush=True)
+    await asyncio.wait_for(RELEASE.wait(), 300)
+    for w in held:
+        w.close()
+    print("done", flush=True)
+"""
+STALLED = POOL_COMMON + BARRIER + """
 TLS = ssl.create_default_context()  # one CA store for all of them (96 MB client)
 LOCAL_TLS = ssl.create_default_context()  # the test's own endpoints: a throwaway certificate
 LOCAL_TLS.check_hostname = False
@@ -1826,69 +1887,182 @@ def left(until):
 async def stall(until, host, port, sni, verify):
     r, w, code = await connect(host, until, rcvbuf=16384, port=port)
     if code != "200":
-        return
+        seen["no_slot" if code is None else "refused"] += 1
+        if w:
+            w.close()
+        return None
     stage = "handshake"
     try:
-        # The remote end gets the whole phase: 256 handshakes and downloads at
-        # once from a slow runner can take a while to answer. The phase bounds
-        # the handshake (TimeoutError), not asyncio's own handshake timeout,
-        # which reports as ConnectionAbortedError like a real abort would.
+        # The phase bounds the handshake (TimeoutError), not asyncio's own
+        # handshake timeout, which reports as ConnectionAbortedError like a
+        # real abort would.
         await asyncio.wait_for(w.start_tls(TLS if verify else LOCAL_TLS, server_hostname=sni,
                                            ssl_handshake_timeout=left(until) + 60), left(until))
         stage = "first_byte"
         w.write(("GET /__down?bytes={size} HTTP/1.1\\r\\nHost: %s\\r\\nConnection: close\\r\\n\\r\\n" % sni).encode())
         await w.drain()
-        await asyncio.wait_for(r.read(1), left(until))
+        first = await asyncio.wait_for(r.read(1), left(until))
     except TimeoutError:
-        # Admitted (the 200 above), but speed.cloudflare.com never got this far
-        # within the phase: the runner's network, not the gateway's pool.
+        # Admitted (the 200 above), but the remote end never got this far
+        # within the phase. A cancelled handshake closes its tunnel; a peer
+        # waiting on the first byte still holds one.
         seen["slow_remote_" + stage] += 1
-        w.close()
-        return
+        if stage == "handshake":
+            return None
+        seen["held_waiting"] += 1
+        return w
     except Exception as e:
         seen["tls_" + type(e).__name__] += 1
         w.close()
-        return
-    try:
-        seen["stalled"] += 1
-        held[0] += 1
-        seen["stalled_at_once"] = max(seen["stalled_at_once"], held[0])
-        try:
-            await asyncio.sleep(max(0, until - time.monotonic()))  # never read again
-        finally:
-            held[0] -= 1
-    except Exception as e:
-        seen["stall_" + type(e).__name__] += 1
-    w.close()
-held = [0]
-async def main():
+        return None
+    if not first:
+        seen["eof_" + stage] += 1  # the tunnel closed before its first byte: not a stalled reader
+        w.close()
+        return None
+    seen["stalled"] += 1
+    return w  # never read again: held until the release
+async def run():
     until = time.monotonic() + {seconds}
-    await asyncio.gather(*(stall(until, h, p, s, v) for h, p, s, v, n in TARGETS for _ in range(n)))
-    print(json.dumps(seen))
-asyncio.run(main())
+    return await asyncio.gather(*(stall(until, h, p, s, v) for h, p, s, v, n in TARGETS for _ in range(n)))
+asyncio.run(barrier(run))
+"""
+# Fill an app's share of the pool again once a phase is over: connections
+# that are admitted and then send nothing (the gateway waits up to
+# HEAD_TIMEOUT for a request), every rate-limit 503 paced and retried.
+REFILL = """
+import asyncio, collections, json, time
+GW = {gw!r}
+seen = collections.Counter()
+async def take(until):
+    while time.monotonic() < until:
+        r, w = await asyncio.open_connection(GW, 3128)
+        try:
+            head = await asyncio.wait_for(r.readuntil(b"\\r\\n\\r\\n"), 2)
+        except TimeoutError:
+            seen["held"] += 1  # admitted: no answer until it sends a request
+            return w
+        except Exception as e:
+            seen["error_" + type(e).__name__] += 1
+            w.close()
+            return None
+        w.close()
+        if head.startswith(b"HTTP/1.1 503") and b"\\r\\nRetry-After:" in head:
+            seen["paced"] += 1
+            await asyncio.sleep(1)
+            continue
+        seen["other_" + head[9:12].decode("latin-1")] += 1
+        return None
+    seen["no_slot"] += 1
+    return None
+async def run():
+    until = time.monotonic() + 8
+    return await asyncio.gather(*(take(until) for _ in range({peers})))
+""" + BARRIER + """
+asyncio.run(barrier(run))
 """
 
 
-
-def check_stalled(st, active, budget):
-    """The stalled-reader phase over the whole pool (MAX_PROXY peers from two apps)."""
+def check_stalled(st, held, active, budget):
+    """The stalled-reader phase over the whole pool (MAX_PROXY peers from two
+    apps). ``held`` is the gateway's own active count read at the barrier,
+    with every peer settled and none released; ``active`` its maximum."""
     from bdh_supervisor import gateway as G
     # The pool: every peer was admitted exactly once and the gateway held all
     # MAX_PROXY tunnels together. These are the gateway's own numbers and stay exact.
     assert 2 * G.APP_MAX_PROXY == G.MAX_PROXY
     assert st["code_200"] == G.MAX_PROXY, st
     assert active == G.MAX_PROXY, active
-    # Each admitted peer then either stalled or ran out of phase waiting on the
-    # remote end (TLS handshake or first byte: the network, not the gateway),
-    # at most ``budget``. Nothing else: a reset or TLS error through the gateway
-    # fails, and so does a peer that's in neither count.
+    # Each admitted peer then either stalled (read a real first byte) or ran
+    # out of phase waiting on the remote end (TLS handshake or first byte), at
+    # most ``budget``. Nothing else: an early close, a reset or TLS error
+    # through the gateway fails, and so does a peer that's in neither count.
     slow = st["slow_remote_handshake"] + st["slow_remote_first_byte"]
-    assert not [k for k in st if k.startswith(("tls_", "stall_", "error_"))], st
+    allowed = {"code_200", "busy_rate", "stalled", "slow_remote_handshake", "slow_remote_first_byte",
+               "held_waiting"}
+    assert not set(st) - allowed, st
     assert st["stalled"] + slow == G.MAX_PROXY, st
     assert slow <= budget, st
-    # All that stalled were held at the same moment.
-    # (Counter.update sums each app's own maximum, at most 128 + 128.)
-    assert st["stalled_at_once"] == st["stalled"], st
+    # Every stalled peer (and every one still waiting on a first byte) was held
+    # by the gateway at the same moment, across both apps.
+    assert held == st["stalled"] + st["held_waiting"], (held, st)
+
+
+def _barrier_lines(containers, prefix, timeout):
+    """The first line starting with ``prefix`` from each container, waiting for all."""
+    deadline, found = time.monotonic() + timeout, {}
+    while len(found) < len(containers):
+        for c in containers:
+            if c.id in found:
+                continue
+            logs = c.logs().decode("utf-8", "replace")
+            hit = [ln for ln in logs.splitlines() if ln.startswith(prefix)]
+            if hit:
+                found[c.id] = hit[0][len(prefix):]
+                continue
+            c.reload()
+            assert c.status in ("created", "running"), (prefix, logs[-2000:])
+        assert time.monotonic() < deadline, ("barrier", prefix, {c.name: c.logs()[-500:] for c in containers})
+        time.sleep(0.2)
+    return [found[c.id] for c in containers]
+
+
+def _run_barrier(env, jobs, timeout=120):
+    """Run BARRIER scripts, one container per (net, script), started together.
+    Returns (seen summed over all, the gateway's active count while every peer
+    was settled and none released)."""
+    client, driver = env["client"], env["driver"]
+    cs = []
+    try:
+        for net, script in jobs:
+            c = client.containers.create(env["images"]["hello"][0], ["python", "-c", script], entrypoint=[],
+                                         user="10001:10001", network=net.name, read_only=True, mem_limit="96m")
+            c.start()
+            cs.append(c)
+        _barrier_lines(cs, "ready", 60)
+        for c in cs:
+            c.kill(signal="SIGUSR1")
+        settled = _barrier_lines(cs, "settled ", timeout)
+        status, stats = driver._control("GET", "/stats")
+        assert status == 200, (status, stats)
+        for c in cs:  # the count above was taken while every one of them still held its tunnels
+            c.reload()
+            assert c.status == "running", ("let go before the release", c.logs()[-1000:])
+        for c in cs:
+            c.kill(signal="SIGUSR2")
+        _barrier_lines(cs, "done", 60)
+        seen = collections.Counter()
+        for out in settled:
+            seen.update(json.loads(out))
+        return seen, stats["active"]
+    finally:
+        for c in cs:
+            c.remove(force=True)
+
+
+def _wait_released(driver, baseline, timeout=30):
+    """Every slot a phase took is given back: the gateway's active count
+    returns to ``baseline``."""
+    deadline, active = time.monotonic() + timeout, None
+    while time.monotonic() < deadline:
+        status, stats = driver._control("GET", "/stats")
+        if status == 200:
+            active = stats["active"]
+            if active == baseline:
+                return
+        time.sleep(0.5)
+    raise AssertionError(f"pool slots not released: active {active}, baseline {baseline}")
+
+
+def _check_refill(env, driver, baseline, nets):
+    """The apps on ``nets`` [(net, gateway ip)] fill their whole share again
+    at once, which needs both the pool's and each app's count released."""
+    from bdh_supervisor import gateway as G
+    seen, held = _run_barrier(env, [(net, REFILL.format(gw=ip, peers=G.APP_MAX_PROXY)) for net, ip in nets])
+    print(f"refill: seen {dict(seen)}; gateway active {held}")
+    assert seen["held"] == len(nets) * G.APP_MAX_PROXY, seen
+    assert not set(seen) - {"held", "paced"}, seen
+    assert held == baseline + len(nets) * G.APP_MAX_PROXY, (held, baseline)
+    _wait_released(driver, baseline)
 
 
 def _sample_gateway(driver, gw, out, done):
@@ -1929,27 +2103,37 @@ async def test_gateway_pool_and_slow_peers(env):
         url = f"http://{T.gateway_ip(cfg, SLOT, 'outbound')}:8099/_broker/ping"
         holders, knocker = nets[:POOL_APPS], nets[POOL_APPS]
 
-        async def phase(name, jobs):
+        status, stats = await asyncio.to_thread(driver._control, "GET", "/stats")
+        assert status == 200, (status, stats)
+        baseline = stats["active"]
+
+        async def phase(name, jobs, barrier=False):
             sample, done = {"mem": [], "active": 0, "rejected": 0}, threading.Event()
             watcher = threading.Thread(target=_sample_gateway, args=(driver, gw, sample, done), daemon=True)
             watcher.start()
             relay = {"lat": [], "errs": 0}
             cpu0 = _cpu(gw)
-            outs = await asyncio.gather(asyncio.to_thread(_relay_pings, url, PHASE_SECONDS, relay),
-                                        *(asyncio.to_thread(_run_on, env, net, script) for net, script in jobs))
+            if barrier:
+                work = [asyncio.to_thread(_run_barrier, env, jobs)]
+            else:
+                work = [asyncio.to_thread(_run_on, env, net, script) for net, script in jobs]
+            outs = await asyncio.gather(asyncio.to_thread(_relay_pings, url, PHASE_SECONDS, relay), *work)
             cpu = {k: v - cpu0[k] for k, v in _cpu(gw).items()}
             done.set()
             watcher.join(5)
-            seen = collections.Counter()
-            for _code, out in outs[1:]:
-                seen.update(json.loads(out.splitlines()[-1]))
-            phases[name] = {"seen": seen, "relay": relay, "cpu": cpu, **sample}
+            seen, held = collections.Counter(), None
+            if barrier:
+                seen, held = outs[1]
+            else:
+                for _code, out in outs[1:]:
+                    seen.update(json.loads(out.splitlines()[-1]))
+            phases[name] = {"seen": seen, "relay": relay, "cpu": cpu, "held": held, **sample}
             print(f"\n{name}: seen {dict(seen)}; gateway memory.current max {max(sample['mem']) / 2**20:.1f} MiB "
                   f"(n={len(sample['mem'])}, anon max {sample.get('anon', 0) / 2**20:.1f}, "
                   f"sock max {sample.get('sock', 0) / 2**20:.1f}); active max {sample['active']}; "
                   f"rejected {sample['rejected']}; "
-                  f"gateway cpu {cpu}; relay {_summary(relay['lat'])} errs {relay['errs']}")
-            await asyncio.sleep(3)  # tunnels close before the next phase
+                  f"gateway cpu {cpu}; relay {_summary(relay['lat'])} errs {relay['errs']}; held {held}")
+            await asyncio.to_thread(_wait_released, driver, baseline)  # every tunnel's slot given back
             return phases[name]
 
         pool = await phase("pool", [
@@ -1961,7 +2145,9 @@ async def test_gateway_pool_and_slow_peers(env):
             (net, STALLED.format(gw=ip, seconds=PHASE_SECONDS, size=1_000_000,
                                  targets=[("speed.cloudflare.com", 443, "speed.cloudflare.com", True,
                                            G.APP_MAX_PROXY)]))
-            for _a, net, ip in holders[:2]])
+            for _a, net, ip in holders[:2]], barrier=True)
+        # The pool and each app's share came back whole: the stalled apps fill them again.
+        await asyncio.to_thread(_check_refill, env, driver, baseline, [(net, ip) for _a, net, ip in holders[:2]])
         gw.reload()
         peak = _gateway_peak(gw)
         print(f"\ngateway memory.peak over all phases {peak / 2**20:.1f} MiB; restarts {gw.attrs['RestartCount']}, "
@@ -1989,7 +2175,8 @@ async def test_gateway_pool_and_slow_peers(env):
         assert hello["seen"]["dribbled"] > 0 and unknown_sni > 0
         # Stalled readers: backpressure, so far less than was asked for crossed the gateway.
         st = stalled["seen"]
-        check_stalled(st, stalled["active"], SLOW_REMOTE_BUDGET)
+        # The one place a slow remote is allowed: speed.cloudflare.com over the runner's network.
+        check_stalled(st, stalled["held"], stalled["active"], SLOW_REMOTE_BUDGET)
         assert sum(stalled_down) < 0.5 * stalled["seen"]["stalled"] * 1_000_000, sum(stalled_down)
         for name, ph in phases.items():
             assert max(ph["mem"]) < 48 * 2**20, (name, max(ph["mem"]))
@@ -2007,7 +2194,8 @@ async def test_gateway_pool_and_slow_peers(env):
 # only on this host's bridge for the test, and the gateway is attached to it).
 # "slow": :443 takes the TCP connection and never answers the ClientHello;
 # :80 finishes TLS and never sends a byte. "data": :443 finishes TLS and sends
-# 1 MB, like speed.cloudflare.com, to peers that then never read again.
+# 1 MB, like speed.cloudflare.com, to peers that then never read again; :80
+# finishes TLS, reads the request and closes before the first byte.
 SLOW_NET = "zzslowremote"
 SLOW_SUBNET = "11.213.77.0/24"
 SLOW_BLACKHOLE = "11.213.77.250"  # nothing there: the gateway can't connect
@@ -2028,12 +2216,19 @@ async def data(r, w):
     except Exception:
         pass
     await asyncio.sleep(3600)
+async def eof(r, w):
+    try:
+        await r.readuntil(b"\\r\\n\\r\\n")
+    except Exception:
+        pass
+    w.close()
 async def main():
     if sys.argv[1] == "slow":
         await asyncio.start_server(silent, "0.0.0.0", 443, backlog=1024)
         await asyncio.start_server(silent, "0.0.0.0", 80, backlog=1024, ssl=ctx)
     else:
         await asyncio.start_server(data, "0.0.0.0", 443, backlog=1024, ssl=ctx)
+        await asyncio.start_server(eof, "0.0.0.0", 80, backlog=1024, ssl=ctx)
     print("ready", flush=True)
     await asyncio.Event().wait()
 asyncio.run(main())
@@ -2076,10 +2271,14 @@ def _slow_remote(env, gw):
 
 
 async def test_gateway_counts_slow_remotes_apart(env):
-    """The slow-remote accounting of the pool and load tests, on remote ends
-    that are slow on purpose: peers left waiting on the TLS handshake or the
-    first byte are counted apart while the pool's numbers stay exact; over the
-    budget fails. A remote CONNECT the gateway can't connect is its 502."""
+    """The slow-remote accounting of the pool and load tests, on local remote
+    ends. Responsive ends: the whole pool stalls with no slow peer at all, so
+    a stall in the gateway's own forwarding can't hide in the allowance. Slow
+    ends: peers left waiting on the TLS handshake or the first byte are counted
+    apart while the pool's numbers stay exact; over the budget fails. A tunnel
+    closed before its first byte isn't a stalled reader. After every run the
+    pool's and each app's slots come back and refill. A remote CONNECT the
+    gateway can't connect is its 502 "cannot connect"."""
     cfg, driver, client, T = env["cfg"], env["driver"], env["client"], env["T"]
     if not cfg.gateway_image:
         pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
@@ -2094,43 +2293,68 @@ async def test_gateway_counts_slow_remotes_apart(env):
         started_at = gw.attrs["State"]["StartedAt"]
         ips = await asyncio.to_thread(_slow_remote, env, gw)
         slow, data = ips["slow"], ips["data"]
-        # Per app (128 = APP_MAX_PROXY): 120 stall on data, 5 wait on the
-        # handshake, 3 on the first byte. Two apps: 240 + 10 + 6 = 256.
-        targets = [(data, 443, "slow.test", False, G.APP_MAX_PROXY - 8),
-                   (slow, 443, "slow.test", False, 5), (slow, 80, "slow.test", False, 3)]
-        sample, done = {"mem": [], "active": 0, "rejected": 0}, threading.Event()
-        watcher = threading.Thread(target=_sample_gateway, args=(driver, gw, sample, done), daemon=True)
-        watcher.start()
-        outs = await asyncio.gather(*(
-            asyncio.to_thread(_run_on, env, net, STALLED.format(gw=ip, seconds=SLOW_SECONDS, size=1_000_000,
-                                                                 targets=targets))
-            for _a, net, ip in nets[:2]))
-        done.set()
-        watcher.join(5)
-        st = collections.Counter()
-        for _code, out in outs:
-            st.update(json.loads(out.splitlines()[-1]))
-        print(f"\nslow remotes: seen {dict(st)}; active max {sample['active']}")
-        check_stalled(st, sample["active"], 16)
-        assert (st["stalled"], st["slow_remote_handshake"], st["slow_remote_first_byte"]) == (240, 10, 6), st
-        with pytest.raises(AssertionError):
-            check_stalled(st, sample["active"], 15)  # one over the budget fails
+        status, stats = await asyncio.to_thread(driver._control, "GET", "/stats")
+        baseline = stats["active"]
+        pair = [(net, ip) for _a, net, ip in nets[:2]]
 
-        await asyncio.sleep(3)  # those tunnels close
+        async def run(name, targets):
+            sample, done = {"mem": [], "active": 0, "rejected": 0}, threading.Event()
+            watcher = threading.Thread(target=_sample_gateway, args=(driver, gw, sample, done), daemon=True)
+            watcher.start()
+            try:
+                st, held = await asyncio.to_thread(_run_barrier, env, [
+                    (net, STALLED.format(gw=ip, seconds=SLOW_SECONDS, size=1_000_000, targets=targets))
+                    for net, ip in pair])
+            finally:
+                done.set()
+                watcher.join(5)
+            print(f"\n{name}: seen {dict(st)}; held {held}; active max {sample['active']}")
+            return st, held, sample["active"]
+
+        async def released():
+            await asyncio.to_thread(_wait_released, driver, baseline)
+            await asyncio.to_thread(_check_refill, env, driver, baseline, pair)
+
+        # Responsive ends, the whole pool (2 x 128): no slow peer is allowed.
+        st, held, active = await run("responsive", [(data, 443, "slow.test", False, G.APP_MAX_PROXY)])
+        check_stalled(st, held, active, 0)
+        assert st["stalled"] == G.MAX_PROXY and held == G.MAX_PROXY, st
+        await released()
+
+        # Slow ends. Per app: 120 stall on data, 5 wait on the handshake, 3 on
+        # the first byte. Two apps: 240 + 10 + 6 = 256.
+        st, held, active = await run("slow", [(data, 443, "slow.test", False, G.APP_MAX_PROXY - 8),
+                                              (slow, 443, "slow.test", False, 5),
+                                              (slow, 80, "slow.test", False, 3)])
+        check_stalled(st, held, active, 16)
+        assert (st["stalled"], st["slow_remote_handshake"], st["slow_remote_first_byte"]) == (240, 10, 6), st
+        assert held == 240 + 6, held  # a cancelled handshake gave its slot back; a first-byte wait didn't
+        with pytest.raises(AssertionError):
+            check_stalled(st, held, active, 15)  # one over the budget fails
+        await released()
+
+        # A tunnel the remote closes before its first byte (one per app) fails the check.
+        st, held, active = await run("eof", [(data, 443, "slow.test", False, G.APP_MAX_PROXY - 1),
+                                             (data, 80, "slow.test", False, 1)])
+        assert st["eof_first_byte"] == 2 and st["stalled"] == G.MAX_PROXY - 2, st
+        with pytest.raises(AssertionError):
+            check_stalled(st, held, active, 16)
+        await released()
+
         app_id, net, ip = nets[2]
         _code, out = await asyncio.to_thread(_run_on, env, net, _load_script(
             ip, 40, [(data, 443, 6), (SLOW_BLACKHOLE, 443, 4)]))
-        outcomes = json.loads(out.splitlines()[-1].replace("'", '"'))
-        print(f"slow remotes, load: {outcomes}")
-        check_load(outcomes, 40, 10, 4)
-        assert outcomes.get("remote HTTP/1.1 502") == 4, outcomes
+        result = json.loads(out.splitlines()[-1])
+        print(f"slow remotes, load: {result}")
+        check_load(result, 40, 10, 4)
+        assert result["outcomes"]["remote connect_failed"] == 4, result
         with pytest.raises(AssertionError):
-            check_load(outcomes, 40, 10, 3)
+            check_load(result, 40, 10, 3)
         gw.reload()
         assert gw.attrs["State"]["StartedAt"] == started_at and gw.attrs["RestartCount"] == 0, gw.attrs["State"]
     finally:
-        await asyncio.to_thread(_slow_remote_cleanup, client)
         driver.stop(APP)
+        _slow_remote_cleanup(client)
         for app_id, _slot in apps:
             driver._remove_network(app_id)
 
