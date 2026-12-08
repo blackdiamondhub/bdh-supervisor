@@ -12,11 +12,13 @@ The guard below fails on the ways that can slip back, each with a negative
 control: a throughput comparison outside check_window, a floor written as a
 number, a check_window that doesn't derive its floor from WINDOW_BIG, and a
 throughput test whose far end isn't the local bulk server (or that names an
-internet host).
+internet host), and a test that installs packages while it runs (the shaped
+link's tc and ping come from an image scripts/build.sh builds).
 """
 import ast
 import importlib.util
 import re
+import socket
 from pathlib import Path
 
 import pytest
@@ -25,6 +27,7 @@ TESTS = Path(__file__).parent
 JUDGE = "check_window"
 LOCAL_REMOTE = "_bulk_remote"
 THROUGHPUT = re.compile(r"Bps|throughput|THROUGHPUT|FLOOR|\bfloor\b|ceiling", re.IGNORECASE)
+INSTALLS = re.compile(r"\bapk add\b|apt-get install|pip install")
 INTERNET_HOST = re.compile(r"\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|dev|cloud)\b", re.IGNORECASE)
 
 
@@ -49,6 +52,9 @@ def _number(node):
 def throughput_gate_problems(source, filename="<test>"):
     problems = []
     tree = ast.parse(source)
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Constant) and isinstance(n.value, str) and (m := INSTALLS.search(n.value)):
+            problems.append(f"{filename}:{n.lineno} installs packages while the test runs ({m.group()})")
     strings = {}
     for n in tree.body:
         if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
@@ -132,6 +138,8 @@ async def test_more(env, gw):
     "an internet host as a literal": GOOD.replace(
         "BULK_CLIENT.format(remote=remote)", 'BULK_CLIENT.format(remote="speed.cloudflare.com")'),
     "no local far end": GOOD.replace("server, remote, gw_ip = _bulk_remote(env, gw)", 'remote = "1.1.1.1"'),
+    # The review's case: tc fetched from a package mirror on every run.
+    "a package installed at test time": GOOD + 'DELAY = "apk add -q iproute2-tc; tc qdisc add dev eth0 root netem"\n',
 }
 
 RULES = {
@@ -143,6 +151,7 @@ RULES = {
     "the far end is the internet": ["against an internet host (speed.cloudflare.com in BULK_CLIENT)"],
     "an internet host as a literal": ["against an internet host (speed.cloudflare.com in a literal)"],
     "no local far end": ["without the local far end"],
+    "a package installed at test time": ["installs packages while the test runs (apk add)"],
 }
 
 
@@ -161,11 +170,16 @@ def test_the_guard_names_the_rule_broken(case):
 GW = "11.213.78.3"
 
 
-def _runs(delayed_bps=2_890_000, direct_bps=58_000_000, window=186_368, wscale=7, peer=GW, sent=20_000_000):
-    def run(bps, wnd):
-        return {"bytes": 20_000_064, "seconds": 20e6 / bps, "Bps": bps,
+def _ping(ms):
+    return f"rtt min/avg/max/mdev = {ms - 0.01:.3f}/{ms:.3f}/{ms + 0.01:.3f}/0.006 ms"
+
+
+def _runs(delayed_bps=2_890_000, direct_bps=58_000_000, window=186_368, wscale=7, peer=GW, sent=20_000_000,
+          direct_ping=_ping(0.06), delayed_ping=_ping(50.06)):
+    def run(bps, wnd, ping):
+        return {"bytes": 20_000_064, "seconds": 20e6 / bps, "Bps": bps, "ping": ping,
                 "server": {"peer": peer, "sent": sent, "max_window": wnd, "wscale": wscale}}
-    return {"direct": run(direct_bps, window), "delayed": run(delayed_bps, window)}
+    return {"direct": run(direct_bps, window, direct_ping), "delayed": run(delayed_bps, window, delayed_ping)}
 
 
 def test_a_granted_window_passes():
@@ -181,6 +195,12 @@ def test_a_granted_window_passes():
     ({"direct_bps": 3_300_000}, "this host can't tell the window from the CPU"),
     ({"peer": "11.213.78.9"}, "didn't come through the gateway's tunnel"),
     ({"sent": 1_000_000}, "'direct'"),
+    # The link wasn't shaped: a fast host passes every other check.
+    ({"delayed_ping": _ping(0.06), "delayed_bps": 40_000_000}, "the delayed link isn't shaped as configured"),
+    ({"delayed_ping": _ping(80.0)}, "the delayed link isn't shaped as configured: 80.0 ms"),
+    ({"delayed_ping": ""}, "delayed: no round trip measured"),
+    ({"direct_ping": "ping: bad address"}, "direct: no round trip measured"),
+    ({"direct_ping": _ping(50.0)}, "the direct link isn't direct"),
 ])
 def test_check_window_fails_by_name(change, message):
     with pytest.raises(AssertionError, match=re.escape(message)):
@@ -192,3 +212,39 @@ def test_the_floor_tells_a_granted_window_from_an_unscaled_one():
     rtt = IT.WINDOW_DELAY_MS / 1000
     assert IT.WINDOW_FLOOR_SHARE * G.WINDOW_BIG / rtt > 1.25 * IT.UNSCALED_WINDOW / rtt
     assert IT.WINDOW_WIDENED_SHARE * G.WINDOW_BIG > IT.UNSCALED_WINDOW
+
+
+def _read_head():
+    ns = {}
+    exec(IT.CONNECT_HEAD, ns)  # the client's own code, as it runs in the app container
+    return ns["read_head"]
+
+
+def test_the_connect_head_is_read_up_to_its_end_and_no_further():
+    a, b = socket.socketpair()
+    with a, b:
+        b.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n\x16\x03\x01")
+        assert _read_head()(a) == b"HTTP/1.1 200 Connection established\r\n\r\n"
+        assert a.recv(3) == b"\x16\x03\x01"  # the server's TLS is left for the TLS layer
+
+
+def _eof_after(data):
+    def peer(b):
+        b.sendall(data)
+        b.shutdown(socket.SHUT_WR)
+    return peer
+
+
+@pytest.mark.parametrize("peer, kwargs, message", [
+    (_eof_after(b"HTTP/1.1 200 OK\r\n"), {},
+     r"the gateway closed before the CONNECT reply ended: b'HTTP/1.1 200 OK\r\n'"),
+    (_eof_after(b""), {}, "the gateway closed before the CONNECT reply ended: b''"),
+    (lambda b: b.sendall(b"x" * 300), {"limit": 256}, "the CONNECT reply head is over 256 bytes"),
+    (lambda b: b.sendall(b"HTTP/1.1 200"), {"timeout": 0.2}, "no CONNECT reply within 0.2 s: b'HTTP/1.1 200'"),
+])
+def test_a_connect_head_that_never_ends_fails_fast(peer, kwargs, message):
+    a, b = socket.socketpair()
+    with a, b:
+        peer(b)
+        with pytest.raises(SystemExit, match=re.escape(message)):
+            _read_head()(a, **kwargs)

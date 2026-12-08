@@ -2891,7 +2891,9 @@ async def test_gateway_counts_slow_remotes_apart(env):
 # bridge in a public range (as for the slow remotes), the delay is netem on
 # that server's interface, and what is judged is the window itself: the server
 # reads the window the gateway advertises (TCP_INFO), and the throughput floor
-# is derived from WINDOW_BIG and the delay, in check_window alone.
+# is derived from WINDOW_BIG and the delay, in check_window alone. The delay
+# is applied, and the round trip pinged, from a helper image scripts/build.sh
+# builds (tc, ping), so nothing is installed while the test runs.
 BULK_NET = "zzbulkremote"
 BULK_SUBNET = "11.213.78.0/24"
 BULK_BYTES = 20_000_000
@@ -2899,6 +2901,8 @@ WINDOW_DELAY_MS = 50
 WINDOW_FLOOR_SHARE = 0.5  # of WINDOW_BIG / delay: slow start, TLS and the 0.5 CPU gateway
 WINDOW_WIDENED_SHARE = 0.75  # of WINDOW_BIG, the most the gateway advertised (~0.95 measured)
 UNSCALED_WINDOW = 65535  # the most a window without window scaling can be
+RTT_SLACK_MS = 5  # measured round trip = the delay added, give or take this (a local bridge adds ~0.05 ms)
+NETEM_IMAGE = os.environ.get("BDH_TEST_NETEM_IMAGE", "bdh-test-netem:test")
 BULK_SERVER = """
 import asyncio, json, socket, ssl, struct, subprocess
 subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "/tmp/k", "-out", "/tmp/c",
@@ -2939,13 +2943,31 @@ async def main():
     await asyncio.Event().wait()
 asyncio.run(main())
 """
+# The proxy's reply head, read a byte at a time (what follows it is the
+# server's TLS), bounded in time and size; the gateway closing first fails at once.
+CONNECT_HEAD = """
+def read_head(sock, limit=8192, timeout=15):
+    sock.settimeout(timeout)
+    head = b""
+    try:
+        while not head.endswith(b"\\r\\n\\r\\n"):
+            if len(head) >= limit:
+                raise SystemExit("the CONNECT reply head is over %d bytes: %r" % (limit, head[:200]))
+            d = sock.recv(1)
+            if not d:
+                raise SystemExit("the gateway closed before the CONNECT reply ended: %r" % head)
+            head += d
+    except TimeoutError:
+        raise SystemExit("no CONNECT reply within %s s: %r" % (timeout, head)) from None
+    sock.settimeout(60)
+    return head
+"""
 BULK_CLIENT = """
 import json, socket, ssl, time
+{read_head}
 s = socket.create_connection(({gw!r}, 3128), timeout=60)
 s.sendall(("CONNECT {remote}:443 HTTP/1.1\\r\\nHost: {remote}:443\\r\\n\\r\\n").encode())
-head = b""
-while not head.endswith(b"\\r\\n\\r\\n"):
-    head += s.recv(1)
+head = read_head(s)
 assert head.startswith(b"HTTP/1.1 200"), head
 ctx = ssl.create_default_context()
 ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
@@ -2962,11 +2984,7 @@ while True:
 took = time.monotonic() - first
 print(json.dumps({{"bytes": got, "seconds": round(took, 3), "Bps": round(got / took)}}))
 """
-DELAY = """
-apk add -q iproute2-tc iputils >/dev/null 2>&1 || exit 3
-tc qdisc {op} dev eth0 root {rule} || exit 4
-ping -c 5 -q {peer} | tail -n 1
-"""
+RTT = re.compile(r"rtt min/avg/max/mdev = [0-9.]+/([0-9.]+)/")
 
 
 def _bulk_cleanup(client):
@@ -3002,12 +3020,33 @@ def _bulk_remote(env, gw):
             gw.attrs["NetworkSettings"]["Networks"][BULK_NET]["IPAddress"])
 
 
-def _delay(env, server, op, rule, peer):
-    """tc netem on the bulk server's interface: every round trip to it gets the delay."""
-    out = env["client"].containers.run(
-        "alpine:3.20", ["sh", "-c", DELAY.format(op=op, rule=rule, peer=peer)], network_mode=f"container:{server.id}",
-        cap_add=["NET_ADMIN", "NET_RAW"], remove=True)
+def _in_server(env, server, script):
+    """``script`` in the bulk server's network namespace, from NETEM_IMAGE."""
+    import docker
+    client = env["client"]
+    try:
+        client.images.get(NETEM_IMAGE)
+    except docker.errors.ImageNotFound:
+        pytest.fail(f"no {NETEM_IMAGE}: scripts/build.sh builds it (the test installs nothing)")
+    out = client.containers.run(NETEM_IMAGE, ["sh", "-c", script], network_mode=f"container:{server.id}",
+                                cap_add=["NET_ADMIN", "NET_RAW"], remove=True)
     return out.decode().strip()
+
+
+def _delay(env, server, op, rule=""):
+    """tc netem on the bulk server's interface: every round trip to it gets the delay."""
+    return _in_server(env, server, f"tc qdisc {op} dev eth0 root {rule}")
+
+
+def _ping(env, server, peer):
+    """The round trip from the bulk server to ``peer`` (ping's summary line)."""
+    return _in_server(env, server, f"ping -c 5 -q {peer} | tail -n 1")
+
+
+def _rtt_ms(label, run):
+    m = RTT.search(run.get("ping") or "")
+    assert m, f"{label}: no round trip measured to the gateway (ping said {run.get('ping')!r})"
+    return float(m.group(1))
 
 
 def _bulk_reports(server, n):
@@ -3022,11 +3061,24 @@ def _bulk_reports(server, n):
 
 def check_window(runs, gateway_ip, delay_ms=WINDOW_DELAY_MS):
     """The one judge of a tunnel's throughput. ``runs`` has "direct" and
-    "delayed", each the client's {"bytes", "seconds", "Bps"} plus the
-    server's report of that connection. The floor is a share of what the
-    granted window allows at ``delay_ms`` (WINDOW_BIG / round trip), never a
-    number of its own."""
+    "delayed", each the client's {"bytes", "seconds", "Bps"}, the round trip
+    pinged just before ("ping") and the server's report of that connection.
+
+    The floor is a share of what the granted window allows at ``delay_ms``
+    (WINDOW_BIG / round trip: 1.97 MB/s at 50 ms), never a number of its own.
+    It replaced an absolute 2 MB/s on purpose: a fixed number is right for one
+    host and one path only, while this one moves with the window it judges.
+    It still fails a window stuck at 64 KB (no window scale: 1.3 MB/s), one
+    never granted (WINDOW_SMALL), and a WINDOW_BIG cut below what the floor
+    was set for (the floor is asserted above an unscaled window's ceiling).
+    And the measured round trip has to be the delay added, so a link that
+    wasn't shaped (or a ping that didn't run) can't pass on a fast host."""
     from bdh_supervisor import gateway as G
+    direct_rtt, delayed_rtt = _rtt_ms("direct", runs["direct"]), _rtt_ms("delayed", runs["delayed"])
+    assert direct_rtt < RTT_SLACK_MS, f"the direct link isn't direct: {direct_rtt} ms round trip: {runs}"
+    assert delay_ms <= delayed_rtt <= delay_ms + RTT_SLACK_MS, (
+        f"the delayed link isn't shaped as configured: {delayed_rtt} ms round trip measured, "
+        f"{delay_ms} ms added: {runs}")
     rtt = delay_ms / 1000
     ceiling = G.WINDOW_BIG / rtt
     floor = WINDOW_FLOOR_SHARE * ceiling
@@ -3069,15 +3121,19 @@ async def test_one_tunnel_downloads_fast_enough_over_a_slow_link(env):
         assert await asyncio.to_thread(env["driver"].push_slots)
         gw = client.containers.get(T.GATEWAY_NAME)
         server, remote, gw_ip = await asyncio.to_thread(_bulk_remote, env, gw)
-        script = BULK_CLIENT.format(gw=ip, remote=remote, size=BULK_BYTES)
+        script = BULK_CLIENT.format(read_head=CONNECT_HEAD, gw=ip, remote=remote, size=BULK_BYTES)
         runs = {}
         for label, rule in (("direct", None), ("delayed", f"netem delay {WINDOW_DELAY_MS}ms")):
-            rtt = await asyncio.to_thread(_delay, env, server, "add", rule, gw_ip) if rule else ""
+            shaped = False
             try:
+                if rule:
+                    await asyncio.to_thread(_delay, env, server, "add", rule)
+                    shaped = True
+                rtt = await asyncio.to_thread(_ping, env, server, gw_ip)
                 code, out = await asyncio.to_thread(_run_on, env, net, script)
             finally:
-                if rule:
-                    await asyncio.to_thread(_delay, env, server, "del", "", gw_ip)
+                if shaped:
+                    await asyncio.to_thread(_delay, env, server, "del")
             assert code == 0, out
             reports = await asyncio.to_thread(_bulk_reports, server, len(runs) + 1)
             assert len(reports) == len(runs) + 1, reports
