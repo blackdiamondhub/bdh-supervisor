@@ -25,11 +25,12 @@ import pytest
 from tests.test_integration_docker import (
     APP,
     FETCH,
+    GATEWAY_MEMORY_BUDGET,
     PREFIX,
     TOKEN,
     RegistryCatalog,
-    _cgroup,
     _exec_py,
+    _gateway_held,
     _outbound,
     _teardown,
 )
@@ -183,7 +184,7 @@ async def test_old_hub_holds_reports_and_apps_are_unaffected(env):
         fetches += [("app", a), ("net2", b)]
         refused.append(c)
         stats = await asyncio.to_thread(_stats, driver)
-        mem = int(_cgroup(gw, "memory.current").strip())
+        mem = _gateway_held(gw)
         samples.append({"t": round(time.monotonic() - t0 + minute * 60), "mem": mem,
                         "pending": stats["pending_bytes"], "dropped": stats["dropped"], "lost": stats["lost"],
                         "keys": stats["keys"], "rejected": stats["rejected"]})
@@ -229,7 +230,7 @@ async def test_old_hub_holds_reports_and_apps_are_unaffected(env):
         assert len(lines) <= 20 + 2 * MINUTES, lines[:40]
         # Flat memory after warm-up (well under the 48 MiB gate, no growth).
         assert max(warm) - min(warm) < 2 * 1048576, warm
-        assert max(mems) < 48 * 1048576, mems
+        assert max(mems) < GATEWAY_MEMORY_BUDGET, mems
         # Apps unaffected: every fetch got an HTTP answer; none is refused.
         assert not result["fetch_errors"], result["fetch_errors"]
         assert all(r.startswith("HTTP/1.1 403") for r in refused), sorted(set(refused))
