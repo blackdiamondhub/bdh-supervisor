@@ -2880,6 +2880,162 @@ async def test_gateway_counts_slow_remotes_apart(env):
             driver._remove_network(app_id)
 
 
+# Peers for test_gateway_frees_the_slots_of_a_gone_app. "live" stalls readers
+# (a zero window, like STALLED) until SIGUSR1, then reads every body to the
+# end. "gone" holds stalled readers, idle tunnels and idle relay connections
+# until the test takes its network away.
+GONE_PEERS = POOL_COMMON + """
+import signal, sys
+MODE, DATA, SLOW, N = sys.argv[1], {data!r}, {slow!r}, {n}
+LOCAL_TLS = ssl.create_default_context()
+LOCAL_TLS.check_hostname = False
+LOCAL_TLS.verify_mode = ssl.CERT_NONE
+async def stalled(until):
+    r, w, code = await connect(DATA, until, rcvbuf=16384)
+    assert code == "200", code
+    await w.start_tls(LOCAL_TLS, server_hostname="slow.test")
+    w.write(b"GET /__down HTTP/1.1\\r\\nHost: slow.test\\r\\n\\r\\n")
+    await w.drain()
+    head = await r.readuntil(b"\\r\\n\\r\\n")
+    first = await r.read(1)
+    assert head.startswith(b"HTTP/1.1 200") and first, (head, first)
+    return r, w, 1
+async def idle(until):
+    r, w, code = await connect(SLOW, until)
+    assert code == "200", code
+    return r, w, 0
+async def relay(until):
+    r, w = await asyncio.open_connection(GW, 8099)
+    return r, w, 0
+async def drain(r, got):
+    while d := await r.read(65536):
+        got += len(d)
+        if got >= 1_000_000:
+            break
+    return got
+async def main():
+    until = time.monotonic() + 60
+    go = asyncio.Event()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, go.set)
+    if MODE == "live":
+        held = await asyncio.gather(*(stalled(until) for _ in range(N)))
+        print("held " + json.dumps({{"stalled": len(held)}}), flush=True)
+        await go.wait()
+        got = await asyncio.wait_for(asyncio.gather(*(drain(r, n) for r, w, n in held)), 120)
+        print("read " + json.dumps(got), flush=True)
+    else:
+        held = await asyncio.gather(*(stalled(until) for _ in range(N)), *(idle(until) for _ in range(N)),
+                                    *(relay(until) for _ in range(N)))
+        print("held " + json.dumps({{"tunnels": 2 * N, "relays": N}}), flush=True)
+        await asyncio.Event().wait()
+asyncio.run(main())
+"""
+GONE_N = 8
+# The live readers stay stalled at least this long: past every bound below and
+# past the 20 s TCP_USER_TIMEOUT that would have cut them.
+LIVE_HOLD = 60
+
+
+def _gone_within():
+    """The longest the gateway may take to find a gone app's sockets: an idle
+    one's keepalive (idle, then one unanswered interval) plus LIVENESS_STRIKES
+    looks, and a margin for a busy host."""
+    from bdh_supervisor import gateway as G
+    idle, interval, _count = G.KEEPALIVE
+    return idle + interval + (G.LIVENESS_STRIKES + 1) * G.LIVENESS_EVERY + 15
+
+
+def _gw_stats(driver):
+    status, stats = driver._control("GET", "/stats")
+    assert status == 200, (status, stats)
+    return stats
+
+
+async def test_gateway_frees_the_slots_of_a_gone_app(env):
+    """An app that goes without a word (its network taken away, then killed:
+    no FIN, RST or ACK reaches the gateway again) leaves stalled readers, idle
+    tunnels and idle relay connections behind. The gateway finds each one
+    (TCP_INFO: a probe or keepalive nobody answers) and gives the slot back
+    within _gone_within(). The control: live readers on another app stall
+    for LIVE_HOLD seconds (zero window, every probe answered), keep their
+    tunnels through all of it and then read every byte."""
+    cfg, driver, client, T = env["cfg"], env["driver"], env["client"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    apps = [("zzgone0", SLOT + 50), ("zzlive0", SLOT + 51)]
+    cs = []
+    try:
+        await _outbound(env)
+        nets = [await asyncio.to_thread(_load_network, env, app_id, slot) for app_id, slot in apps]
+        assert await asyncio.to_thread(driver.push_slots)
+        gw = client.containers.get(T.GATEWAY_NAME)
+        started_at = gw.attrs["State"]["StartedAt"]
+        ips = await asyncio.to_thread(_slow_remote, env, gw)
+        base = await asyncio.to_thread(_gw_stats, driver)
+        (gone_net, gone_ip), (live_net, live_ip) = nets
+        script = {ip: GONE_PEERS.format(gw=ip, data=ips["data"], slow=ips["slow"], n=GONE_N)
+                  for ip in (gone_ip, live_ip)}
+        for mode, net, ip in (("gone", gone_net, gone_ip), ("live", live_net, live_ip)):
+            c = client.containers.create(env["images"]["hello"][0], ["python", "-c", script[ip], mode],
+                                         entrypoint=[], user="10001:10001", network=net.name, read_only=True,
+                                         mem_limit="96m")
+            cs.append(c)
+            c.start()
+        gone_box, live_box = cs
+        await asyncio.to_thread(_barrier_lines, cs, "held ", 90)
+        live_since = time.monotonic()
+        held = await asyncio.to_thread(_gw_stats, driver)
+        assert held["active"] == base["active"] + 3 * GONE_N, (base, held)
+        assert held["relay_active"] == base["relay_active"] + GONE_N, (base, held)
+
+        # The app goes: off its network first, so nothing it sends on the way
+        # out (FIN, RST) reaches the gateway.
+        gone_net.reload()
+        await asyncio.to_thread(gone_net.disconnect, gone_box, force=True)
+        await asyncio.to_thread(gone_box.kill)
+        t0 = time.monotonic()
+        bound, stats, timeline = _gone_within(), held, []
+        while time.monotonic() - t0 < bound:
+            stats = await asyncio.to_thread(_gw_stats, driver)
+            timeline.append((round(time.monotonic() - t0, 1), stats["active"] - base["active"],
+                             stats["relay_active"] - base["relay_active"]))
+            if (stats["active"], stats["relay_active"]) == (base["active"] + GONE_N, base["relay_active"]):
+                break
+            await asyncio.sleep(0.5)
+        took = time.monotonic() - t0
+        changes = [row for i, row in enumerate(timeline) if i == 0 or row[1:] != timeline[i - 1][1:]]
+        print(f"\ngone app: freed in {took:.1f} s (bound {bound:.0f} s); (s, tunnels, relays) {changes}; "
+              f"gone {stats['gone'] - base['gone']}, relay_gone {stats['relay_gone'] - base['relay_gone']}")
+        assert stats["active"] == base["active"] + GONE_N, ("tunnel slots not freed", took, changes)
+        assert stats["relay_active"] == base["relay_active"], ("relay slots not freed", took, changes)
+        assert stats["gone"] - base["gone"] == 2 * GONE_N, (base, stats)  # the live app's are still held
+        assert stats["relay_gone"] - base["relay_gone"] == GONE_N, (base, stats)
+
+        # The live readers, still stalled past LIVE_HOLD, then read to the end.
+        await asyncio.sleep(max(0.0, LIVE_HOLD - (time.monotonic() - live_since)))
+        live_box.reload()
+        assert live_box.status == "running", live_box.logs()[-2000:]
+        stats = await asyncio.to_thread(_gw_stats, driver)
+        assert stats["active"] == base["active"] + GONE_N and stats["gone"] - base["gone"] == 2 * GONE_N, stats
+        await asyncio.to_thread(live_box.kill, signal="SIGUSR1")
+        got = json.loads((await asyncio.to_thread(_barrier_lines, [live_box], "read ", 150))[0])
+        print(f"live readers after {time.monotonic() - live_since:.0f} s stalled: {got}")
+        assert got == [1_000_000] * GONE_N, got
+        await asyncio.to_thread(_wait_released, driver, base["active"])
+        gw.reload()
+        assert gw.attrs["State"]["StartedAt"] == started_at and gw.attrs["RestartCount"] == 0, gw.attrs["State"]
+    finally:
+        for c in cs:
+            try:
+                c.remove(force=True)
+            except Exception:  # noqa: S110 - already gone
+                pass
+        driver.stop(APP)
+        _slow_remote_cleanup(client)
+        for app_id, _slot in apps:
+            driver._remove_network(app_id)
+
+
 # One tunnel's download window, on a link made on purpose. The gateway clamps
 # a tunnel's download window to WINDOW_SMALL until it wins a grant, then
 # widens it to WINDOW_BIG, so one tunnel moves ~ WINDOW_BIG / round trip (Sun

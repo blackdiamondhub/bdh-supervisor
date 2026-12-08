@@ -112,6 +112,32 @@ HOP_HEADERS = {"proxy-connection", "proxy-authorization", "connection", "keep-al
 REPORT_PATH = "/_broker/rpc/gateway.egress_report"
 FLUSH_BUDGET = 3.0
 CLOSE_GRACE = 1.0
+# An app that is gone (its container stopped and its network namespace torn
+# down, or its network disconnected) can't answer for its sockets any more:
+# no FIN, RST or ACK ever comes back. The gateway's side of such a socket
+# would otherwise hold its pool slot until the kernel gives up, which for a
+# zero-window peer (a stalled reader) is never without a user timeout, and
+# for data in flight is ~15 minutes (tcp_retries2).
+#
+# TCP_USER_TIMEOUT can't tell gone from slow: it cuts a live reader that has
+# kept its window shut longer than the timeout, though the reader acks every
+# probe (measured on kernel 6.8: aborted at U + ~1 s). The app side is a
+# local hop, so the gateway asks the kernel instead: every LIVENESS_EVERY
+# seconds it reads each app-side socket's TCP_INFO, and a socket whose
+# retransmission or window/keepalive probe was still unanswered on
+# LIVENESS_STRIKES looks in a row is aborted. A live app's kernel answers in
+# well under a millisecond (its CPU quota doesn't throttle the network
+# stack), so a live but stalled reader is never cut. Idle sockets send
+# keepalives (KEEPALIVE) so an idle gone app is found too.
+#
+# How soon: an idle socket within KEEPALIVE idle + interval + the looks
+# (~40 s); data in flight within a few RTOs (~5 s); a zero window within the
+# next probe after the app went (probes back off, so up to TCP_RTO_MAX,
+# 120 s, for a reader that had already been stalled for minutes).
+LIVENESS_EVERY = 2.0
+LIVENESS_STRIKES = 2
+KEEPALIVE = (30, 5, 3)  # idle seconds, interval, count (the kernel's own limit)
+TCP_INFO = getattr(socket, "TCP_INFO", 11)
 
 
 class Denied(Exception):
@@ -226,6 +252,71 @@ def widen(sock, big):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, TUNNEL_SOCKBUF)
     except OSError:
         pass
+
+
+def keepalive(sock, idle=KEEPALIVE[0], interval=KEEPALIVE[1], count=KEEPALIVE[2]):
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, idle)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, interval)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, count)
+    except (OSError, AttributeError):
+        pass
+
+
+def unanswered(sock):
+    """True while the kernel waits for the peer to answer a retransmission or
+    a probe (``tcpi_retransmits``, ``tcpi_probes``: reset by any ACK); None if
+    it can't say."""
+    try:
+        info = sock.getsockopt(socket.IPPROTO_TCP, TCP_INFO, 8)
+    except (OSError, AttributeError):
+        return None
+    if len(info) < 4:
+        return None
+    return info[2] > 0 or info[3] > 0
+
+
+class Liveness:
+    """The app-side sockets of one event loop, looked at every ``every``
+    seconds; one whose peer is gone is aborted (see LIVENESS_EVERY), which
+    ends its tunnel or relay and gives back its slot."""
+
+    def __init__(self, every=LIVENESS_EVERY, strikes=LIVENESS_STRIKES, look=unanswered):
+        self.every, self.strikes, self.look = every, strikes, look
+        self.watched = {}  # transport -> unanswered looks in a row
+        self.gone = 0
+
+    def watch(self, writer):
+        transport = writer.transport
+        sock = transport.get_extra_info("socket")
+        if sock is not None:
+            keepalive(sock)
+        self.watched[transport] = 0
+
+    def forget(self, writer):
+        self.watched.pop(writer.transport, None)
+
+    def sweep(self):
+        for transport, strikes in list(self.watched.items()):
+            if transport.is_closing():
+                continue
+            sock = transport.get_extra_info("socket")
+            if sock is None or not self.look(sock):
+                self.watched[transport] = 0
+                continue
+            strikes += 1
+            if strikes < self.strikes:
+                self.watched[transport] = strikes
+                continue
+            self.watched.pop(transport, None)
+            self.gone += 1
+            transport.abort()
+
+    async def run(self):
+        while True:
+            await asyncio.sleep(self.every)
+            self.sweep()
 
 
 class Grants:
@@ -580,6 +671,8 @@ class Gateway:
         self.relay_rejected = 0
         self.apps = admission or AppAdmission()
         self.grants = Grants()
+        self.liveness = Liveness()  # the proxy's app sockets (main loop)
+        self.relay_liveness = Liveness()  # the relay's (its own loop)
         self.map = slotmap or E.SlotMap()
         self.rec = E.Recorder(clock=clock)
         self.reporter = E.Reporter(self.rec, self._post, rev=rev, clock=clock, stats=self.stats) if token else None
@@ -597,7 +690,8 @@ class Gateway:
     def stats(self):
         return {"active": self.active, "pool_full": self.pool_full, "rejected": self.rejected,
                 "relay_active": self.relay_active,
-                "relay_rejected": self.relay_rejected, "throttled": self.apps.throttled,
+                "relay_rejected": self.relay_rejected, "gone": self.liveness.gone,
+                "relay_gone": self.relay_liveness.gone, "throttled": self.apps.throttled,
                 "throttled_total": self.apps.throttled_total,
                 "keys": len(self.rec.table),
                 "pending_bytes": self.reporter.pending_bytes() if self.reporter else 0,
@@ -688,6 +782,7 @@ class Gateway:
         if not self._admit_relay():
             writer.close()
             return
+        self.relay_liveness.watch(writer)
         try:
             try:
                 ur, uw = await asyncio.wait_for(asyncio.open_connection(*self.broker), CONNECT_TIMEOUT)
@@ -699,6 +794,7 @@ class Gateway:
             _hwm(uw)
             await splice(reader, writer, ur, uw)
         finally:
+            self.relay_liveness.forget(writer)
             self.relay_active -= 1
 
     # -- proxy ---------------------------------------------------------------
@@ -735,9 +831,11 @@ class Gateway:
 
     async def proxy_admitted(self, reader, writer, local):
         """A connection ``admit_app`` let in (it holds a pool slot)."""
+        self.liveness.watch(writer)
         try:
             await self._proxy(reader, writer)
         finally:
+            self.liveness.forget(writer)
             self.release_app(local)
 
     async def _proxy(self, reader, writer):
@@ -877,8 +975,10 @@ class RelayThread:
         self.loop = asyncio.get_running_loop()
         self._stop = asyncio.Event()
         server = await asyncio.start_server(self.gateway.relay, self.host, self.port)
+        watching = asyncio.create_task(self.gateway.relay_liveness.run())
         self._ready.set()
         await self._stop.wait()
+        watching.cancel()
         await _close(server)
 
     def stop(self, timeout=CLOSE_GRACE + 2):
@@ -903,8 +1003,10 @@ async def serve(relay_port, proxy_port, gateway, control_port=3129):
         except (NotImplementedError, RuntimeError):  # pragma: no cover - not the main thread
             pass
     reporting = asyncio.create_task(gateway.reporter.run()) if gateway.reporter else None
+    watching = asyncio.create_task(gateway.liveness.run())
     await stop.wait()
     log.info("gateway: stopping")
+    watching.cancel()
     await asyncio.gather(_close(proxy, control), asyncio.to_thread(relay.stop))
     if reporting:
         reporting.cancel()

@@ -925,3 +925,171 @@ async def test_sigterm_with_an_open_tunnel_flushes_the_pending_rows(monkeypatch)
     assert "pending.example.com" in hosts
     tunnel = hosts["api.example.com"]
     assert tunnel["sni"] == "api.example.com" and tunnel["conns"] == 1 and tunnel["down"] == 100
+
+
+class _Transport:
+    def __init__(self, sock="s"):
+        self.sock, self.aborted, self.closing = sock, 0, False
+
+    def get_extra_info(self, name):
+        return self.sock if name == "socket" else None
+
+    def is_closing(self):
+        return self.closing
+
+    def abort(self):
+        self.aborted += 1
+        self.closing = True
+
+
+class _Writer:
+    def __init__(self, transport):
+        self.transport = transport
+
+
+def test_liveness_aborts_only_after_unanswered_looks_in_a_row():
+    """One unanswered look is a probe in flight (a live local peer answers
+    it in well under a millisecond); LIVENESS_STRIKES in a row is a gone app."""
+    answers = {"live": [True, False, True, False, True, False], "gone": [False, True, True]}
+    live, gone, none = _Transport("live"), _Transport("gone"), _Transport(None)
+    lv = G.Liveness(look=lambda sock: answers[sock].pop(0))
+    for t in (live, gone, none):
+        lv.watch(_Writer(t))
+    for _ in range(3):
+        lv.sweep()
+    assert gone.aborted == 1 and lv.gone == 1
+    assert live.aborted == 0 and none.aborted == 0
+    assert set(lv.watched) == {live, none}  # an aborted socket isn't looked at again
+    for _ in range(3):
+        lv.sweep()
+    assert live.aborted == 0 and lv.gone == 1  # never two unanswered looks in a row
+    lv.forget(_Writer(live))
+    assert set(lv.watched) == {none}
+
+
+def test_liveness_skips_closing_sockets_and_one_strike_setting_is_immediate():
+    t, closing = _Transport(), _Transport()
+    closing.closing = True
+    lv = G.Liveness(strikes=1, look=lambda sock: True)
+    lv.watch(_Writer(t))
+    lv.watch(_Writer(closing))
+    lv.sweep()
+    assert (t.aborted, closing.aborted, lv.gone) == (1, 0, 1)
+
+
+async def test_a_healthy_app_socket_has_keepalive_and_nothing_unanswered():
+    """On a real socket: KEEPALIVE is set, and a peer that answers leaves
+    nothing unanswered (TCP_INFO is read, not guessed)."""
+    got = asyncio.Event()
+    seen = {}
+
+    async def accept(reader, writer):
+        lv = G.Liveness()
+        lv.watch(writer)
+        sock = writer.transport.get_extra_info("socket")
+        seen["keepalive"] = (sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE),
+                             sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE),
+                             sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL),
+                             sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT))
+        writer.write(b"x" * 1000)
+        await writer.drain()
+        await asyncio.sleep(0.2)
+        seen["unanswered"] = G.unanswered(sock)
+        got.set()
+        writer.close()
+
+    server = await asyncio.start_server(accept, "127.0.0.1", 0)
+    async with server:
+        r, w = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
+        await asyncio.wait_for(got.wait(), 5)
+        assert await r.read(1000)
+        w.close()
+    assert seen["keepalive"] == (1, *G.KEEPALIVE)
+    assert seen["unanswered"] is False
+
+
+def test_unanswered_says_none_when_the_kernel_cannot_say():
+    class NoInfo:
+        def getsockopt(self, *a):
+            raise OSError("no")
+    assert G.unanswered(NoInfo()) is None
+    assert G.unanswered(socket.socket()) is False  # not connected: nothing waiting
+
+
+async def test_a_tunnel_to_a_gone_app_gives_its_slot_back(monkeypatch):
+    """The app side stops answering (here: ``look`` says so; on a real host,
+    test_gateway_frees_the_slots_of_a_gone_app): the gateway aborts its
+    socket, the tunnel ends both ways and the pool slot comes back."""
+    up_closed = asyncio.Event()
+
+    async def upstream(reader, writer):
+        await reader.read()  # until the gateway closes its side
+        up_closed.set()
+        writer.close()
+    up = await asyncio.start_server(upstream, "127.0.0.1", 0)
+    up_port = up.sockets[0].getsockname()[1]
+
+    async def public(host, port, loop=None):
+        return [(socket.AF_INET, "127.0.0.1")]
+    monkeypatch.setattr(G, "resolve_public", public)
+    monkeypatch.setattr(G, "proxy_allowed_from", lambda local, prefix: True)
+    gw = G.Gateway("127.0.0.1:1", "10.213", [up_port])
+    gone = {"on": False}
+    gw.liveness = G.Liveness(every=0.05, look=lambda sock: gone["on"])
+    listener = G.ProxyListener(gw, "127.0.0.1", 0)
+    watching = asyncio.create_task(gw.liveness.run())
+    r, w = await asyncio.open_connection("127.0.0.1", listener.sock.getsockname()[1])
+    try:
+        async with up:
+            w.write(f"CONNECT stream.example.com:{up_port} HTTP/1.1\r\n\r\n".encode())
+            assert (await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 5)).startswith(b"HTTP/1.1 200")
+            await asyncio.sleep(0.3)
+            assert gw.active == 1 and gw.liveness.gone == 0  # answering: kept
+            gone["on"] = True
+            await asyncio.wait_for(up_closed.wait(), 5)
+            for _ in range(50):
+                if gw.active == 0:
+                    break
+                await asyncio.sleep(0.02)
+            assert gw.active == 0 and gw.liveness.gone == 1
+            assert gw.liveness.watched == {}
+            assert gw.stats()["gone"] == 1
+    finally:
+        watching.cancel()
+        w.close()
+        listener.close()
+        await listener.wait_closed()
+
+
+async def test_a_relay_to_a_gone_app_gives_its_slot_back():
+    broker_closed = asyncio.Event()
+
+    async def broker(reader, writer):
+        await reader.read()
+        broker_closed.set()
+        writer.close()
+    b = await asyncio.start_server(broker, "127.0.0.1", 0)
+    gw = G.Gateway(f"127.0.0.1:{b.sockets[0].getsockname()[1]}", "10.213", [443])
+    gone = {"on": False}
+    gw.relay_liveness = G.Liveness(every=0.05, look=lambda sock: gone["on"])
+    watching = asyncio.create_task(gw.relay_liveness.run())
+    relay = await asyncio.start_server(gw.relay, "127.0.0.1", 0)
+    try:
+        async with b, relay:
+            r, w = await asyncio.open_connection("127.0.0.1", relay.sockets[0].getsockname()[1])
+            for _ in range(50):
+                if gw.relay_active == 1:
+                    break
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.2)
+            assert gw.relay_active == 1 and gw.relay_liveness.gone == 0
+            gone["on"] = True
+            await asyncio.wait_for(broker_closed.wait(), 5)
+            for _ in range(50):
+                if gw.relay_active == 0:
+                    break
+                await asyncio.sleep(0.02)
+            assert gw.relay_active == 0 and gw.stats()["relay_gone"] == 1
+            w.close()
+    finally:
+        watching.cancel()
