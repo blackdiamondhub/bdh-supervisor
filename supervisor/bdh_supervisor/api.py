@@ -9,7 +9,9 @@ import base64
 import binascii
 import hmac
 import json
+import math
 import re
+import time
 from contextlib import asynccontextmanager
 from typing import Literal
 
@@ -25,6 +27,8 @@ from .models import HOLD_KEY_RE, MAX_REASON, MAX_SLOT, NETWORKS, TOKEN_RE, valid
 
 TZ_RE = re.compile(r"^[A-Za-z0-9_+\-/]{1,64}$")
 MAX_BRAND_BYTES = 4096
+#: How far ahead a conditional start's ``not_after`` may be (seconds).
+MAX_WAKE_AHEAD = 60
 MAX_LOG_LINES = 1000
 
 
@@ -95,6 +99,16 @@ class ConditionalStart(BaseModel):
 
     if_desired: Literal["idle", "stopped", "running"] = Field(
         description="Start only if the app's desired state is this one (409 desired_changed otherwise).")
+    not_after: float = Field(
+        description="Unix time: start only if the supervisor decides by then (409 deadline_passed otherwise). "
+                    "Required, so an older hub's request is refused rather than started late.")
+
+    @field_validator("not_after")
+    @classmethod
+    def _near(cls, v):
+        if not math.isfinite(v) or v > time.time() + MAX_WAKE_AHEAD:
+            raise ValueError(f"not_after must be within {MAX_WAKE_AHEAD:.0f} s")
+        return v
 
 
 class HoldRequest(BaseModel):
@@ -278,7 +292,8 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
                 # if its desired state matches, compared under the app's lock (409 desired_changed).
                 # The hub doesn't rely on this flag: a supervisor without the route answers 404, so
                 # a rollback fails closed.
-                "conditional_start": 1}
+                # 2: /wake requires not_after (a deadline the start is decided by, 409 deadline_passed).
+                "conditional_start": 2}
 
     @app.get("/ops/{op}")
     async def op_status(op: str):
@@ -358,7 +373,7 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
     async def wake_now(body: ConditionalStart, app_id: str = Depends(app_id_param), wait: bool = True):
         """A conditional start (its own route, so a supervisor without it refuses with 404 rather than
         starting unconditionally)."""
-        return await manager.start(app_id, wait=wait, if_desired=body.if_desired)
+        return await manager.start(app_id, wait=wait, if_desired=body.if_desired, not_after=body.not_after)
 
     @app.post("/apps/{app_id}/stop")
     async def stop(app_id: str = Depends(app_id_param)):

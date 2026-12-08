@@ -154,6 +154,12 @@ class RequestError(Exception):
         return {"detail": str(self), "kind": self.kind}
 
 
+def wall_clock():
+    """Unix time for request deadlines (the host's clock, which the hub reads too). Not ``Manager.clock``,
+    which tests move by hand."""
+    return time.time()
+
+
 class DesiredChanged(RequestError):
     """A conditional start (``if_desired``) found the app's ``desired`` state changed: nothing was done."""
 
@@ -1366,14 +1372,21 @@ class Manager:
 
     # -- lifecycle -------------------------------------------------------
 
-    async def start(self, app_id, wait=True, if_desired=None):
+    async def start(self, app_id, wait=True, if_desired=None, not_after=None):
         """Start the app. With ``if_desired`` (``idle``, ``stopped`` or ``running``) only when the app's
         ``desired`` state is that one, compared under the app's lock, the same lock :meth:`stop` takes: a
         stop either lands first (this start is refused, :class:`DesiredChanged`, and nothing changes) or
         after (a normal stop). A caller that wakes an app for its own reasons passes ``if_desired="idle"``,
-        so an admin's stop is never undone by a race. Generic: no per-app rule."""
+        so an admin's stop is never undone by a race. Generic: no per-app rule.
+
+        ``not_after`` (Unix wall-clock time) bounds when the decision may be made: a request that waited on
+        the app's lock past it is refused (409 ``deadline_passed``) and nothing changes. The caller holds
+        its own authority for the request only until then, so a late start can't act on authority it has
+        since lost."""
         async with self.lock(app_id):
             rec = self.get(app_id)
+            if not_after is not None and wall_clock() > not_after:
+                raise RequestError(409, "deadline_passed", f"{app_id}: the start came too late; not started")
             if if_desired is not None and rec.get("desired") != if_desired:
                 raise DesiredChanged(app_id, if_desired, rec.get("desired"))
             if not rec.get("installed_version") or not rec.get("image"):
