@@ -139,9 +139,13 @@ def env(tmp_path_factory):
     broker = _serve(BROKER_HOST, BROKER_PORT)
     probe = _serve("0.0.0.0", PROBE_PORT)
     try:
+        if cfg.gateway_image:
+            precharge_image(client, cfg.gateway_image)
         info = driver.prepare()
         assert info["firewall"], "the firewall helper failed; see the supervisor log"
         assert info["gateway"]["state"] == "ok", info["gateway"]
+        if cfg.gateway_image:
+            check_gateway_start(client.containers.get(T.GATEWAY_NAME))
         yield {"cfg": cfg, "driver": driver, "client": client, "catalog": catalog, "images": images, "T": T,
                "manager": Manager(cfg, driver, catalog)}
     finally:
@@ -1293,6 +1297,144 @@ def _gateway_peak(gw):
     return int(_cgroup(gw, "memory.peak").strip())
 
 
+# The gateway's memory gates. memory.peak and memory.current are judged raw,
+# nothing subtracted: they also count page cache, which is charged to the
+# first cgroup to read a page. The gateway image's files (~8-12 MiB) used to be
+# charged to the gateway after the host's cache was dropped or evicted and to
+# nobody when warm, so the same test peaked 45.8 MiB cold and 35.8 MiB warm
+# and once failed a 20x loop at 49.7 MiB. The fixtures now read the image
+# before the gateway starts (precharge_image), so its pages are charged
+# elsewhere and the raw peak is the same cold or warm. Anon and socket memory
+# get gates of their own too (pool test, builder.mi: anon max 21.6-23.9 MiB,
+# sock max 0.3-9.4 MiB).
+GATEWAY_MEMORY_BUDGET = 48 * 2**20
+GATEWAY_ANON_BUDGET = 32 * 2**20
+GATEWAY_SOCK_BUDGET = 16 * 2**20
+# Page cache the gateway may have charged by the time it is up: its own
+# writes and what the pre-charge doesn't reach. More than this and the image
+# was charged to it after all, and the raw peak means a cold cache again.
+GATEWAY_START_FILE = 4 * 2**20
+
+PRECHARGE = """
+import os, sys
+root = os.stat("/").st_dev
+seen = total = 0
+for top, dirs, files in os.walk("/"):
+    dirs[:] = [d for d in dirs if os.lstat(os.path.join(top, d)).st_dev == root]
+    for name in files:
+        path = os.path.join(top, name)
+        try:
+            if not os.path.isfile(path) or os.path.islink(path):
+                continue
+            with open(path, "rb", buffering=0) as f:
+                while chunk := f.read(1 << 20):
+                    total += len(chunk)
+            seen += 1
+        except OSError:
+            pass
+print(seen, total)
+"""
+
+
+def precharge_image(client, image):
+    """Read every file in ``image`` from a throwaway container, so its page
+    cache is charged to that container's cgroup and not to the gateway that
+    later runs the same files. Called before the gateway is created: a
+    cgroup's memory.peak can't be reset, so pages charged at its start stay
+    in it."""
+    out = client.containers.run(image, entrypoint=["python", "-c", PRECHARGE], user="0", network_mode="none",
+                                remove=True)
+    files, size = (int(x) for x in out.decode().split())
+    assert files > 1000 and size > 2**20, f"the pre-charge read too little of {image}: {files} files, {size} B"
+    return size
+
+
+def _gateway_current(gw):
+    return int(_cgroup(gw, "memory.current"))
+
+
+def _gateway_run(gw):
+    """Which run of the gateway container this is: a restart (an OOM kill)
+    starts a new cgroup life, so a peak read after one says nothing about
+    the load before it."""
+    gw.reload()
+    return gw.attrs["State"]["StartedAt"], gw.attrs["RestartCount"]
+
+
+def check_same_gateway(gw, run):
+    now = _gateway_run(gw)
+    assert now == run, f"the gateway restarted under the load (started, restarts): {run} -> {now}; {gw.attrs['State']}"
+
+
+class MemoryWatch:
+    """Samples the gateway's memory.stat (anon, sock, file) while a load runs:
+    the maxima for the anon and socket gates, file for the failure message.
+    A gate on the sampled maxima only adds to the raw memory.peak gate."""
+
+    def __init__(self, read, interval=0.2):
+        self.read, self.interval = read, interval
+        self.anon = self.sock = self.file = 0
+        self.n = 0
+        self._done = threading.Event()
+        self._thread = None
+
+    def sample(self):
+        stat = self.read()
+        self.anon, self.sock = max(self.anon, stat["anon"]), max(self.sock, stat["sock"])
+        self.file = max(self.file, stat["file"])
+        self.n += 1
+
+    def _run(self):
+        while not self._done.is_set():
+            try:
+                self.sample()
+            except (OSError, KeyError, ValueError):
+                pass
+            self._done.wait(self.interval)
+
+    def __enter__(self):
+        self.sample()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop()
+
+    start = __enter__
+
+    def stop(self):
+        if self._thread is not None and not self._done.is_set():
+            self._done.set()
+            self._thread.join(5)
+            self.sample()
+
+
+def _watch_gateway(gw):
+    return MemoryWatch(lambda: _cgroup_stat(gw, "memory.stat"))
+
+
+def check_gateway_memory(peak, watch):
+    """The gates: raw memory.peak, nothing subtracted; and the sampled anon
+    and socket maxima on their own."""
+    mib = 2**20
+    seen = f"anon max {watch.anon / mib:.1f}, sock max {watch.sock / mib:.1f}, page cache max {watch.file / mib:.1f}"
+    assert peak < GATEWAY_MEMORY_BUDGET, f"gateway over the budget: memory.peak {peak / mib:.1f} MiB ({seen})"
+    assert watch.anon < GATEWAY_ANON_BUDGET, f"gateway anon over its budget: {seen}"
+    assert watch.sock < GATEWAY_SOCK_BUDGET, f"gateway socket memory over its budget: {seen}"
+
+
+def check_gateway_start(gw):
+    """Right after the gateway is up: the pre-charge held (its image isn't
+    charged to it), so its raw memory.peak doesn't depend on the host's cache."""
+    return check_start_file(_cgroup_stat(gw, "memory.stat")["file"])
+
+
+def check_start_file(file):
+    assert file < GATEWAY_START_FILE, (
+        f"{file / 2**20:.1f} MiB of page cache charged to the new gateway: the image pre-charge didn't hold")
+    return file
+
 def _delivered(host, since=0):
     rows = []
     for post in _Recorder.posts[since:]:
@@ -1566,17 +1708,22 @@ async def test_gateway_memory_under_load(env):
         pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
     app = await _outbound(env)
     try:
+        gw = client.containers.get(T.GATEWAY_NAME)
+        check_gateway_start(gw)
+        run = _gateway_run(gw)
         # The 100 tunnels are held while the 380 names are paced through the
         # app's rate limit (50 a second), so they're all in the gateway together.
-        _, out = _exec_py(app, _load_script(T.gateway_ip(cfg, SLOT, "outbound"), 380, [("1.1.1.1", 443, 100)],
-                                            remote_hold=15))
+        with _watch_gateway(gw) as watch:
+            _, out = _exec_py(app, _load_script(T.gateway_ip(cfg, SLOT, "outbound"), 380,
+                                                [("1.1.1.1", 443, 100)], remote_hold=15))
         print("load:", out)
         check_load(json.loads(out.splitlines()[-1]), 380, 100, LOAD_REMOTE_BUDGET)
-        gw = client.containers.get(T.GATEWAY_NAME)
         peak = _gateway_peak(gw)
+        check_same_gateway(gw, run)
         status, stats = await asyncio.to_thread(driver._control, "GET", "/stats")
-        print(f"gateway memory.peak {peak / 2**20:.1f} MiB; stats {stats}")
-        assert peak < 48 * 2**20, f"gateway peak {peak / 2**20:.1f} MiB"
+        print(f"gateway memory.peak {peak / 2**20:.1f} MiB (anon max {watch.anon / 2**20:.1f}, sock max "
+              f"{watch.sock / 2**20:.1f}, page cache max {watch.file / 2**20:.1f}, n={watch.n}); stats {stats}")
+        check_gateway_memory(peak, watch)
     finally:
         driver.stop(APP)
 
@@ -1939,12 +2086,15 @@ async def test_gateway_resource_gate(env):
             seen.update(json.loads(out.splitlines()[-1]))
         return seen
 
-    done, watcher = threading.Event(), None
+    done, watcher, mwatch = threading.Event(), None, None
     try:
         app = await _outbound(env)
         for app_id, slot in apps:
             started.append((app_id, *await asyncio.to_thread(_load_network, env, app_id, slot)))
         gw = client.containers.get(T.GATEWAY_NAME)
+        check_gateway_start(gw)
+        run = _gateway_run(gw)
+        mwatch = _watch_gateway(gw).start()
         url = f"http://{T.gateway_ip(cfg, SLOT, 'outbound')}:8099/_broker/ping"
         assert await asyncio.to_thread(driver.push_slots)
         base = {"lat": [], "errs": 0}
@@ -1982,7 +2132,9 @@ async def test_gateway_resource_gate(env):
         await asyncio.sleep(SEAL_WAIT)  # the last rows are sealed into the outbox during the outage
         done.set()
         watcher.join(5)
+        mwatch.stop()
         peak = _gateway_peak(gw)
+        check_same_gateway(gw, run)
         refused = sum(1 for p in _Recorder.posts[start:] if not p["ok"])
         _Recorder.outage = False
         seen = fill + hold
@@ -1998,7 +2150,9 @@ async def test_gateway_resource_gate(env):
 
         def used(a, b):
             return {k: b[k] - a[k] for k in a}
-        print(f"\nresource gate: memory.peak {peak / 2**20:.1f} MiB; peaks {peaks}; overflow {overflow}; "
+        print(f"\nresource gate: memory.peak {peak / 2**20:.1f} MiB (anon max {mwatch.anon / 2**20:.1f}, sock max "
+              f"{mwatch.sock / 2**20:.1f}, page cache max {mwatch.file / 2**20:.1f}, n={mwatch.n}); "
+              f"peaks {peaks}; overflow {overflow}; "
               f"fill {dict(fill)}; hold {dict(hold)}; gateway cpu (hold) {used(cpu0, cpu1)}; "
               f"app cpu (hold) {used(app0, app1)}; relay baseline {_summary(base['lat'])}; "
               f"relay under load (untouched client) {_summary(relay['lat'])} errs {relay['errs']}; "
@@ -2008,7 +2162,7 @@ async def test_gateway_resource_gate(env):
         assert overflow > 0, "the table went past its cap but no report carried an overflow count"
         # The load asked for more than the gateway admits (its pool or its rate limits).
         assert peaks["rejected"] + peaks["throttled"] + peaks["throttled_total"] > 0, peaks
-        assert peak < 48 * 2**20, f"gateway peak {peak / 2**20:.1f} MiB"
+        check_gateway_memory(peak, mwatch)
         assert relay["errs"] == 0 and len(relay["lat"]) >= 40, relay
         assert _p99(relay["lat"]) < 250, relay
         assert not [k for k in seen if k.startswith("error_")], seen
@@ -2020,6 +2174,8 @@ async def test_gateway_resource_gate(env):
         done.set()
         if watcher is not None:
             watcher.join(5)
+        if mwatch is not None:
+            mwatch.stop()
         _Recorder.outage, _Recorder.retry_after = False, 2
         driver.stop(APP)
         for app_id, _slot in apps:
@@ -2363,8 +2519,9 @@ def _sample_gateway(driver, gw, out, done):
     while not done.is_set():
         try:
             stat = _cgroup_stat(gw, "memory.stat")
-            cur, anon, sock = int(_cgroup(gw, "memory.current")), stat["anon"], stat["sock"]
-            out["mem"].append(cur)
+            anon, sock = stat["anon"], stat["sock"]
+            out["mem"].append(_gateway_current(gw))  # raw, as the budget is (see GATEWAY_MEMORY_BUDGET)
+            out["file"] = max(out.get("file", 0), stat["file"])
             out["anon"] = max(out.get("anon", 0), anon)
             out["sock"] = max(out.get("sock", 0), sock)
         except (ValueError, OSError):
@@ -2388,12 +2545,15 @@ async def test_gateway_pool_and_slow_peers(env):
     apps = [(f"zzpool{i}", SLOT + 20 + i) for i in range(POOL_APPS + 1)]
     start = len(_Recorder.posts)
     phases = {}
+    mwatch = None
     try:
         await _outbound(env)
         nets = [(app_id, *await asyncio.to_thread(_load_network, env, app_id, slot)) for app_id, slot in apps]
         assert await asyncio.to_thread(driver.push_slots)
         gw = client.containers.get(T.GATEWAY_NAME)
         started_at = gw.attrs["State"]["StartedAt"]
+        check_gateway_start(gw)
+        mwatch = _watch_gateway(gw).start()
         url = f"http://{T.gateway_ip(cfg, SLOT, 'outbound')}:8099/_broker/ping"
         holders, knocker = nets[:POOL_APPS], nets[POOL_APPS]
 
@@ -2424,9 +2584,11 @@ async def test_gateway_pool_and_slow_peers(env):
                     seen.update(json.loads(out.splitlines()[-1]))
             filled = await asyncio.to_thread(_pool_full, driver) - filled0
             phases[name] = {"seen": seen, "relay": relay, "cpu": cpu, "held": held, "filled": filled, **sample}
-            print(f"\n{name}: seen {dict(seen)}; gateway memory.current max {max(sample['mem']) / 2**20:.1f} MiB "
+            print(f"\n{name}: seen {dict(seen)}; gateway memory.current max "
+                  f"{max(sample['mem']) / 2**20:.1f} MiB "
                   f"(n={len(sample['mem'])}, anon max {sample.get('anon', 0) / 2**20:.1f}, "
-                  f"sock max {sample.get('sock', 0) / 2**20:.1f}); active max sampled {sample['active']}; "
+                  f"sock max {sample.get('sock', 0) / 2**20:.1f}, "
+                  f"page cache max {sample.get('file', 0) / 2**20:.1f}); active max sampled {sample['active']}; "
                   f"pool filled {filled}x; "
                   f"rejected {sample['rejected']}; "
                   f"gateway cpu {cpu}; relay {_summary(relay['lat'])} errs {relay['errs']}; held {held}")
@@ -2446,12 +2608,14 @@ async def test_gateway_pool_and_slow_peers(env):
         # The pool and each app's share came back whole: the stalled apps fill them again.
         await asyncio.to_thread(_check_refill, env, driver, baseline, [(net, ip) for _a, net, ip in holders[:2]])
         gw.reload()
+        mwatch.stop()
         peak = _gateway_peak(gw)
-        print(f"\ngateway memory.peak over all phases {peak / 2**20:.1f} MiB; restarts {gw.attrs['RestartCount']}, "
-              f"OOM-killed {gw.attrs['State']['OOMKilled']}")
+        print(f"\ngateway memory.peak over all phases {peak / 2**20:.1f} MiB (anon max {mwatch.anon / 2**20:.1f}, "
+              f"sock max {mwatch.sock / 2**20:.1f}, page cache max {mwatch.file / 2**20:.1f}, n={mwatch.n}); "
+              f"restarts {gw.attrs['RestartCount']}, OOM-killed {gw.attrs['State']['OOMKilled']}")
         # One gateway the whole time: a restart (OOM) would reset the cgroup and lose the rows.
         assert gw.attrs["State"]["StartedAt"] == started_at and gw.attrs["RestartCount"] == 0, gw.attrs["State"]
-        assert peak < 48 * 2**20, peak
+        check_gateway_memory(peak, mwatch)
         await asyncio.sleep(SEAL_WAIT)
         posts = [p for p in _Recorder.posts[start:] if p["ok"]]
         rows = [r for p in posts for r in p["body"].get("rows", [])]
@@ -2476,11 +2640,13 @@ async def test_gateway_pool_and_slow_peers(env):
         check_stalled(st, stalled["held"], stalled["filled"], SLOW_REMOTE_BUDGET)
         assert sum(stalled_down) < 0.5 * stalled["seen"]["stalled"] * 1_000_000, sum(stalled_down)
         for name, ph in phases.items():
-            assert max(ph["mem"]) < 48 * 2**20, (name, max(ph["mem"]))
+            assert max(ph["mem"]) < GATEWAY_MEMORY_BUDGET, (name, max(ph["mem"]))
             assert ph["relay"]["errs"] == 0 and len(ph["relay"]["lat"]) >= PHASE_SECONDS - 3, (name, ph["relay"])
             assert _p99(ph["relay"]["lat"]) < 250, (name, ph["relay"])
             assert not [k for k in ph["seen"] if k.startswith("error_")], (name, ph["seen"])
     finally:
+        if mwatch is not None:
+            mwatch.stop()
         driver.stop(APP)
         for app_id, _slot in apps:
             driver._remove_network(app_id)
