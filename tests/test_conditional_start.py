@@ -10,8 +10,9 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
+from bdh_supervisor import manager as manager_mod
 from bdh_supervisor.api import create_app
-from bdh_supervisor.manager import IDLE, RUNNING, STOPPED, DesiredChanged, Manager
+from bdh_supervisor.manager import IDLE, RUNNING, STOPPED, DesiredChanged, Manager, RequestError
 
 from .conftest import SUP_TOKEN
 from .test_api import body as put_body
@@ -161,20 +162,109 @@ def _install(client):
     raise AssertionError("not installed")
 
 
+def soon(s=5.0):
+    return time.time() + s
+
+
 def test_api_conditional_start(client):
-    assert client.get("/healthz").json()["conditional_start"] == 1
+    assert client.get("/healthz").json()["conditional_start"] == 2
     _install(client)
     assert client.post("/apps/hello/stop").json()["desired"] == STOPPED
-    r = client.post("/apps/hello/start", json={"if_desired": "idle"})
+    r = client.post("/apps/hello/wake", json={"if_desired": "idle", "not_after": soon()})
     assert r.status_code == 409
     assert r.json() == {"detail": "hello is stopped, not idle; not started", "kind": "desired_changed",
                         "desired": "stopped"}
     assert client.get("/apps/hello").json()["running"] is False
-    assert client.post("/apps/hello/start", json={"if_desired": "stopped"}).status_code == 200
-    assert client.post("/apps/hello/start").status_code == 200  # no body: today's start
+    assert client.post("/apps/hello/wake", json={"if_desired": "stopped", "not_after": soon()}).status_code == 200
+    assert client.post("/apps/hello/start").status_code == 200  # today's start, unchanged
 
 
-@pytest.mark.parametrize("bad", [{"if_desired": "asleep"}, {"if_desired": "idle", "x": 1}, {"if_desired": 3}])
-def test_api_rejects_a_bad_condition(client, bad):
+def test_start_takes_no_condition(client):
+    """The condition lives only on /wake: /start keeps its old shape, so nothing sent to /start can be a
+    condition an old supervisor would silently drop."""
     _install(client)
-    assert client.post("/apps/hello/start", json=bad).status_code == 422
+    client.post("/apps/hello/stop")
+    assert client.post("/apps/hello/start", json={"if_desired": "idle"}).status_code == 200  # body ignored
+    assert client.get("/apps/hello").json()["desired"] == RUNNING
+
+
+@pytest.mark.parametrize("bad", [{"if_desired": "asleep", "not_after": "soon"}, {"if_desired": "idle", "x": 1},
+                                 {"if_desired": 3}, {}, None,
+                                 # f2 r3 H1: the deadline is required (an older hub's body is refused) ...
+                                 {"if_desired": "idle"},
+                                 # ... and near: a far deadline would let a request wait out its caller.
+                                 {"if_desired": "idle", "not_after": "far"},
+                                 {"if_desired": "idle", "not_after": "later"}])
+def test_api_rejects_a_bad_or_missing_condition(client, bad):
+    _install(client)
+    if isinstance(bad, dict) and bad.get("not_after") == "soon":
+        bad = {**bad, "not_after": soon()}
+    elif isinstance(bad, dict) and bad.get("not_after") == "far":
+        bad = {**bad, "not_after": soon(3600)}
+    r = client.post("/apps/hello/wake", json=bad) if bad is not None else client.post("/apps/hello/wake")
+    assert r.status_code == 422
+    assert client.get("/apps/hello").json()["running"] is False
+
+
+# f2 r3 H1: a conditional start is decided by its deadline or not at all. The hub holds its authority (the
+# share and install locks) only until then; a start queued past it must not act on authority since lost.
+
+async def test_start_queued_past_its_deadline_is_refused(manager, driver, monkeypatch):
+    """A stop holds the lock (Docker slow); a wake queues behind it; by the time it gets the lock its
+    deadline has gone: refused, nothing changes. The stop here ends as idle (an on-demand app's own stop
+    path), so only the deadline can refuse it."""
+    await installed(manager)
+    release = threading.Event()
+    in_hold = threading.Event()
+    real_start = driver.start
+
+    def slow(plan):
+        in_hold.set()
+        release.wait(5)
+        return real_start(plan)
+
+    # An unconditional start holding the lock stands in for any slow lock holder.
+    monkeypatch.setattr(driver, "start", slow)
+    first = asyncio.create_task(manager.start("hello", wait=False))
+    while not in_hold.is_set():
+        await asyncio.sleep(0.01)
+    monkeypatch.setattr(driver, "start", real_start)
+    await asyncio.sleep(0)
+    deadline = time.time() + 0.2
+    late = asyncio.create_task(manager.start("hello", wait=False, if_desired=RUNNING, not_after=deadline))
+    await asyncio.sleep(0.05)
+    assert not late.done()  # queued on the app's lock
+    await asyncio.sleep(0.3)  # the caller's deadline passes while it waits
+    n = len(driver.started())
+    release.set()
+    await first
+    with pytest.raises(RequestError) as err:
+        await late
+    assert (err.value.status, err.value.kind) == (409, "deadline_passed")
+    assert len(driver.started()) == n + 1  # only the first start's container (if any) - no second start
+
+
+async def test_deadline_is_checked_after_the_lock_not_before(manager, driver, monkeypatch):
+    """Negative control for the class: the same request decided in time starts the app."""
+    await installed(manager)
+    out = await manager.start("hello", wait=False, if_desired=IDLE, not_after=time.time() + 5)
+    assert out["desired"] == RUNNING and running(driver)
+
+
+async def test_past_deadline_refuses_before_anything_changes(manager, driver, monkeypatch):
+    await installed(manager)
+    monkeypatch.setattr(manager_mod, "wall_clock", lambda: 1000.0)
+    rec = manager.apps["hello"]
+    before = (dict(rec), len(driver.started()))
+    with pytest.raises(RequestError) as err:
+        await manager.start("hello", if_desired=IDLE, not_after=999.0)
+    assert err.value.kind == "deadline_passed"
+    assert (dict(rec), len(driver.started())) == before
+    assert not running(driver)
+
+
+def test_api_wake_past_its_deadline_is_409_and_starts_nothing(client):
+    _install(client)
+    r = client.post("/apps/hello/wake", json={"if_desired": "idle", "not_after": time.time() - 1})
+    assert r.status_code == 409 and r.json()["kind"] == "deadline_passed"
+    assert client.get("/apps/hello").json()["running"] is False
