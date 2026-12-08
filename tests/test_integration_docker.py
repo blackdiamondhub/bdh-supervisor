@@ -145,7 +145,7 @@ def env(tmp_path_factory):
         assert info["firewall"], "the firewall helper failed; see the supervisor log"
         assert info["gateway"]["state"] == "ok", info["gateway"]
         if cfg.gateway_image:
-            check_gateway_start(client.containers.get(T.GATEWAY_NAME))
+            gateway_under_test(client, driver, cfg.gateway_image)
         yield {"cfg": cfg, "driver": driver, "client": client, "catalog": catalog, "images": images, "T": T,
                "manager": Manager(cfg, driver, catalog)}
     finally:
@@ -1435,6 +1435,61 @@ def check_start_file(file):
         f"{file / 2**20:.1f} MiB of page cache charged to the new gateway: the image pre-charge didn't hold")
     return file
 
+
+# The pre-charge holds only while the host keeps those pages cached. The
+# fixture pre-charges once, but the gateway a memory test loads was usually
+# started minutes later by the suite itself (the swap test's token rotation,
+# the lifecycle test's swaps), with no pre-charge just before it. On a busy
+# host (builder.mi: 4.5 GiB, shared) reclaim can evict the image's cold pages
+# in between, so that gateway reads them back and is charged for them: python
+# -slim has no stdlib .pyc, so the gateway's imports read ~1.8 MiB of .py
+# source, plus pages of libcrypto, libssl, libzstd and the extension modules.
+# Forced on builder.mi: 2.5-3.0 MiB with only unmapped pages evicted, 8.7 MiB
+# with nothing mapping the image; the 20x loop once hit 4.0 MiB. So each memory
+# test takes its gateway through gateway_under_test: if image cache is charged
+# to it, it is replaced once, right after a fresh pre-charge, and a second
+# charge fails by name. The 4 MiB limit and the raw peak are unchanged.
+def gateway_under_test(client, driver, image):
+    """The running gateway, with less than GATEWAY_START_FILE of page cache
+    charged to it, before a memory test loads it (blocking; run in a thread)."""
+    from bdh_supervisor import templates as T
+
+    def file():
+        return _cgroup_stat(client.containers.get(T.GATEWAY_NAME), "memory.stat")["file"]
+
+    def recreate():
+        old = client.containers.get(T.GATEWAY_NAME)
+        old.stop(timeout=10)  # SIGTERM: it flushes the reports it holds
+        old.remove()
+        # Pre-charge with no gateway running, so nothing but the pre-charge
+        # warms the cache the new one starts on, then the supervisor's own
+        # cold start (prepare): a new container, a new cgroup.
+        precharge_image(client, image)
+        info = driver.prepare()
+        assert info["gateway"]["state"] == "ok", info
+
+    ensure_start_file(file, recreate)
+    return client.containers.get(T.GATEWAY_NAME)
+
+
+def ensure_start_file(file, recreate):
+    """``file()`` under GATEWAY_START_FILE, after at most one ``recreate()``
+    (a fresh pre-charge, then a new gateway). It isn't under test yet, so
+    replacing it only restores the precondition; a second charge means the
+    pre-charge doesn't work, and fails by name."""
+    first = file()
+    if first < GATEWAY_START_FILE:
+        return first
+    print(f"\n{first / 2**20:.1f} MiB of page cache charged to the gateway before the load (the host evicted the "
+          "image cache it started on): replacing it after a fresh pre-charge")
+    recreate()
+    again = file()
+    assert again < GATEWAY_START_FILE, (
+        f"{again / 2**20:.1f} MiB of page cache charged to the gateway again, right after a fresh pre-charge "
+        f"and a new gateway (first {first / 2**20:.1f} MiB): the image pre-charge doesn't hold")
+    return again
+
+
 def _delivered(host, since=0):
     rows = []
     for post in _Recorder.posts[since:]:
@@ -1708,8 +1763,7 @@ async def test_gateway_memory_under_load(env):
         pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
     app = await _outbound(env)
     try:
-        gw = client.containers.get(T.GATEWAY_NAME)
-        check_gateway_start(gw)
+        gw = await asyncio.to_thread(gateway_under_test, client, driver, cfg.gateway_image)
         run = _gateway_run(gw)
         # The 100 tunnels are held while the 380 names are paced through the
         # app's rate limit (50 a second), so they're all in the gateway together.
@@ -2091,8 +2145,7 @@ async def test_gateway_resource_gate(env):
         app = await _outbound(env)
         for app_id, slot in apps:
             started.append((app_id, *await asyncio.to_thread(_load_network, env, app_id, slot)))
-        gw = client.containers.get(T.GATEWAY_NAME)
-        check_gateway_start(gw)
+        gw = await asyncio.to_thread(gateway_under_test, client, driver, cfg.gateway_image)
         run = _gateway_run(gw)
         mwatch = _watch_gateway(gw).start()
         url = f"http://{T.gateway_ip(cfg, SLOT, 'outbound')}:8099/_broker/ping"
@@ -2550,9 +2603,8 @@ async def test_gateway_pool_and_slow_peers(env):
         await _outbound(env)
         nets = [(app_id, *await asyncio.to_thread(_load_network, env, app_id, slot)) for app_id, slot in apps]
         assert await asyncio.to_thread(driver.push_slots)
-        gw = client.containers.get(T.GATEWAY_NAME)
+        gw = await asyncio.to_thread(gateway_under_test, client, driver, cfg.gateway_image)
         started_at = gw.attrs["State"]["StartedAt"]
-        check_gateway_start(gw)
         mwatch = _watch_gateway(gw).start()
         url = f"http://{T.gateway_ip(cfg, SLOT, 'outbound')}:8099/_broker/ping"
         holders, knocker = nets[:POOL_APPS], nets[POOL_APPS]
