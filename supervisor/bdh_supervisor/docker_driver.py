@@ -1454,7 +1454,13 @@ class DockerDriver(RuntimeDriver):
         for role, c in live.items():
             spec = wanted.get(role)
             stamp = ((c.get("Config") or {}).get("Labels") or {}).get(T.SPEC_LABEL)
-            if spec is None or stamp not in self._stamps(spec):
+            if spec is None:
+                out.append(role)
+                continue
+            stamps = self._stamps(spec)
+            if role == "app":
+                stamps |= self._stamps(T.without_image_digest(spec))
+            if stamp not in stamps:
                 out.append(role)
         return out
 

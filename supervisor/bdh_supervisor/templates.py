@@ -26,6 +26,7 @@ add anonymous volumes or environment.
 """
 import hashlib
 import json
+import re
 
 from .models import NETWORK_LAN, NETWORK_OUTBOUND, valid_app_id
 
@@ -233,6 +234,32 @@ def _hardened(memory_mb, pids, tmp_mb, network_mode, cpus=None):
     return host
 
 
+IMAGE_DIGEST_ENV = "BDH_IMAGE_DIGEST"
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def image_digest(image):
+    """The manifest digest ``image`` is pinned by (``sha256:<64 hex>``), else "".
+
+    Apps get it as ``BDH_IMAGE_DIGEST``: the hub fences every appliance command
+    with the digest it admitted, and the SDK refuses one that names another
+    build. "" (a tag, a malformed reference) makes the SDK refuse every command:
+    fail closed."""
+    _, sep, digest = (image or "").rpartition("@")
+    return digest if sep and _DIGEST.fullmatch(digest) else ""
+
+
+def without_image_digest(spec):
+    """``spec`` as a supervisor before ``BDH_IMAGE_DIGEST`` would have made it.
+
+    A container stamped with that spec isn't recreated only to add the variable
+    (a supervisor release restarts no installed app); it gets it at its next
+    create (a start after idle, an update, a rebuild). Until then the SDK
+    refuses its appliance commands (fail closed)."""
+    env = {k: v for k, v in spec["environment"].items() if k != IMAGE_DIGEST_ENV}
+    return dict(spec, environment=env)
+
+
 def app_env(cfg, plan):
     env = {
         "BDH_APP_ID": plan.app_id,
@@ -241,6 +268,7 @@ def app_env(cfg, plan):
         "BDH_TIME_ZONE": plan.time_zone,
         "BDH_HUB_BRAND": plan.hub_brand,
         "BDH_APP_VERSION": plan.version,
+        IMAGE_DIGEST_ENV: image_digest(plan.image),
     }
     if plan.network == NETWORK_LAN:
         env["BDH_HOST"] = "127.0.0.1"

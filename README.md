@@ -289,6 +289,7 @@ The supervisor passes only these variables. The image's own `ENV` must equal the
 |---|---|
 | `BDH_APP_ID` | Catalog id. |
 | `BDH_APP_VERSION` | Installed version. |
+| `BDH_IMAGE_DIGEST` | The manifest digest (`sha256:…`) of the image the container runs, from its digest-pinned reference (`""` if it has none). With `BDH_APP_VERSION` it is the fence the SDK checks on every appliance command the hub sends (`/_bdh/appliances/execute`); a mismatch or an empty value is refused. A container made before this variable existed isn't restarted to add it: it gets it at its next create (start after idle, update, rebuild, rollback). |
 | `BDH_APP_TOKEN` | Broker token. It is also the HMAC key for the identity headers the hub signs (`bdh_sdk.identity`). |
 | `BDH_BROKER_URL` | `http://10.213.<slot>.253:8099/_broker` (`.254` for outbound; the host broker URL for `lan`) |
 | `BDH_HOST` / `BDH_PORT` | `0.0.0.0` / `8000` (`127.0.0.1` / `9200+slot` for `lan`) |

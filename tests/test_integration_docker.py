@@ -394,6 +394,11 @@ async def test_hello_end_to_end(env):
     image_labels = client.api.inspect_image(images["hello"][0])["Config"]["Labels"]
     assert image_labels.get(T.DNS_LABEL) == T.DNS_ISOLATED, image_labels
     assert host["Dns"] == T.DNS_ISOLATED_SERVERS
+    # The S4 fence: the app knows the digest it really runs (the one Docker pulled), never a tag.
+    env_vars = dict(e.split("=", 1) for e in attrs["Config"]["Env"])
+    pulled = {d.split("@", 1)[1] for d in client.api.inspect_image(attrs["Image"])["RepoDigests"]}
+    assert env_vars["BDH_IMAGE_DIGEST"] == images["hello"][0].split("@", 1)[1], env_vars
+    assert env_vars["BDH_IMAGE_DIGEST"] in pulled, (env_vars["BDH_IMAGE_DIGEST"], pulled)
 
     # The hub's view: unsigned requests are refused, signed ones work.
     status, _ = _get(upstream, "/_bdh/health", signed=False)
@@ -781,6 +786,15 @@ async def test_a_malicious_app_stays_in_its_box(env):
         await manager.stop(APP)
 
 
+def _running_digest(client, app_id=APP):
+    """`BDH_IMAGE_DIGEST` of the app's container, checked against the digest of the image it runs."""
+    attrs = client.api.inspect_container(f"bdh-app-{app_id}")
+    env_vars = dict(e.split("=", 1) for e in attrs["Config"]["Env"])
+    pulled = {d.split("@", 1)[1] for d in client.api.inspect_image(attrs["Image"])["RepoDigests"]}
+    assert env_vars.get("BDH_IMAGE_DIGEST") in pulled, (env_vars.get("BDH_IMAGE_DIGEST"), pulled)
+    return env_vars["BDH_IMAGE_DIGEST"]
+
+
 async def test_rebuild_upgrade_rollback_and_gc(env):
     """Platform rebuilds (same version, new digest) upgrade the app with its
     data, by an admin's Update or in the app's nightly window; the N-1 image
@@ -801,6 +815,7 @@ async def test_rebuild_upgrade_rollback_and_gc(env):
     rec = await _settled(manager, APP)
     assert rec["image"] == builds[1] and rec["previous"]["image"] == builds[0], rec
     assert (await manager.start(APP, wait=True))["healthy"]
+    assert _running_digest(client) == digest[1], "the rebuilt container names the old build's digest"
     assert _visits(upstream) == before, "the upgrade lost /data"
     _visit(upstream, 3)
     at_build2 = _visits(upstream)
@@ -813,12 +828,14 @@ async def test_rebuild_upgrade_rollback_and_gc(env):
     assert digest[1] in local and digest[2] in local, local
     assert digest[0] not in local, "build 1 (neither current nor N-1) was not garbage-collected"
     assert (await manager.start(APP, wait=True))["healthy"]
+    assert _running_digest(client) == digest[2]
     _visit(upstream, 2)
     assert _visits(upstream) == at_build2 + 2
 
     view = await manager.rollback(APP)
     assert view["image"] == builds[1] and view["pinned"] is True
     assert (await manager.start(APP, wait=True))["healthy"]
+    assert _running_digest(client) == digest[1], "the rolled-back container names the newer build's digest"
     assert _visits(upstream) == at_build2, "the rollback did not restore the snapshot"
     await manager.poll_catalog()
     assert manager.get(APP)["image"] == builds[1], "a catalog poll in the window undid the rollback"
