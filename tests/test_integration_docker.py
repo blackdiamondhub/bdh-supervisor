@@ -2247,16 +2247,18 @@ asyncio.run(barrier(run))
 """
 
 
-def check_stalled(st, held, active, budget):
+def check_stalled(st, held, filled, budget):
     """The stalled-reader phase over the whole pool (MAX_PROXY peers from two
     apps). ``held`` is the gateway's own active count read at the barrier,
-    with every peer settled and none released; ``active`` its maximum."""
+    with every peer settled and none released; ``filled`` how many times the
+    gateway counted its pool full during the phase (its own ``pool_full``,
+    read before and after: a full pool can last less than any poll)."""
     from bdh_supervisor import gateway as G
     # The pool: every peer was admitted exactly once and the gateway held all
     # MAX_PROXY tunnels together. These are the gateway's own numbers and stay exact.
     assert 2 * G.APP_MAX_PROXY == G.MAX_PROXY
     assert st["code_200"] == G.MAX_PROXY, st
-    assert active == G.MAX_PROXY, active
+    assert filled >= 1, f"the pool was never full at once (filled {filled})"
     # Each admitted peer then either stalled (read a real first byte) or ran
     # out of phase waiting on the remote end (TLS handshake or first byte), at
     # most ``budget``. Nothing else: an early close, a reset or TLS error
@@ -2350,6 +2352,13 @@ def _check_refill(env, driver, baseline, nets):
     _wait_released(driver, baseline)
 
 
+def _pool_full(driver):
+    """The gateway's count of times its proxy pool filled (monotonic)."""
+    status, stats = driver._control("GET", "/stats")
+    assert status == 200 and "pool_full" in stats, (status, stats)
+    return stats["pool_full"]
+
+
 def _sample_gateway(driver, gw, out, done):
     while not done.is_set():
         try:
@@ -2393,6 +2402,7 @@ async def test_gateway_pool_and_slow_peers(env):
         baseline = stats["active"]
 
         async def phase(name, jobs, barrier=False):
+            filled0 = await asyncio.to_thread(_pool_full, driver)
             sample, done = {"mem": [], "active": 0, "rejected": 0}, threading.Event()
             watcher = threading.Thread(target=_sample_gateway, args=(driver, gw, sample, done), daemon=True)
             watcher.start()
@@ -2412,10 +2422,12 @@ async def test_gateway_pool_and_slow_peers(env):
             else:
                 for _code, out in outs[1:]:
                     seen.update(json.loads(out.splitlines()[-1]))
-            phases[name] = {"seen": seen, "relay": relay, "cpu": cpu, "held": held, **sample}
+            filled = await asyncio.to_thread(_pool_full, driver) - filled0
+            phases[name] = {"seen": seen, "relay": relay, "cpu": cpu, "held": held, "filled": filled, **sample}
             print(f"\n{name}: seen {dict(seen)}; gateway memory.current max {max(sample['mem']) / 2**20:.1f} MiB "
                   f"(n={len(sample['mem'])}, anon max {sample.get('anon', 0) / 2**20:.1f}, "
-                  f"sock max {sample.get('sock', 0) / 2**20:.1f}); active max {sample['active']}; "
+                  f"sock max {sample.get('sock', 0) / 2**20:.1f}); active max sampled {sample['active']}; "
+                  f"pool filled {filled}x; "
                   f"rejected {sample['rejected']}; "
                   f"gateway cpu {cpu}; relay {_summary(relay['lat'])} errs {relay['errs']}; held {held}")
             await asyncio.to_thread(_wait_released, driver, baseline)  # every tunnel's slot given back
@@ -2450,7 +2462,7 @@ async def test_gateway_pool_and_slow_peers(env):
               f"stalled rows down bytes total {sum(stalled_down)} over {sum(1 for _ in stalled_down)} rows")
 
         # The pool: exactly full, never over; refusals carry Retry-After and are counted.
-        assert pool["active"] == G.MAX_PROXY, pool["active"]
+        assert pool["filled"] >= 1 and pool["active"] <= G.MAX_PROXY, (pool["filled"], pool["active"])
         assert pool["seen"]["busy_pool"] == 0, "a refusal at accept came without Retry-After"
         knocked = {k: n for k, n in pool["seen"].items() if k.startswith("knock_")}
         assert knocked.get("knock_503_retry_after", 0) > 0, knocked
@@ -2461,7 +2473,7 @@ async def test_gateway_pool_and_slow_peers(env):
         # Stalled readers: backpressure, so far less than was asked for crossed the gateway.
         st = stalled["seen"]
         # The one place a slow remote is allowed: speed.cloudflare.com over the runner's network.
-        check_stalled(st, stalled["held"], stalled["active"], SLOW_REMOTE_BUDGET)
+        check_stalled(st, stalled["held"], stalled["filled"], SLOW_REMOTE_BUDGET)
         assert sum(stalled_down) < 0.5 * stalled["seen"]["stalled"] * 1_000_000, sum(stalled_down)
         for name, ph in phases.items():
             assert max(ph["mem"]) < 48 * 2**20, (name, max(ph["mem"]))
@@ -2583,6 +2595,7 @@ async def test_gateway_counts_slow_remotes_apart(env):
         pair = [(net, ip) for _a, net, ip in nets[:2]]
 
         async def run(name, targets):
+            filled0 = await asyncio.to_thread(_pool_full, driver)
             sample, done = {"mem": [], "active": 0, "rejected": 0}, threading.Event()
             watcher = threading.Thread(target=_sample_gateway, args=(driver, gw, sample, done), daemon=True)
             watcher.start()
@@ -2593,37 +2606,42 @@ async def test_gateway_counts_slow_remotes_apart(env):
             finally:
                 done.set()
                 watcher.join(5)
-            print(f"\n{name}: seen {dict(st)}; held {held}; active max {sample['active']}")
-            return st, held, sample["active"]
+            filled = await asyncio.to_thread(_pool_full, driver) - filled0
+            print(f"\n{name}: seen {dict(st)}; held {held}; pool filled {filled}x; "
+                  f"active max sampled {sample['active']}")
+            return st, held, filled
 
         async def released():
             await asyncio.to_thread(_wait_released, driver, baseline)
             await asyncio.to_thread(_check_refill, env, driver, baseline, pair)
 
         # Responsive ends, the whole pool (2 x 128): no slow peer is allowed.
-        st, held, active = await run("responsive", [(data, 443, "slow.test", False, G.APP_MAX_PROXY)])
-        check_stalled(st, held, active, 0)
+        st, held, filled = await run("responsive", [(data, 443, "slow.test", False, G.APP_MAX_PROXY)])
+        check_stalled(st, held, filled, 0)
         assert st["stalled"] == G.MAX_PROXY and held == G.MAX_PROXY, st
+        assert filled == 1, filled  # every slot held from the barrier to release: one fill
+        with pytest.raises(AssertionError):
+            check_stalled(st, held, 0, 0)  # a phase whose pool never filled fails
         await released()
 
         # Slow ends. Per app: 120 stall on data, 5 wait on the handshake, 3 on
         # the first byte. Two apps: 240 + 10 + 6 = 256.
-        st, held, active = await run("slow", [(data, 443, "slow.test", False, G.APP_MAX_PROXY - 8),
+        st, held, filled = await run("slow", [(data, 443, "slow.test", False, G.APP_MAX_PROXY - 8),
                                               (slow, 443, "slow.test", False, 5),
                                               (slow, 80, "slow.test", False, 3)])
-        check_stalled(st, held, active, 16)
+        check_stalled(st, held, filled, 16)
         assert (st["stalled"], st["slow_remote_handshake"], st["slow_remote_first_byte"]) == (240, 10, 6), st
         assert held == 240 + 6, held  # a cancelled handshake gave its slot back; a first-byte wait didn't
         with pytest.raises(AssertionError):
-            check_stalled(st, held, active, 15)  # one over the budget fails
+            check_stalled(st, held, filled, 15)  # one over the budget fails
         await released()
 
         # A tunnel the remote closes before its first byte (one per app) fails the check.
-        st, held, active = await run("eof", [(data, 443, "slow.test", False, G.APP_MAX_PROXY - 1),
+        st, held, filled = await run("eof", [(data, 443, "slow.test", False, G.APP_MAX_PROXY - 1),
                                              (data, 80, "slow.test", False, 1)])
         assert st["eof_first_byte"] == 2 and st["stalled"] == G.MAX_PROXY - 2, st
         with pytest.raises(AssertionError):
-            check_stalled(st, held, active, 16)
+            check_stalled(st, held, filled, 16)
         await released()
 
         app_id, net, ip = nets[2]
