@@ -82,6 +82,8 @@ def memory_gate_problems(source, filename="<test>"):
         if "_gateway_peak" in _calls(fn):
             if "check_gateway_memory" not in _calls(fn):
                 problems.append(f"{where} gates memory.peak without check_gateway_memory")
+            if "check_same_gateway" not in _calls(fn) and "StartedAt" not in consts:
+                problems.append(f"{where} reads memory.peak without checking the gateway didn't restart")
             for n in ast.walk(fn):
                 if isinstance(n, ast.Compare) and any(_raw(x, names) for x in [n.left, *n.comparators]):
                     problems.append(f"{where} gates memory.peak outside check_gateway_memory")
@@ -113,7 +115,9 @@ def check_gateway_memory(peak, watch):
 '''
 GOOD_GATE = '''
 def test_gate(gw, watch):
+    run = _gateway_run(gw)
     peak = _gateway_peak(gw)
+    check_same_gateway(gw, run)
     print(peak / 2**20)
     check_gateway_memory(peak, watch)
 '''
@@ -121,8 +125,9 @@ def test_gate(gw, watch):
 BAD = {
     # The review's first escape: a raw assert next to the helper.
     "raw assert beside the helper": GOOD_HELPERS + '''
-def test_gate(gw, watch):
+def test_gate(gw, watch, run):
     peak = _gateway_peak(gw)
+    check_same_gateway(gw, run)
     check_gateway_memory(peak, watch)
     assert peak < GATEWAY_MEMORY_BUDGET
 ''',
@@ -132,8 +137,9 @@ def test_gate(gw, watch):
         'return int(_cgroup(gw, "memory.current"))',
         'return int(_cgroup(gw, "memory.current")) - _cgroup_stat(gw, "memory.stat")["file"]') + GOOD_GATE,
     "peak less a floor at the call": GOOD_HELPERS + '''
-def test_gate(gw, watch, floor):
+def test_gate(gw, watch, floor, run):
     peak = _gateway_peak(gw)
+    check_same_gateway(gw, run)
     check_gateway_memory(peak - floor, watch)
 ''',
     "peak less a floor inside the check": GOOD_HELPERS.replace(
@@ -149,9 +155,16 @@ def _sample(gw, out):
     out.append(int(_cgroup(gw, "memory.current")))
 ''',
     "a peak gate without the check": GOOD_HELPERS + '''
-def test_gate(gw):
+def test_gate(gw, run):
     peak = _gateway_peak(gw)
+    check_same_gateway(gw, run)
     print(peak)
+''',
+    # A peak read across a restart is a new cgroup's: the load before it is lost.
+    "a peak gate that doesn't check for a restart": GOOD_HELPERS + '''
+def test_gate(gw, watch):
+    peak = _gateway_peak(gw)
+    check_gateway_memory(peak, watch)
 ''',
 }
 

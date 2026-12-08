@@ -1336,8 +1336,17 @@ def _gateway_current(gw):
     return int(_cgroup(gw, "memory.current"))
 
 
-def _gateway_peak(gw):
-    return int(_cgroup(gw, "memory.peak").strip())
+def _gateway_run(gw):
+    """Which run of the gateway container this is: a restart (an OOM kill)
+    starts a new cgroup life, so a peak read after one says nothing about
+    the load before it."""
+    gw.reload()
+    return gw.attrs["State"]["StartedAt"], gw.attrs["RestartCount"]
+
+
+def check_same_gateway(gw, run):
+    now = _gateway_run(gw)
+    assert now == run, f"the gateway restarted under the load (started, restarts): {run} -> {now}; {gw.attrs['State']}"
 
 
 class MemoryWatch:
@@ -1684,6 +1693,7 @@ async def test_gateway_memory_under_load(env):
     try:
         gw = client.containers.get(T.GATEWAY_NAME)
         check_gateway_start(gw)
+        run = _gateway_run(gw)
         # The 100 tunnels are held while the 380 names are paced through the
         # app's rate limit (50 a second), so they're all in the gateway together.
         with _watch_gateway(gw) as watch:
@@ -1692,6 +1702,7 @@ async def test_gateway_memory_under_load(env):
         print("load:", out)
         check_load(json.loads(out.splitlines()[-1]), 380, 100, LOAD_REMOTE_BUDGET)
         peak = _gateway_peak(gw)
+        check_same_gateway(gw, run)
         status, stats = await asyncio.to_thread(driver._control, "GET", "/stats")
         print(f"gateway memory.peak {peak / 2**20:.1f} MiB (anon max {watch.anon / 2**20:.1f}, sock max "
               f"{watch.sock / 2**20:.1f}, page cache max {watch.file / 2**20:.1f}, n={watch.n}); stats {stats}")
@@ -2065,6 +2076,7 @@ async def test_gateway_resource_gate(env):
             started.append((app_id, *await asyncio.to_thread(_load_network, env, app_id, slot)))
         gw = client.containers.get(T.GATEWAY_NAME)
         check_gateway_start(gw)
+        run = _gateway_run(gw)
         mwatch = _watch_gateway(gw).start()
         url = f"http://{T.gateway_ip(cfg, SLOT, 'outbound')}:8099/_broker/ping"
         assert await asyncio.to_thread(driver.push_slots)
@@ -2105,6 +2117,7 @@ async def test_gateway_resource_gate(env):
         watcher.join(5)
         mwatch.stop()
         peak = _gateway_peak(gw)
+        check_same_gateway(gw, run)
         refused = sum(1 for p in _Recorder.posts[start:] if not p["ok"])
         _Recorder.outage = False
         seen = fill + hold
