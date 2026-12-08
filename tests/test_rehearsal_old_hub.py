@@ -30,9 +30,11 @@ from tests.test_integration_docker import (
     TOKEN,
     RegistryCatalog,
     _exec_py,
-    _gateway_held,
+    _gateway_current,
     _outbound,
     _teardown,
+    check_gateway_start,
+    precharge_image,
 )
 
 pytestmark = [
@@ -96,8 +98,10 @@ def env(tmp_path_factory):
     driver = DockerDriver(cfg, client)
     nets = []
     try:
+        precharge_image(client, cfg.gateway_image)
         info = driver.prepare()
         assert info["firewall"] and info["gateway"]["state"] == "ok", info
+        check_gateway_start(client.containers.get(T.GATEWAY_NAME))
         yield {"cfg": cfg, "driver": driver, "client": client, "catalog": RegistryCatalog(images),
                "images": images, "T": T, "nets": nets}
     finally:
@@ -184,7 +188,7 @@ async def test_old_hub_holds_reports_and_apps_are_unaffected(env):
         fetches += [("app", a), ("net2", b)]
         refused.append(c)
         stats = await asyncio.to_thread(_stats, driver)
-        mem = _gateway_held(gw)
+        mem = _gateway_current(gw)
         samples.append({"t": round(time.monotonic() - t0 + minute * 60), "mem": mem,
                         "pending": stats["pending_bytes"], "dropped": stats["dropped"], "lost": stats["lost"],
                         "keys": stats["keys"], "rejected": stats["rejected"]})
