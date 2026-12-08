@@ -90,11 +90,11 @@ class InstallRequest(BaseModel):
         return v
 
 
-class StartRequest(BaseModel):
+class ConditionalStart(BaseModel):
     model_config = {"extra": "forbid"}
 
-    if_desired: Literal["idle", "stopped", "running"] | None = Field(
-        None, description="Start only if the app's desired state is this one (409 desired_changed otherwise).")
+    if_desired: Literal["idle", "stopped", "running"] = Field(
+        description="Start only if the app's desired state is this one (409 desired_changed otherwise).")
 
 
 class HoldRequest(BaseModel):
@@ -274,8 +274,10 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
                 # version change waits for a pending stage (409 stage_pending), and every write
                 # carries an operation id whose outcome GET /ops/{op} tells (POST .../dead gives one up).
                 "paired_builds": 3,
-                # Capability flag (hub M8): POST /apps/{id}/start takes {"if_desired": ...}, compared
-                # under the app's lock (409 desired_changed); the hub's wakes need it.
+                # Informational (hub M8): POST /apps/{id}/wake {"if_desired": ...} starts an app only
+                # if its desired state matches, compared under the app's lock (409 desired_changed).
+                # The hub doesn't rely on this flag: a supervisor without the route answers 404, so
+                # a rollback fails closed.
                 "conditional_start": 1}
 
     @app.get("/ops/{op}")
@@ -349,8 +351,14 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
         return await manager.delete_data(app_id, body.generation)
 
     @app.post("/apps/{app_id}/start")
-    async def start(body: StartRequest | None = None, app_id: str = Depends(app_id_param), wait: bool = True):
-        return await manager.start(app_id, wait=wait, if_desired=body.if_desired if body else None)
+    async def start(app_id: str = Depends(app_id_param), wait: bool = True):
+        return await manager.start(app_id, wait=wait)
+
+    @app.post("/apps/{app_id}/wake")
+    async def wake_now(body: ConditionalStart, app_id: str = Depends(app_id_param), wait: bool = True):
+        """A conditional start (its own route, so a supervisor without it refuses with 404 rather than
+        starting unconditionally)."""
+        return await manager.start(app_id, wait=wait, if_desired=body.if_desired)
 
     @app.post("/apps/{app_id}/stop")
     async def stop(app_id: str = Depends(app_id_param)):

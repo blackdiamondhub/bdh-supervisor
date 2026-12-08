@@ -165,16 +165,28 @@ def test_api_conditional_start(client):
     assert client.get("/healthz").json()["conditional_start"] == 1
     _install(client)
     assert client.post("/apps/hello/stop").json()["desired"] == STOPPED
-    r = client.post("/apps/hello/start", json={"if_desired": "idle"})
+    r = client.post("/apps/hello/wake", json={"if_desired": "idle"})
     assert r.status_code == 409
     assert r.json() == {"detail": "hello is stopped, not idle; not started", "kind": "desired_changed",
                         "desired": "stopped"}
     assert client.get("/apps/hello").json()["running"] is False
-    assert client.post("/apps/hello/start", json={"if_desired": "stopped"}).status_code == 200
-    assert client.post("/apps/hello/start").status_code == 200  # no body: today's start
+    assert client.post("/apps/hello/wake", json={"if_desired": "stopped"}).status_code == 200
+    assert client.post("/apps/hello/start").status_code == 200  # today's start, unchanged
 
 
-@pytest.mark.parametrize("bad", [{"if_desired": "asleep"}, {"if_desired": "idle", "x": 1}, {"if_desired": 3}])
-def test_api_rejects_a_bad_condition(client, bad):
+def test_start_takes_no_condition(client):
+    """The condition lives only on /wake: /start keeps its old shape, so nothing sent to /start can be a
+    condition an old supervisor would silently drop."""
     _install(client)
-    assert client.post("/apps/hello/start", json=bad).status_code == 422
+    client.post("/apps/hello/stop")
+    assert client.post("/apps/hello/start", json={"if_desired": "idle"}).status_code == 200  # body ignored
+    assert client.get("/apps/hello").json()["desired"] == RUNNING
+
+
+@pytest.mark.parametrize("bad", [{"if_desired": "asleep"}, {"if_desired": "idle", "x": 1}, {"if_desired": 3},
+                                 {}, None])
+def test_api_rejects_a_bad_or_missing_condition(client, bad):
+    _install(client)
+    r = client.post("/apps/hello/wake", json=bad) if bad is not None else client.post("/apps/hello/wake")
+    assert r.status_code == 422
+    assert client.get("/apps/hello").json()["running"] is False
