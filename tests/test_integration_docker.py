@@ -2880,16 +2880,77 @@ async def test_gateway_counts_slow_remotes_apart(env):
             driver._remove_network(app_id)
 
 
-THROUGHPUT = """
+# One tunnel's download window, on a link made on purpose. The gateway clamps
+# a tunnel's download window to WINDOW_SMALL until it wins a grant, then
+# widens it to WINDOW_BIG, so one tunnel moves ~ WINDOW_BIG / round trip (Sun
+# Peaks sees 30-80 ms). This used to be measured against speed.cloudflare.com
+# with an absolute 2 MB/s floor: the internet's own round trip and loss came on
+# top of the delay added here (63 ms measured instead of 50, leaving the
+# granted window ~3.1 MB/s against the floor), so the test failed whenever the
+# path was having a bad minute. Now the far end is a local server on a test
+# bridge in a public range (as for the slow remotes), the delay is netem on
+# that server's interface, and what is judged is the window itself: the server
+# reads the window the gateway advertises (TCP_INFO), and the throughput floor
+# is derived from WINDOW_BIG and the delay, in check_window alone.
+BULK_NET = "zzbulkremote"
+BULK_SUBNET = "11.213.78.0/24"
+BULK_BYTES = 20_000_000
+WINDOW_DELAY_MS = 50
+WINDOW_FLOOR_SHARE = 0.5  # of WINDOW_BIG / delay: slow start, TLS and the 0.5 CPU gateway
+WINDOW_WIDENED_SHARE = 0.75  # of WINDOW_BIG, the most the gateway advertised (~0.95 measured)
+UNSCALED_WINDOW = 65535  # the most a window without window scaling can be
+BULK_SERVER = """
+import asyncio, json, socket, ssl, struct, subprocess
+subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "/tmp/k", "-out", "/tmp/c",
+                "-days", "1", "-subj", "/CN=bulk.test"], check=True, capture_output=True)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain("/tmp/c", "/tmp/k")
+def window(sock):
+    # struct tcp_info: tcpi_snd_wscale is the low nibble of byte 6 (the
+    # peer's window scale), tcpi_snd_wnd (the peer's advertised window,
+    # scaled) is the u32 at 228 (Linux 5.4+).
+    info = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 256)
+    if len(info) < 232:
+        raise RuntimeError("tcp_info has no tcpi_snd_wnd: %d bytes" % len(info))
+    return struct.unpack_from("I", info, 228)[0], info[6] & 15
+async def bulk(r, w):
+    sock = w.get_extra_info("socket")
+    report = {"peer": w.get_extra_info("peername")[0], "sent": 0, "max_window": 0, "wscale": None}
+    try:
+        head = await r.readuntil(b"\\r\\n\\r\\n")
+        n = int(head.split(b" ")[1].split(b"=")[1])
+        w.write(b"HTTP/1.1 200 OK\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n" % n)
+        chunk = b"x" * 65536
+        while report["sent"] < n:
+            part = chunk[:n - report["sent"]]
+            w.write(part)
+            await w.drain()
+            report["sent"] += len(part)
+            wnd, report["wscale"] = window(sock)
+            report["max_window"] = max(report["max_window"], wnd)
+        w.close()
+        await w.wait_closed()
+    except Exception as exc:
+        report["error"] = repr(exc)
+    print("bulk " + json.dumps(report), flush=True)
+async def main():
+    await asyncio.start_server(bulk, "0.0.0.0", 443, ssl=ctx)
+    print("ready", flush=True)
+    await asyncio.Event().wait()
+asyncio.run(main())
+"""
+BULK_CLIENT = """
 import json, socket, ssl, time
-HOST, N = "speed.cloudflare.com", {size}
-s = socket.create_connection(({gw!r}, 3128), timeout=30)
-s.sendall(("CONNECT %s:443 HTTP/1.1\\r\\nHost: %s:443\\r\\n\\r\\n" % (HOST, HOST)).encode())
+s = socket.create_connection(({gw!r}, 3128), timeout=60)
+s.sendall(("CONNECT {remote}:443 HTTP/1.1\\r\\nHost: {remote}:443\\r\\n\\r\\n").encode())
 head = b""
 while not head.endswith(b"\\r\\n\\r\\n"):
     head += s.recv(1)
-t = ssl.create_default_context().wrap_socket(s, server_hostname=HOST)
-t.sendall(("GET /__down?bytes=%d HTTP/1.1\\r\\nHost: %s\\r\\nConnection: close\\r\\n\\r\\n" % (N, HOST)).encode())
+assert head.startswith(b"HTTP/1.1 200"), head
+ctx = ssl.create_default_context()
+ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+t = ctx.wrap_socket(s, server_hostname="bulk.test")
+t.sendall(b"GET /?bytes={size} HTTP/1.1\\r\\nHost: bulk.test\\r\\nConnection: close\\r\\n\\r\\n")
 got, first = 0, None
 while True:
     d = t.recv(1 << 18)
@@ -2899,30 +2960,105 @@ while True:
         first = time.monotonic()
     got += len(d)
 took = time.monotonic() - first
-print(json.dumps({{"bytes": got, "seconds": round(took, 3), "MBps": round(got / took / 1e6, 2)}}))
+print(json.dumps({{"bytes": got, "seconds": round(took, 3), "Bps": round(got / took)}}))
 """
-NETEM = """
+DELAY = """
 apk add -q iproute2-tc iputils >/dev/null 2>&1 || exit 3
-dev=$(ip -o route get 1.1.1.1 | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p')
-tc qdisc {op} dev "$dev" root {rule} || exit 4
-ping -c 5 -q speed.cloudflare.com | tail -n 1
+tc qdisc {op} dev eth0 root {rule} || exit 4
+ping -c 5 -q {peer} | tail -n 1
 """
-THROUGHPUT_DELAY_MS = 50
-THROUGHPUT_FLOOR = 2_000_000  # bytes a second, one tunnel, at THROUGHPUT_DELAY_MS added round trip
 
 
-def _netem(env, gw, op, rule=""):
-    """tc in the gateway's network namespace, on its route to the internet."""
+def _bulk_cleanup(client):
+    import docker
+    try:
+        client.containers.get(f"{BULK_NET}-server").remove(force=True)
+    except docker.errors.NotFound:
+        pass
+    for net in client.networks.list(names=[BULK_NET]):
+        net.reload()
+        for c in net.containers:
+            net.disconnect(c, force=True)
+        net.remove()
+
+
+def _bulk_remote(env, gw):
+    """(server container, its address, the gateway's address on its bridge)."""
+    import docker
+    client = env["client"]
+    _bulk_cleanup(client)
+    net = client.networks.create(BULK_NET, driver="bridge", ipam=docker.types.IPAMConfig(
+        pool_configs=[docker.types.IPAMPool(subnet=BULK_SUBNET)]))
+    server = client.containers.run("python:3.13", ["python", "-c", BULK_SERVER], detach=True,
+                                   name=f"{BULK_NET}-server", network=BULK_NET)
+    deadline = time.monotonic() + 60
+    while b"ready" not in server.logs() and time.monotonic() < deadline:
+        time.sleep(0.5)
+    assert b"ready" in server.logs(), server.logs()
+    net.connect(gw)
+    server.reload()
+    gw.reload()
+    return (server, server.attrs["NetworkSettings"]["Networks"][BULK_NET]["IPAddress"],
+            gw.attrs["NetworkSettings"]["Networks"][BULK_NET]["IPAddress"])
+
+
+def _delay(env, server, op, rule, peer):
+    """tc netem on the bulk server's interface: every round trip to it gets the delay."""
     out = env["client"].containers.run(
-        "alpine:3.20", ["sh", "-c", NETEM.format(op=op, rule=rule)], network_mode=f"container:{gw.id}",
+        "alpine:3.20", ["sh", "-c", DELAY.format(op=op, rule=rule, peer=peer)], network_mode=f"container:{server.id}",
         cap_add=["NET_ADMIN", "NET_RAW"], remove=True)
     return out.decode().strip()
 
 
+def _bulk_reports(server, n):
+    """The server's first ``n`` connection reports (it writes one as each closes)."""
+    deadline = time.monotonic() + 30
+    while True:
+        reports = [json.loads(line[5:]) for line in server.logs().decode().splitlines() if line.startswith("bulk ")]
+        if len(reports) >= n or time.monotonic() > deadline:
+            return reports
+        time.sleep(0.5)
+
+
+def check_window(runs, gateway_ip, delay_ms=WINDOW_DELAY_MS):
+    """The one judge of a tunnel's throughput. ``runs`` has "direct" and
+    "delayed", each the client's {"bytes", "seconds", "Bps"} plus the
+    server's report of that connection. The floor is a share of what the
+    granted window allows at ``delay_ms`` (WINDOW_BIG / round trip), never a
+    number of its own."""
+    from bdh_supervisor import gateway as G
+    rtt = delay_ms / 1000
+    ceiling = G.WINDOW_BIG / rtt
+    floor = WINDOW_FLOOR_SHARE * ceiling
+    assert floor > 1.25 * UNSCALED_WINDOW / rtt, (
+        f"the floor ({floor / 1e6:.2f} MB/s) can't tell a granted window from an unscaled one "
+        f"({UNSCALED_WINDOW / rtt / 1e6:.2f} MB/s)")
+    for label, run in runs.items():
+        server = run["server"]
+        assert server["peer"] == gateway_ip and "error" not in server, (
+            f"{label}: the download didn't come through the gateway's tunnel: {server}")
+        assert run["bytes"] >= BULK_BYTES and server["sent"] == BULK_BYTES, (label, run)
+    direct, delayed = runs["direct"], runs["delayed"]
+    assert direct["Bps"] >= 2 * ceiling, (
+        f"this host can't tell the window from the CPU: {direct['Bps'] / 1e6:.2f} MB/s with no delay, "
+        f"under twice the granted window's {ceiling / 1e6:.2f} MB/s at {delay_ms} ms: {runs}")
+    server = delayed["server"]
+    assert server["wscale"], f"the gateway's upstream window isn't scaled (the SYN offered no window scale): {runs}"
+    widened = WINDOW_WIDENED_SHARE * G.WINDOW_BIG
+    assert server["max_window"] >= widened > UNSCALED_WINDOW, (
+        f"the gateway never widened the tunnel's window to WINDOW_BIG ({G.WINDOW_BIG} B, no grant?): at most "
+        f"{server['max_window']} B advertised, under {widened:.0f}: {runs}")
+    assert delayed["Bps"] >= floor, (
+        f"one tunnel at {delay_ms} ms moved {delayed['Bps'] / 1e6:.2f} MB/s, under {floor / 1e6:.2f} MB/s "
+        f"({WINDOW_FLOOR_SHARE:g} of WINDOW_BIG / round trip): {runs}")
+
+
 async def test_one_tunnel_downloads_fast_enough_over_a_slow_link(env):
-    """§4.7, the other side of the bounded tunnel buffers: one tunnel still
-    moves >= 2 MB/s with 50 ms added to every round trip (tc netem on the
-    gateway's internet-facing interface; Sun Peaks sees 30-80 ms)."""
+    """§4.7, the other side of the bounded tunnel buffers: a tunnel moving bulk
+    data wins a grant, the gateway widens its window past what an unscaled
+    window can be, and it moves at least half of WINDOW_BIG / round trip with
+    50 ms added to every round trip (Sun Peaks sees 30-80 ms). The far end is
+    local (see BULK_NET), so the internet's own speed doesn't enter."""
     cfg, client, T = env["cfg"], env["client"], env["T"]
     if not cfg.gateway_image:
         pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
@@ -2932,23 +3068,26 @@ async def test_one_tunnel_downloads_fast_enough_over_a_slow_link(env):
         net, ip = await asyncio.to_thread(_load_network, env, app_id, slot)
         assert await asyncio.to_thread(env["driver"].push_slots)
         gw = client.containers.get(T.GATEWAY_NAME)
-        script = THROUGHPUT.format(gw=ip, size=20_000_000)
+        server, remote, gw_ip = await asyncio.to_thread(_bulk_remote, env, gw)
+        script = BULK_CLIENT.format(gw=ip, remote=remote, size=BULK_BYTES)
         runs = {}
-        for label, rule in (("direct", None), ("+50ms", f"netem delay {THROUGHPUT_DELAY_MS}ms")):
-            rtt = await asyncio.to_thread(_netem, env, gw, "add", rule) if rule else ""
+        for label, rule in (("direct", None), ("delayed", f"netem delay {WINDOW_DELAY_MS}ms")):
+            rtt = await asyncio.to_thread(_delay, env, server, "add", rule, gw_ip) if rule else ""
             try:
                 code, out = await asyncio.to_thread(_run_on, env, net, script)
             finally:
                 if rule:
-                    await asyncio.to_thread(_netem, env, gw, "del", "")
+                    await asyncio.to_thread(_delay, env, server, "del", "", gw_ip)
             assert code == 0, out
-            runs[label] = {**json.loads(out.splitlines()[-1]), "ping": rtt}
+            reports = await asyncio.to_thread(_bulk_reports, server, len(runs) + 1)
+            assert len(reports) == len(runs) + 1, reports
+            runs[label] = {**json.loads(out.splitlines()[-1]), "ping": rtt, "server": reports[-1]}
         print(f"\nthroughput: {runs}")
-        assert runs["+50ms"]["bytes"] >= 20_000_000
-        assert runs["+50ms"]["MBps"] * 1e6 >= THROUGHPUT_FLOOR, runs
+        check_window(runs, gw_ip)
     finally:
         env["driver"].stop(APP)
         env["driver"]._remove_network(app_id)
+        _bulk_cleanup(client)
 
 
 PROBE_CONNECT = """
