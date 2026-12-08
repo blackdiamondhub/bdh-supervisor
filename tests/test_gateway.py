@@ -524,14 +524,17 @@ def test_the_pool_is_shared_and_exhaustion_is_decided_at_accept():
     got = [gw.admit_app(a) for _ in range(G.APP_MAX_PROXY + 1)]
     assert got == [True] * G.APP_MAX_PROXY + [False], "an app held more than its share"
     assert all(gw.admit_app(b) for _ in range(G.MAX_PROXY - G.APP_MAX_PROXY))
-    assert gw.active == G.MAX_PROXY
+    assert gw.active == G.MAX_PROXY and gw.stats()["pool_full"] == 1
     assert not gw.admit_app(c) and not gw.admit_app(b)
     assert (gw.rejected, gw.apps.throttled) == (2, 1)
+    assert gw.stats()["pool_full"] == 1, "a refusal at a full pool isn't a new fill"
     assert c not in gw.apps.apps, "a pool refusal spent the third app's tokens"
     rows = {r["app"]: r["conns"] for r in _rows(gw) if r["outcome"] == "throttled"}
     assert rows == {"app1": 1, "app2": 1, "app3": 1}
     gw.release_app(a)
+    assert gw.stats()["pool_full"] == 1
     assert gw.admit_app(c) and gw.active == G.MAX_PROXY
+    assert gw.stats()["pool_full"] == 2, "filling it again is counted again"
 
 
 async def test_a_full_proxy_pool_never_starves_the_broker_relay():
