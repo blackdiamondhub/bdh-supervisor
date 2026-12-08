@@ -278,3 +278,60 @@ def test_the_gateway_token_is_in_env_but_not_in_the_stamp(cfg):
     assert "bdhgw1_" + "a" * 43 not in T.spec_hash(a)
     no_token = T.gateway_container(cfg, "img")
     assert T.GATEWAY_TOKEN_ENV not in no_token["environment"] and T.TOKEN_VERIFIER_LABEL not in no_token["labels"]
+
+# -- BDH_IMAGE_DIGEST (the S4 fence) ---------------------------------------------------------------------
+
+def test_image_digest_is_the_pinned_manifest_digest_or_nothing():
+    good = "sha256:" + "0123456789abcdef" * 4
+    assert T.image_digest("ghcr.io/blackdiamondhub/bdh-app-hello@" + good) == good
+    assert T.image_digest("localhost:5000/bdh-app-hello@" + good) == good  # a registry port isn't a digest
+    for bad in ("", None, "ghcr.io/blackdiamondhub/bdh-app-hello:1.0.0",  # a tag: fail closed
+                "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "c" * 63,
+                "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "C" * 64,
+                "ghcr.io/blackdiamondhub/bdh-app-hello@sha512:" + "c" * 64,
+                "ghcr.io/blackdiamondhub/bdh-app-hello@" + good + "\n",
+                "ghcr.io/blackdiamondhub/bdh-app-hello@" + good + "@x",
+                "sha256:" + "c" * 64):  # no '@': not an image pinned by digest
+        assert T.image_digest(bad) == "", bad
+
+
+@pytest.mark.parametrize("network", ["none", "outbound", "lan"])
+@pytest.mark.parametrize("companions", [(), ("go2rtc",), ("go2rtc", "aec")])
+def test_every_app_container_names_its_own_digest(cfg, network, companions):
+    if "aec" in companions and network != "lan":
+        pytest.skip("aec is lan-only")
+    p = plan(network, companions=companions)
+    env = T.app_container(cfg, p)["environment"]
+    assert env["BDH_IMAGE_DIGEST"] == IMAGE.split("@", 1)[1]
+    assert env["BDH_APP_VERSION"] == p.version  # the other half of the fence
+    # A rebuild (same version, new digest) changes it, so the spec, so the container.
+    import dataclasses
+
+    rebuilt = dataclasses.replace(p, image=IMAGE.replace("c" * 64, "d" * 64))
+    assert T.app_container(cfg, rebuilt)["environment"]["BDH_IMAGE_DIGEST"] == "sha256:" + "d" * 64
+    assert T.spec_hash(T.app_container(cfg, rebuilt)) != T.spec_hash(T.app_container(cfg, p))
+
+
+def test_a_tag_gives_an_empty_digest_never_the_tag(cfg):
+    import dataclasses
+
+    p = dataclasses.replace(plan(), image="ghcr.io/blackdiamondhub/bdh-app-hello:latest")
+    assert T.app_container(cfg, p)["environment"]["BDH_IMAGE_DIGEST"] == ""
+
+
+def test_only_app_containers_get_the_digest(cfg):
+    """Companions, helpers and the gateway run other images: the variable would name the wrong one."""
+    for spec in all_specs(cfg):
+        if spec["name"] == "bdh-app-hello":
+            assert "BDH_IMAGE_DIGEST" in spec["environment"]
+        else:
+            assert "BDH_IMAGE_DIGEST" not in (spec.get("environment") or {}), spec["name"]
+
+
+def test_without_image_digest_is_the_previous_spec(cfg):
+    spec = T.app_container(cfg, plan())
+    old = T.without_image_digest(spec)
+    assert "BDH_IMAGE_DIGEST" not in old["environment"]
+    assert {k: v for k, v in spec["environment"].items() if k != "BDH_IMAGE_DIGEST"} == old["environment"]
+    assert {k: v for k, v in spec.items() if k != "environment"} == {k: v for k, v in old.items() if k != "environment"}
+    assert "BDH_IMAGE_DIGEST" in spec["environment"], "the input is left alone"

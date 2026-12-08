@@ -121,6 +121,52 @@ def test_state_flags_changed_app_env_and_unstamped_containers(cfg):
     assert d.state("cameras", _plan()).outdated == ["go2rtc"]
 
 
+def _stamp_as_before_the_digest(cfg, d, containers, plan):
+    """Re-stamp the app container as a supervisor before BDH_IMAGE_DIGEST created it."""
+    from bdh_supervisor import templates as T
+
+    spec = T.app_container(cfg, plan, d.dns_isolated(plan.image))
+    old = T.without_image_digest(spec)
+    containers["bdh-app-cameras"]["Config"]["Labels"]["bdh.spec"] = T.spec_hash(old)
+    containers["bdh-app-cameras"]["Config"]["Env"] = [f"{k}={v}" for k, v in old["environment"].items()]
+
+
+def test_a_supervisor_release_adding_the_digest_restarts_no_app(cfg):
+    """Apps made before BDH_IMAGE_DIGEST stay up; their next create adds it (the SDK fails closed meanwhile)."""
+    d, containers = _live(cfg, _plan())
+    created = containers["bdh-app-cameras"]["Config"]["Labels"]["bdh.spec"]
+    _stamp_as_before_the_digest(cfg, d, containers, _plan())
+    assert containers["bdh-app-cameras"]["Config"]["Labels"]["bdh.spec"] != created
+    assert d.state("cameras", _plan()).outdated == []
+
+
+def test_a_pre_digest_container_is_still_outdated_for_any_other_change(cfg):
+    import dataclasses
+
+    d, containers = _live(cfg, _plan())
+    _stamp_as_before_the_digest(cfg, d, containers, _plan())
+    rebuilt = dataclasses.replace(_plan(), image=IMAGE.replace("c" * 64, "d" * 64))
+    assert d.state("cameras", rebuilt).outdated == ["app"]  # a new build: its own digest
+    newer = dataclasses.replace(_plan(), version="2.0.1")
+    assert d.state("cameras", newer).outdated == ["app"]
+    d.cfg = dataclasses.replace(cfg, lan_aec_port_base=cfg.lan_aec_port_base + 1)
+    assert d.state("cameras", _plan()).outdated == ["app", "aec"]
+
+
+def test_negative_control_without_the_old_stamp_every_app_would_restart(cfg, monkeypatch):
+    from bdh_supervisor import templates as T
+
+    d, containers = _live(cfg, _plan())
+    _stamp_as_before_the_digest(cfg, d, containers, _plan())
+    monkeypatch.setattr(T, "without_image_digest", lambda spec: spec)
+    assert d.state("cameras", _plan()).outdated == ["app"]
+
+
+def test_a_new_container_carries_the_digest(cfg):
+    d, _ = _live(cfg, _plan())
+    kwargs = [c.kwargs for c in d.api.create_container.call_args_list if c.kwargs["name"] == "bdh-app-cameras"]
+    assert kwargs and kwargs[-1]["environment"]["BDH_IMAGE_DIGEST"] == "sha256:" + "c" * 64
+
 def test_state_flags_companions_the_plan_dropped(cfg):
     import dataclasses
 
