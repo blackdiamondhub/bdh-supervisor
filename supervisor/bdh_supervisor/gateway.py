@@ -43,6 +43,7 @@ import socket
 import sys
 import threading
 import time
+from typing import NamedTuple
 
 from . import egress as E
 from . import egress_names as N
@@ -123,21 +124,43 @@ CLOSE_GRACE = 1.0
 # kept its window shut longer than the timeout, though the reader acks every
 # probe (measured on kernel 6.8: aborted at U + ~1 s). The app side is a
 # local hop, so the gateway asks the kernel instead: every LIVENESS_EVERY
-# seconds it reads each app-side socket's TCP_INFO, and a socket whose
-# retransmission or window/keepalive probe was still unanswered on
-# LIVENESS_STRIKES looks in a row is aborted. A live app's kernel answers in
-# well under a millisecond (its CPU quota doesn't throttle the network
-# stack), so a live but stalled reader is never cut. Idle sockets send
-# keepalives (KEEPALIVE) so an idle gone app is found too.
+# seconds it reads each app-side socket's TCP_INFO (see ``look``). Idle
+# sockets send keepalives (KEEPALIVE) so an idle gone app is found too.
 #
-# How soon: an idle socket within KEEPALIVE idle + interval + the looks
-# (~40 s); data in flight within a few RTOs (~5 s); a zero window within the
-# next probe after the app went (probes back off, so up to TCP_RTO_MAX,
-# 120 s, for a reader that had already been stalled for minutes).
+# A socket is gone when the kernel has already given up on it (TCP_CLOSE: a
+# socket the event loop isn't reading can't learn that by itself), or when
+# all of this held on every look for LIVENESS_SILENCE seconds: a
+# retransmission or window/keepalive probe was unanswered, nothing at all
+# came back from the peer (tcpi_last_ack_recv), and the kernel tried again in
+# that time and wasn't answered either (tcpi_retransmits/tcpi_probes rose).
+# A live app's kernel answers in well under a millisecond (its CPU quota
+# doesn't throttle the network stack), so only a path that stays silent that
+# long is cut; a single lost answer is not (the try count doesn't rise until
+# the next try, and that one is answered).
+#
+# The tradeoff, in numbers (local RTO 200 ms, doubling): data in flight is
+# retried at ~0.2, 0.6, 1.4, 3.0, 6.2, 12.6, 25.4 s, so an outage on the
+# app's link that ends within ~12 s is recovered by the 12.6 s retry, inside
+# LIVENESS_SILENCE, and the connection lives on; a longer one is cut (TCP
+# would have waited ~15 min). A stalled reader (zero window) or an idle
+# socket is cut only if two probes in a row go unanswered, i.e. the outage
+# spans a whole probe interval. The worst case is a zero-window socket whose
+# probes are already i apart: two lost probes (at i and 3i) and an answer
+# not before 7i > LIVENESS_SILENCE means i > ~2.9 s, so an outage shorter
+# than ~8.5 s is survived whatever the socket was doing; a longer one may be
+# cut, which is the price of freeing a gone app's slots in under a minute
+# instead of TCP's ~15. How soon a gone app's sockets are found:
+# data in flight in LIVENESS_SILENCE plus a look (~22 s); a zero window
+# within two probes after the app went (probes back off, so up to twice
+# TCP_RTO_MAX, 240 s, for a reader that had already been stalled for
+# minutes); an idle socket at KEEPALIVE idle + LIVENESS_SILENCE plus a look
+# (~52 s), before the kernel's own keepalive limit (idle + interval * count,
+# 60 s).
 LIVENESS_EVERY = 2.0
-LIVENESS_STRIKES = 2
-KEEPALIVE = (30, 5, 3)  # idle seconds, interval, count (the kernel's own limit)
+LIVENESS_SILENCE = 20.0
+KEEPALIVE = (30, 5, 6)  # idle seconds, interval, count (the kernel's own limit)
 TCP_INFO = getattr(socket, "TCP_INFO", 11)
+TCP_CLOSE = 7
 
 
 class Denied(Exception):
@@ -264,27 +287,42 @@ def keepalive(sock, idle=KEEPALIVE[0], interval=KEEPALIVE[1], count=KEEPALIVE[2]
         pass
 
 
-def unanswered(sock):
-    """True while the kernel waits for the peer to answer a retransmission or
-    a probe (``tcpi_retransmits``, ``tcpi_probes``: reset by any ACK); None if
-    it can't say."""
+class Look(NamedTuple):
+    """What the kernel says about one socket (``look``)."""
+
+    closed: bool  # the kernel has given up on it (TCP_CLOSE)
+    tries: int  # retransmissions or probes the peer hasn't answered, in a row (reset by any ACK)
+    silent: float  # seconds since anything came back from the peer (tcpi_last_ack_recv)
+
+
+def look(sock):
+    """The socket's TCP_INFO as a ``Look``; None if the kernel can't say."""
     try:
-        info = sock.getsockopt(socket.IPPROTO_TCP, TCP_INFO, 8)
+        info = sock.getsockopt(socket.IPPROTO_TCP, TCP_INFO, 60)
     except (OSError, AttributeError):
         return None
-    if len(info) < 4:
+    if len(info) < 60:
         return None
-    return info[2] > 0 or info[3] > 0
+    return Look(info[0] == TCP_CLOSE, max(info[2], info[3]), int.from_bytes(info[56:60], "little") / 1000)
+
+
+class _Watch:
+    __slots__ = ("first", "tries", "peers")
+
+    def __init__(self):
+        self.first = self.tries = None  # since when, and from how many tries, unanswered on every look
+        self.peers = []  # the upstream transports this app socket feeds and is fed by
 
 
 class Liveness:
     """The app-side sockets of one event loop, looked at every ``every``
-    seconds; one whose peer is gone is aborted (see LIVENESS_EVERY), which
-    ends its tunnel or relay and gives back its slot."""
+    seconds; one whose peer is gone (see LIVENESS_EVERY) is aborted together
+    with its upstream (``link``), which ends its tunnel or relay both ways,
+    wherever its pumps are waiting, and gives back its slot."""
 
-    def __init__(self, every=LIVENESS_EVERY, strikes=LIVENESS_STRIKES, look=unanswered):
-        self.every, self.strikes, self.look = every, strikes, look
-        self.watched = {}  # transport -> unanswered looks in a row
+    def __init__(self, every=LIVENESS_EVERY, silence=LIVENESS_SILENCE, look=look, clock=time.monotonic):
+        self.every, self.silence, self.look, self.clock = every, silence, look, clock
+        self.watched = {}  # app transport -> _Watch
         self.gone = 0
 
     def watch(self, writer):
@@ -292,26 +330,51 @@ class Liveness:
         sock = transport.get_extra_info("socket")
         if sock is not None:
             keepalive(sock)
-        self.watched[transport] = 0
+        self.watched[transport] = _Watch()
+
+    def link(self, writer, upstream):
+        """``upstream`` (a writer) goes with ``writer``'s app socket. An app
+        socket that is already closing (gone while upstream was dialled) takes
+        it down at once."""
+        if writer.transport.is_closing():
+            upstream.transport.abort()
+            return
+        entry = self.watched.get(writer.transport)
+        if entry is not None:
+            entry.peers.append(upstream.transport)
 
     def forget(self, writer):
         self.watched.pop(writer.transport, None)
 
+    def _is_gone(self, entry, seen, now):
+        if seen is None:
+            entry.first = entry.tries = None
+            return False
+        if seen.closed:
+            return True
+        if not seen.tries:
+            entry.first = entry.tries = None
+            return False
+        if entry.first is None:
+            entry.first, entry.tries = now, seen.tries
+            return False
+        return (now - entry.first >= self.silence and seen.silent >= self.silence
+                and seen.tries > entry.tries)
+
     def sweep(self):
-        for transport, strikes in list(self.watched.items()):
+        now = self.clock()
+        for transport, entry in list(self.watched.items()):
             if transport.is_closing():
                 continue
             sock = transport.get_extra_info("socket")
-            if sock is None or not self.look(sock):
-                self.watched[transport] = 0
-                continue
-            strikes += 1
-            if strikes < self.strikes:
-                self.watched[transport] = strikes
+            seen = self.look(sock) if sock is not None else None
+            if not self._is_gone(entry, seen, now):
                 continue
             self.watched.pop(transport, None)
             self.gone += 1
             transport.abort()
+            for peer in entry.peers:
+                peer.abort()
 
     async def run(self):
         while True:
@@ -397,7 +460,7 @@ async def pipe(reader, writer, observe=None, chunk=65536, window=None):
                 # before the drain yields, so the ClientHello is seen before any reply.
                 observe(data)
             await writer.drain()
-    except (ConnectionError, asyncio.CancelledError):
+    except (OSError, asyncio.CancelledError):  # ConnectionError, or the kernel gave up (ETIMEDOUT)
         pass
     finally:
         try:
@@ -790,6 +853,7 @@ class Gateway:
                 log.warning("broker unreachable: %s", exc)
                 writer.close()
                 return
+            self.relay_liveness.link(writer, uw)
             _hwm(writer)
             _hwm(uw)
             await splice(reader, writer, ur, uw)
@@ -881,6 +945,7 @@ class Gateway:
             writer.close()
             return
         log.debug("%s %s port %s", peer[0], kind, port)
+        self.liveness.link(writer, uw)
         _hwm(writer, TUNNEL_HWM)
         _hwm(uw, TUNNEL_HWM)
         window = Window(self.grants, local, uw)

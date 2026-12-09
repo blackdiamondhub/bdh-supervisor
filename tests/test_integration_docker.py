@@ -2883,7 +2883,10 @@ async def test_gateway_counts_slow_remotes_apart(env):
 # Peers for test_gateway_frees_the_slots_of_a_gone_app. "live" stalls readers
 # (a zero window, like STALLED) until SIGUSR1, then reads every body to the
 # end. "gone" holds stalled readers, idle tunnels and idle relay connections
-# until the test takes its network away.
+# until the test takes its network away. "blip" (for
+# test_gateway_keeps_a_live_app_through_a_short_outage) holds stalled readers
+# and readers that trickle (data in flight) until SIGUSR1, then reads every
+# body to the end.
 GONE_PEERS = POOL_COMMON + """
 import signal, sys
 MODE, DATA, SLOW, N = sys.argv[1], {data!r}, {slow!r}, {n}
@@ -2907,6 +2910,14 @@ async def idle(until):
 async def relay(until):
     r, w = await asyncio.open_connection(GW, 8099)
     return r, w, 0
+async def trickle(r, got, go):
+    while not go.is_set() and got < 900_000:
+        d = await r.read(4096)
+        if not d:
+            break
+        got += len(d)
+        await asyncio.sleep(0.05)
+    return got
 async def drain(r, got):
     while d := await r.read(65536):
         got += len(d)
@@ -2923,6 +2934,13 @@ async def main():
         await go.wait()
         got = await asyncio.wait_for(asyncio.gather(*(drain(r, n) for r, w, n in held)), 120)
         print("read " + json.dumps(got), flush=True)
+    elif MODE == "blip":
+        held = await asyncio.gather(*(stalled(until) for _ in range(2 * N)))
+        print("held " + json.dumps({{"stalled": N, "trickling": N}}), flush=True)
+        slow = await asyncio.gather(*(trickle(r, n, go) for r, w, n in held[N:]), go.wait())
+        got = await asyncio.wait_for(asyncio.gather(*(drain(r, n) for r, w, n in held[:N]),
+                                                    *(drain(r, n) for (r, w, _), n in zip(held[N:], slow))), 120)
+        print("read " + json.dumps(got), flush=True)
     else:
         held = await asyncio.gather(*(stalled(until) for _ in range(N)), *(idle(until) for _ in range(N)),
                                     *(relay(until) for _ in range(N)))
@@ -2938,11 +2956,11 @@ LIVE_HOLD = 60
 
 def _gone_within():
     """The longest the gateway may take to find a gone app's sockets: an idle
-    one's keepalive (idle, then one unanswered interval) plus LIVENESS_STRIKES
+    one's keepalive (idle), then LIVENESS_SILENCE of unanswered probes, two
     looks, and a margin for a busy host."""
     from bdh_supervisor import gateway as G
-    idle, interval, _count = G.KEEPALIVE
-    return idle + interval + (G.LIVENESS_STRIKES + 1) * G.LIVENESS_EVERY + 15
+    idle, _interval, _count = G.KEEPALIVE
+    return idle + G.LIVENESS_SILENCE + 2 * G.LIVENESS_EVERY + 15
 
 
 def _gw_stats(driver):
@@ -3035,6 +3053,75 @@ async def test_gateway_frees_the_slots_of_a_gone_app(env):
         for app_id, _slot in apps:
             driver._remove_network(app_id)
 
+
+
+# The outage: every packet from the app dropped (its ACKs and window updates
+# too, so the gateway's retransmissions and probes go unanswered) for this
+# long, then the link comes back. Past the old two-look cut (~2-4 s); inside
+# what LIVENESS_SILENCE always survives (~8.5 s, see gateway.py).
+OUTAGE = 6
+
+
+async def test_gateway_keeps_a_live_app_through_a_short_outage(env):
+    """A live app whose link drops everything for OUTAGE seconds and then
+    recovers (TCP would carry on) keeps every connection: stalled readers
+    (zero-window probes unanswered) and readers with data in flight
+    (retransmissions unanswered). The gateway cuts nothing for
+    LIVENESS_SILENCE + two looks after the link is back, and every body is
+    then read to the end."""
+    cfg, driver, client, T = env["cfg"], env["driver"], env["client"], env["T"]
+    if not cfg.gateway_image:
+        pytest.skip("needs BDH_TEST_GATEWAY_IMAGE")
+    from bdh_supervisor import gateway as G
+    app_id, slot = "zzblip0", SLOT + 52
+    box = None
+    try:
+        await _outbound(env)
+        net, ip = await asyncio.to_thread(_load_network, env, app_id, slot)
+        assert await asyncio.to_thread(driver.push_slots)
+        gw = client.containers.get(T.GATEWAY_NAME)
+        started_at = gw.attrs["State"]["StartedAt"]
+        ips = await asyncio.to_thread(_slow_remote, env, gw)
+        base = await asyncio.to_thread(_gw_stats, driver)
+        script = GONE_PEERS.format(gw=ip, data=ips["data"], slow=ips["slow"], n=GONE_N)
+        box = client.containers.create(env["images"]["hello"][0], ["python", "-c", script, "blip"], entrypoint=[],
+                                       user="10001:10001", network=net.name, read_only=True, mem_limit="96m")
+        box.start()
+        await asyncio.to_thread(_barrier_lines, [box], "held ", 90)
+        held = await asyncio.to_thread(_gw_stats, driver)
+        assert held["active"] == base["active"] + 2 * GONE_N, (base, held)
+
+        await asyncio.to_thread(_in_server, env, box, "tc qdisc add dev eth0 root netem loss 100%")
+        await asyncio.sleep(OUTAGE)
+        await asyncio.to_thread(_in_server, env, box, "tc qdisc del dev eth0 root")
+        back = time.monotonic()
+        timeline = []
+        while time.monotonic() - back < G.LIVENESS_SILENCE + 2 * G.LIVENESS_EVERY + 5:
+            stats = await asyncio.to_thread(_gw_stats, driver)
+            timeline.append((round(time.monotonic() - back, 1), stats["active"] - base["active"],
+                             stats["gone"] - base["gone"]))
+            await asyncio.sleep(1)
+        changes = [row for i, row in enumerate(timeline) if i == 0 or row[1:] != timeline[i - 1][1:]]
+        print(f"\noutage of {OUTAGE} s: (s after, tunnels, gone) {changes}")
+        assert stats["gone"] == base["gone"] and stats["active"] == base["active"] + 2 * GONE_N, (
+            f"a live app's connections were cut by a {OUTAGE} s outage it recovered from", changes)
+
+        await asyncio.to_thread(box.kill, signal="SIGUSR1")
+        got = json.loads((await asyncio.to_thread(_barrier_lines, [box], "read ", 150))[0])
+        print(f"read after the outage: {got}")
+        assert got == [1_000_000] * (2 * GONE_N), got
+        await asyncio.to_thread(_wait_released, driver, base["active"])
+        gw.reload()
+        assert gw.attrs["State"]["StartedAt"] == started_at and gw.attrs["RestartCount"] == 0, gw.attrs["State"]
+    finally:
+        if box is not None:
+            try:
+                box.remove(force=True)
+            except Exception:  # noqa: S110 - already gone
+                pass
+        driver.stop(APP)
+        _slow_remote_cleanup(client)
+        driver._remove_network(app_id)
 
 # One tunnel's download window, on a link made on purpose. The gateway clamps
 # a tunnel's download window to WINDOW_SMALL until it wins a grant, then
