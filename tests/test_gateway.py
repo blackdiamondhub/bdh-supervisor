@@ -1,6 +1,7 @@
 import asyncio
 import json
 import socket
+import struct
 
 import pytest
 
@@ -925,3 +926,461 @@ async def test_sigterm_with_an_open_tunnel_flushes_the_pending_rows(monkeypatch)
     assert "pending.example.com" in hosts
     tunnel = hosts["api.example.com"]
     assert tunnel["sni"] == "api.example.com" and tunnel["conns"] == 1 and tunnel["down"] == 100
+
+
+class _Transport:
+    def __init__(self, sock="s"):
+        self.sock, self.aborted, self.closing = sock, 0, False
+
+    def get_extra_info(self, name):
+        return self.sock if name == "socket" else None
+
+    def is_closing(self):
+        return self.closing
+
+    def abort(self):
+        self.aborted += 1
+        self.closing = True
+
+
+class _Writer:
+    def __init__(self, transport):
+        self.transport = transport
+
+
+class _LookClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def _sweeps(lv, clock, looks, every=G.LIVENESS_EVERY):
+    """One sweep per ``looks`` entry (sock -> Look), ``every`` seconds apart."""
+    for seen in looks:
+        lv.look = lambda sock, seen=seen: seen.get(sock)
+        lv.sweep()
+        clock.now += every
+
+
+ANSWERED = G.Look(False, 0, 0.0)
+
+
+def _silent_tries(n, rise=True):
+    """``n`` looks LIVENESS_EVERY apart of a socket nobody answers: the kernel
+    tries again every look if ``rise``, else its one try stays unanswered."""
+    return [G.Look(False, (i + 1) if rise else 1, 1.0 + i * G.LIVENESS_EVERY) for i in range(n)]
+
+
+SPAN = int(G.LIVENESS_SILENCE / G.LIVENESS_EVERY) + 1  # looks that cover LIVENESS_SILENCE
+
+
+def test_liveness_cuts_a_peer_silent_for_the_whole_window_with_tries_rising():
+    """Unanswered on every look for LIVENESS_SILENCE, nothing back from the
+    peer in that time, and the kernel's tries rising: gone, aborted with its
+    upstream. One look short of the window: kept."""
+    clock, gone, up = _LookClock(), _Transport("gone"), _Transport("up")
+    lv = G.Liveness(clock=clock)
+    lv.watch(_Writer(gone))
+    lv.link(_Writer(gone), _Writer(up))
+    _sweeps(lv, clock, [{"gone": s} for s in _silent_tries(SPAN - 1)])
+    assert (gone.aborted, up.aborted, lv.gone) == (0, 0, 0)
+    _sweeps(lv, clock, [{"gone": G.Look(False, SPAN + 1, SPAN * G.LIVENESS_EVERY + 1)}])
+    assert (gone.aborted, up.aborted, lv.gone) == (1, 1, 1)
+    assert lv.watched == {}  # an aborted socket isn't looked at again
+
+
+def test_liveness_keeps_a_peer_through_an_outage_it_recovers_from():
+    """A transient interruption: the retries go unanswered for a while, then
+    one is answered (the try count drops to 0). Repeated outages, each shorter
+    than LIVENESS_SILENCE, are never added up."""
+    clock, t = _LookClock(), _Transport("t")
+    lv = G.Liveness(clock=clock)
+    lv.watch(_Writer(t))
+    for _ in range(5):
+        _sweeps(lv, clock, [{"t": s} for s in _silent_tries(SPAN - 2)] + [{"t": ANSWERED}])
+    assert (t.aborted, lv.gone) == (0, 0)
+
+
+def test_liveness_keeps_a_peer_whose_one_lost_answer_waits_for_the_next_probe():
+    """One probe's answer lost on a backed-off zero window: the next probe is
+    up to TCP_RTO_MAX away, so the try count stays at 1 and the silence grows.
+    No second try went unanswered: kept, however long."""
+    clock, t = _LookClock(), _Transport("t")
+    lv = G.Liveness(clock=clock)
+    lv.watch(_Writer(t))
+    _sweeps(lv, clock, [{"t": s} for s in _silent_tries(4 * SPAN, rise=False)])
+    assert (t.aborted, lv.gone) == (0, 0)
+
+
+def test_liveness_needs_the_silence_from_the_peer_not_just_the_looks():
+    """Unanswered on every look for the window with tries rising, but the peer
+    did answer in between (tcpi_last_ack_recv is short: each try is a new one
+    after an answer): kept. An idle socket's long silence with a fresh probe
+    in flight, on fewer looks than the window: kept."""
+    clock, busy, idle = _LookClock(), _Transport("busy"), _Transport("idle")
+    lv = G.Liveness(clock=clock)
+    for t in (busy, idle):
+        lv.watch(_Writer(t))
+    _sweeps(lv, clock, [{"busy": G.Look(False, i + 1, 0.5), "idle": ANSWERED} for i in range(2 * SPAN)])
+    _sweeps(lv, clock, [{"busy": ANSWERED, "idle": G.Look(False, 1 + i, 60.0 + i)} for i in range(SPAN - 1)])
+    assert (busy.aborted, idle.aborted, lv.gone) == (0, 0, 0)
+
+
+def test_liveness_cuts_a_socket_the_kernel_gave_up_on_at_once():
+    """TCP_CLOSE on a transport still open (the loop wasn't reading it, so it
+    never heard): aborted on the first look, with its upstream. A closing
+    transport and one the kernel can't say anything about are left alone."""
+    clock = _LookClock()
+    dead, up, closing, unknown = _Transport("dead"), _Transport("up"), _Transport("c"), _Transport("u")
+    closing.closing = True
+    lv = G.Liveness(clock=clock)
+    for t in (dead, closing, unknown):
+        lv.watch(_Writer(t))
+    lv.link(_Writer(dead), _Writer(up))
+    _sweeps(lv, clock, [{"dead": G.Look(True, 0, 0.0), "c": G.Look(True, 0, 0.0)}])
+    assert (dead.aborted, up.aborted, closing.aborted, unknown.aborted, lv.gone) == (1, 1, 0, 0, 1)
+    lv.forget(_Writer(closing))
+    assert set(lv.watched) == {unknown}
+
+
+def test_link_after_the_app_socket_went_takes_the_upstream_down():
+    app, up = _Transport("app"), _Transport("up")
+    lv = G.Liveness()
+    lv.watch(_Writer(app))
+    app.closing = True  # gone while upstream was being dialled
+    lv.link(_Writer(app), _Writer(up))
+    assert up.aborted == 1
+
+
+async def test_a_healthy_app_socket_has_keepalive_and_nothing_unanswered():
+    """On a real socket: KEEPALIVE is set, and a peer that answers leaves
+    nothing unanswered (TCP_INFO is read, not guessed)."""
+    got = asyncio.Event()
+    seen = {}
+
+    async def accept(reader, writer):
+        lv = G.Liveness()
+        lv.watch(writer)
+        sock = writer.transport.get_extra_info("socket")
+        seen["keepalive"] = (sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE),
+                             sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE),
+                             sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL),
+                             sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT))
+        writer.write(b"x" * 1000)
+        await writer.drain()
+        await asyncio.sleep(0.2)
+        seen["look"] = G.look(sock)
+        got.set()
+        writer.close()
+
+    server = await asyncio.start_server(accept, "127.0.0.1", 0)
+    async with server:
+        r, w = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
+        await asyncio.wait_for(got.wait(), 5)
+        assert await r.read(1000)
+        w.close()
+    assert seen["keepalive"] == (1, *G.KEEPALIVE)
+    assert seen["look"].closed is False and seen["look"].tries == 0
+    assert 0.1 <= seen["look"].silent < 5  # the ACK of the 1000 bytes, ~0.2 s ago
+
+
+def test_look_says_none_when_the_kernel_cannot_say():
+    class NoInfo:
+        def getsockopt(self, *a):
+            raise OSError("no")
+    assert G.look(NoInfo()) is None
+    with socket.socket() as s:
+        assert G.look(s).closed is True  # never connected: TCP_CLOSE
+
+
+def _gone_when(flag):
+    return lambda sock: G.Look(True, 0, 0.0) if flag["on"] else ANSWERED
+
+
+async def _wait_for(cond, timeout=5):
+    for _ in range(int(timeout / 0.02)):
+        if cond():
+            return True
+        await asyncio.sleep(0.02)
+    return cond()
+
+
+async def test_a_tunnel_to_a_gone_app_gives_its_slot_back(monkeypatch):
+    """The app side stops answering (here: ``look`` says so; on a real host,
+    test_gateway_frees_the_slots_of_a_gone_app): the gateway aborts its
+    socket, the tunnel ends both ways and the pool slot comes back."""
+    up_closed = asyncio.Event()
+
+    async def upstream(reader, writer):
+        await reader.read()  # until the gateway closes its side
+        up_closed.set()
+        writer.close()
+    up = await asyncio.start_server(upstream, "127.0.0.1", 0)
+    up_port = up.sockets[0].getsockname()[1]
+
+    async def public(host, port, loop=None):
+        return [(socket.AF_INET, "127.0.0.1")]
+    monkeypatch.setattr(G, "resolve_public", public)
+    monkeypatch.setattr(G, "proxy_allowed_from", lambda local, prefix: True)
+    gw = G.Gateway("127.0.0.1:1", "10.213", [up_port])
+    gone = {"on": False}
+    gw.liveness = G.Liveness(every=0.05, look=_gone_when(gone))
+    listener = G.ProxyListener(gw, "127.0.0.1", 0)
+    watching = asyncio.create_task(gw.liveness.run())
+    r, w = await asyncio.open_connection("127.0.0.1", listener.sock.getsockname()[1])
+    try:
+        async with up:
+            w.write(f"CONNECT stream.example.com:{up_port} HTTP/1.1\r\n\r\n".encode())
+            assert (await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 5)).startswith(b"HTTP/1.1 200")
+            await asyncio.sleep(0.3)
+            assert gw.active == 1 and gw.liveness.gone == 0  # answering: kept
+            gone["on"] = True
+            await asyncio.wait_for(up_closed.wait(), 5)
+            assert await _wait_for(lambda: gw.active == 0)
+            assert gw.liveness.gone == 1 and gw.liveness.watched == {}
+            assert gw.stats()["gone"] == 1
+    finally:
+        watching.cancel()
+        w.close()
+        listener.close()
+        await listener.wait_closed()
+
+
+async def test_a_relay_to_a_gone_app_gives_its_slot_back():
+    broker_closed = asyncio.Event()
+
+    async def broker(reader, writer):
+        await reader.read()
+        broker_closed.set()
+        writer.close()
+    b = await asyncio.start_server(broker, "127.0.0.1", 0)
+    gw = G.Gateway(f"127.0.0.1:{b.sockets[0].getsockname()[1]}", "10.213", [443])
+    gone = {"on": False}
+    gw.relay_liveness = G.Liveness(every=0.05, look=_gone_when(gone))
+    watching = asyncio.create_task(gw.relay_liveness.run())
+    relay = await asyncio.start_server(gw.relay, "127.0.0.1", 0)
+    try:
+        async with b, relay:
+            r, w = await asyncio.open_connection("127.0.0.1", relay.sockets[0].getsockname()[1])
+            assert await _wait_for(lambda: gw.relay_active == 1)
+            await asyncio.sleep(0.2)
+            assert gw.relay_active == 1 and gw.relay_liveness.gone == 0
+            gone["on"] = True
+            await asyncio.wait_for(broker_closed.wait(), 5)
+            assert await _wait_for(lambda: gw.relay_active == 0)
+            assert gw.stats()["relay_gone"] == 1
+            w.close()
+    finally:
+        watching.cancel()
+
+
+# An upstream that never reads, made the same on every host. Loopback's MTU is
+# 64 KiB, so by default every buffer here (the gateway's 4 KiB app socket and
+# 8 KiB upstream send buffer, a small receive buffer) is smaller than one
+# segment: the sender then
+# moves a sub-segment at a time, paced by the receiver's delayed ACKs, whose
+# timing differs between hosts and kernels, and the upload can take many
+# seconds to back up, or never stays backed up for long. Both ends the test
+# owns use a real link's MSS instead (TCP_MAXSEG on the sink's listening
+# socket and on the app's socket before connect, so each leg moves full
+# segments that are ACKed at once, as on the app bridge), and every buffer is set
+# explicitly (which also turns autotuning off: the relay's send buffer would
+# otherwise grow to tcp_wmem's max, megabytes on some hosts). What the upstream
+# can take is then a few hundred KiB, moved in milliseconds anywhere.
+LINK_MSS = 1460
+SINK_RCVBUF = 64 * 1024
+BLOCKED_HOLD = 1.0  # seconds the upload must stay parked before the app "goes"
+BLOCKED_DEADLINE = 30.0  # a slow, shared runner gets there in well under a second
+
+
+async def _app_connect(port):
+    """The app's connection to the gateway, with a real link's MSS."""
+    sock = socket.socket()
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, LINK_MSS)
+    sock.setblocking(False)
+    await asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", port))
+    return await asyncio.open_connection(sock=sock)
+
+
+class _Sink:
+    """An upstream end that accepts the connection and then never reads or
+    writes (a plain socket: no event-loop reader takes anything off it), so
+    the gateway's upload ends up waiting in drain() and its download in
+    read(). It says whether the gateway's side was closed once asked."""
+
+    def __init__(self):
+        self.conns, self.listen, self.accepting = [], None, None
+
+    async def start(self):
+        self.listen = socket.socket()
+        # Accepted sockets inherit both; the MSS goes out in the SYN-ACK.
+        self.listen.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, LINK_MSS)
+        self.listen.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SINK_RCVBUF)
+        self.listen.bind(("127.0.0.1", 0))
+        self.listen.listen()
+        self.listen.setblocking(False)
+        self.accepting = asyncio.create_task(self._accept())
+        return self.listen.getsockname()[1]
+
+    async def _accept(self):
+        loop = asyncio.get_running_loop()
+        while True:
+            conn, _addr = await loop.sock_accept(self.listen)
+            self.conns.append(conn)
+
+    def rcvbuf(self):
+        return self.conns[0].getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) if self.conns else None
+
+    def mss(self):
+        return self.conns[0].getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG) if self.conns else None
+
+    async def closed(self, timeout=5):
+        """Read everything left; True once the gateway's side ended (EOF or reset)."""
+        loop = asyncio.get_running_loop()
+        try:
+            async with asyncio.timeout(timeout):
+                while await loop.sock_recv(self.conns[0], 1 << 20):
+                    pass
+        except TimeoutError:
+            return False
+        except ConnectionError:
+            pass
+        return True
+
+    def stop(self):
+        """Reset every connection (a gateway pump still parked on one, as
+        in a negative control, ends) and stop listening."""
+        self.accepting.cancel()
+        for conn in self.conns:
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            conn.close()
+        self.listen.close()
+
+
+async def _flood(w, stop, sent):
+    """The app's upload, until the gateway stops taking it."""
+    chunk = b"u" * 65536
+    try:
+        while not stop.is_set():
+            w.write(chunk)
+            sent["bytes"] = sent.get("bytes", 0) + len(chunk)
+            await w.drain()
+    except ConnectionError:
+        pass
+
+
+def _upstream(monkeypatch):
+    """The gateway's upstream writer of the next splice (relay and proxy
+    alike). Its send buffer is set to the proxy's own TUNNEL_SOCKBUF before a
+    byte moves, so the relay's is fixed too (no autotuning)."""
+    seen = {}
+    real = G.splice
+
+    async def spy(r1, w1, r2, w2, *args, **kwargs):
+        w2.transport.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, G.TUNNEL_SOCKBUF)
+        seen["uw"] = w2
+        return await real(r1, w1, r2, w2, *args, **kwargs)
+    monkeypatch.setattr(G, "splice", spy)
+    return seen
+
+
+async def _blocked(seen, sink, sent, hold=BLOCKED_HOLD, deadline=BLOCKED_DEADLINE):
+    """(True, ...) once the gateway's upstream write buffer has stayed above
+    its high mark for ``hold`` seconds: the upstream takes nothing more, so
+    the upload pump is parked in ``uw.drain()``, where an abort of the app
+    socket alone never reaches it. Otherwise (False, what was seen), so a
+    host where it never happens says why."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + deadline
+    since, peak, resets = None, 0, 0
+    while loop.time() < end:
+        uw = seen.get("uw")
+        size = uw.transport.get_write_buffer_size() if uw is not None else 0
+        peak = max(peak, size)
+        if uw is not None and size > uw.transport.get_write_buffer_limits()[1]:
+            since = since or loop.time()
+            if loop.time() - since >= hold:
+                return True, None
+        elif since is not None:
+            since, resets = None, resets + 1
+        await asyncio.sleep(0.02)
+    sock = seen["uw"].transport.get_extra_info("socket") if "uw" in seen else None
+    return False, {
+        "flooded": sent.get("bytes", 0), "peak_buffer": peak, "resets": resets,
+        "upstream_sndbuf": sock and sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF),
+        "sink_rcvbuf": sink.rcvbuf(), "sink_mss": sink.mss(),
+    }
+
+
+async def test_a_tunnel_to_a_gone_app_with_its_upload_blocked_upstream_ends_both_ways(monkeypatch):
+    """The upload waits in upstream drain() (the remote reads nothing) and the
+    download waits for an upstream read (the remote sends nothing), so
+    neither pump sees the app socket's abort: liveness takes the upstream
+    down too, the slot comes back and the remote sees the end."""
+    sink = _Sink()
+    port = await sink.start()
+    seen = _upstream(monkeypatch)
+
+    async def public(host, port, loop=None):
+        return [(socket.AF_INET, "127.0.0.1")]
+    monkeypatch.setattr(G, "resolve_public", public)
+    monkeypatch.setattr(G, "proxy_allowed_from", lambda local, prefix: True)
+    gw = G.Gateway("127.0.0.1:1", "10.213", [port])
+    gone = {"on": False}
+    gw.liveness = G.Liveness(every=0.05, look=_gone_when(gone))
+    listener = G.ProxyListener(gw, "127.0.0.1", 0)
+    watching = asyncio.create_task(gw.liveness.run())
+    stop, sent = asyncio.Event(), {}
+    r, w = await _app_connect(listener.sock.getsockname()[1])
+    flooding = None
+    try:
+        w.write(f"CONNECT sink.example.com:{port} HTTP/1.1\r\n\r\n".encode())
+        assert (await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 5)).startswith(b"HTTP/1.1 200")
+        flooding = asyncio.create_task(_flood(w, stop, sent))
+        ok, saw = await _blocked(seen, sink, sent)
+        assert ok, ("the upload never backed up", saw)
+        assert gw.active == 1 and len(sink.conns) == 1
+        gone["on"] = True
+        assert await _wait_for(lambda: gw.active == 0), ("the slot is still held", gw.stats())
+        assert gw.liveness.gone == 1
+        assert await sink.closed(), "the upstream connection is still open"
+    finally:
+        stop.set()
+        watching.cancel()
+        w.transport.abort()
+        if flooding:
+            await asyncio.gather(flooding, return_exceptions=True)
+        sink.stop()
+        listener.close()
+        await asyncio.wait_for(listener.wait_closed(), 5)
+
+
+async def test_a_relay_to_a_gone_app_with_its_upload_blocked_upstream_ends_both_ways(monkeypatch):
+    sink = _Sink()
+    port = await sink.start()
+    seen = _upstream(monkeypatch)
+    gw = G.Gateway(f"127.0.0.1:{port}", "10.213", [443])
+    gone = {"on": False}
+    gw.relay_liveness = G.Liveness(every=0.05, look=_gone_when(gone))
+    watching = asyncio.create_task(gw.relay_liveness.run())
+    relay = await asyncio.start_server(gw.relay, "127.0.0.1", 0)
+    stop, sent = asyncio.Event(), {}
+    r, w = await _app_connect(relay.sockets[0].getsockname()[1])
+    flooding = asyncio.create_task(_flood(w, stop, sent))
+    try:
+        ok, saw = await _blocked(seen, sink, sent)
+        assert ok, ("the upload never backed up", saw)
+        assert gw.relay_active == 1 and len(sink.conns) == 1
+        gone["on"] = True
+        assert await _wait_for(lambda: gw.relay_active == 0), ("the slot is still held", gw.stats())
+        assert gw.stats()["relay_gone"] == 1
+        assert await sink.closed(), "the broker connection is still open"
+    finally:
+        stop.set()
+        watching.cancel()
+        w.transport.abort()
+        await asyncio.gather(flooding, return_exceptions=True)
+        sink.stop()
+        relay.close()
