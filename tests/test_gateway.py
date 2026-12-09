@@ -1,6 +1,7 @@
 import asyncio
 import json
 import socket
+import struct
 
 import pytest
 
@@ -1175,34 +1176,72 @@ async def test_a_relay_to_a_gone_app_gives_its_slot_back():
         watching.cancel()
 
 
+# An upstream that never reads, made the same on every host. Loopback's MTU is
+# 64 KiB, so by default every buffer here (the gateway's 4 KiB app socket and
+# 8 KiB upstream send buffer, a small receive buffer) is smaller than one
+# segment: the sender then
+# moves a sub-segment at a time, paced by the receiver's delayed ACKs, whose
+# timing differs between hosts and kernels, and the upload can take many
+# seconds to back up, or never stays backed up for long. Both ends the test
+# owns use a real link's MSS instead (TCP_MAXSEG on the sink's listening
+# socket and on the app's socket before connect, so each leg moves full
+# segments that are ACKed at once, as on the app bridge), and every buffer is set
+# explicitly (which also turns autotuning off: the relay's send buffer would
+# otherwise grow to tcp_wmem's max, megabytes on some hosts). What the upstream
+# can take is then a few hundred KiB, moved in milliseconds anywhere.
+LINK_MSS = 1460
+SINK_RCVBUF = 64 * 1024
+BLOCKED_HOLD = 1.0  # seconds the upload must stay parked before the app "goes"
+BLOCKED_DEADLINE = 30.0  # a slow, shared runner gets there in well under a second
+
+
+async def _app_connect(port):
+    """The app's connection to the gateway, with a real link's MSS."""
+    sock = socket.socket()
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, LINK_MSS)
+    sock.setblocking(False)
+    await asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", port))
+    return await asyncio.open_connection(sock=sock)
+
+
 class _Sink:
-    """An upstream end that takes the connection and never reads or writes,
-    so the gateway's upload waits in drain() and its download in read(). It
-    says whether the gateway's side was closed once asked."""
+    """An upstream end that accepts the connection and then never reads or
+    writes (a plain socket: no event-loop reader takes anything off it), so
+    the gateway's upload ends up waiting in drain() and its download in
+    read(). It says whether the gateway's side was closed once asked."""
 
     def __init__(self):
-        self.conns, self.server = [], None
-
-    async def accept(self, reader, writer):
-        self.conns.append((reader, writer))
-        await asyncio.sleep(3600)
+        self.conns, self.listen, self.accepting = [], None, None
 
     async def start(self):
-        # Tiny buffers (a small receive buffer, inherited by accepted sockets,
-        # and a 1 KiB reader limit), so even the proxy's 4 KiB-window tunnel
-        # backs up into the gateway within milliseconds.
-        listen = socket.socket()
-        listen.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-        listen.bind(("127.0.0.1", 0))
-        self.server = await asyncio.start_server(self.accept, sock=listen, limit=1024)
-        return listen.getsockname()[1]
+        self.listen = socket.socket()
+        # Accepted sockets inherit both; the MSS goes out in the SYN-ACK.
+        self.listen.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, LINK_MSS)
+        self.listen.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SINK_RCVBUF)
+        self.listen.bind(("127.0.0.1", 0))
+        self.listen.listen()
+        self.listen.setblocking(False)
+        self.accepting = asyncio.create_task(self._accept())
+        return self.listen.getsockname()[1]
+
+    async def _accept(self):
+        loop = asyncio.get_running_loop()
+        while True:
+            conn, _addr = await loop.sock_accept(self.listen)
+            self.conns.append(conn)
+
+    def rcvbuf(self):
+        return self.conns[0].getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) if self.conns else None
+
+    def mss(self):
+        return self.conns[0].getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG) if self.conns else None
 
     async def closed(self, timeout=5):
         """Read everything left; True once the gateway's side ended (EOF or reset)."""
-        reader, _writer = self.conns[0]
+        loop = asyncio.get_running_loop()
         try:
             async with asyncio.timeout(timeout):
-                while await reader.read(1 << 20):
+                while await loop.sock_recv(self.conns[0], 1 << 20):
                     pass
         except TimeoutError:
             return False
@@ -1213,51 +1252,66 @@ class _Sink:
     def stop(self):
         """Reset every connection (a gateway pump still parked on one, as
         in a negative control, ends) and stop listening."""
-        for _reader, writer in self.conns:
-            writer.transport.abort()
-        self.server.close()
+        self.accepting.cancel()
+        for conn in self.conns:
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            conn.close()
+        self.listen.close()
 
 
-async def _flood(w, stop):
+async def _flood(w, stop, sent):
     """The app's upload, until the gateway stops taking it."""
     chunk = b"u" * 65536
     try:
         while not stop.is_set():
             w.write(chunk)
+            sent["bytes"] = sent.get("bytes", 0) + len(chunk)
             await w.drain()
     except ConnectionError:
         pass
 
 
 def _upstream(monkeypatch):
-    """The gateway's upstream writer of the next splice (relay and proxy alike)."""
+    """The gateway's upstream writer of the next splice (relay and proxy
+    alike). Its send buffer is set to the proxy's own TUNNEL_SOCKBUF before a
+    byte moves, so the relay's is fixed too (no autotuning)."""
     seen = {}
     real = G.splice
 
     async def spy(r1, w1, r2, w2, *args, **kwargs):
+        w2.transport.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, G.TUNNEL_SOCKBUF)
         seen["uw"] = w2
         return await real(r1, w1, r2, w2, *args, **kwargs)
     monkeypatch.setattr(G, "splice", spy)
     return seen
 
 
-async def _blocked(seen, hold=1.0):
-    """True once the gateway's upstream write buffer has stayed above its high
-    mark for ``hold`` seconds: the upstream takes nothing more, so the upload
-    pump is parked in ``uw.drain()``, where an abort of the app socket alone
-    never reaches it."""
+async def _blocked(seen, sink, sent, hold=BLOCKED_HOLD, deadline=BLOCKED_DEADLINE):
+    """(True, ...) once the gateway's upstream write buffer has stayed above
+    its high mark for ``hold`` seconds: the upstream takes nothing more, so
+    the upload pump is parked in ``uw.drain()``, where an abort of the app
+    socket alone never reaches it. Otherwise (False, what was seen), so a
+    host where it never happens says why."""
     loop = asyncio.get_running_loop()
-    since = None
-    for _ in range(int(10 / 0.02)):
+    end = loop.time() + deadline
+    since, peak, resets = None, 0, 0
+    while loop.time() < end:
         uw = seen.get("uw")
-        if uw is not None and uw.transport.get_write_buffer_size() > uw.transport.get_write_buffer_limits()[1]:
+        size = uw.transport.get_write_buffer_size() if uw is not None else 0
+        peak = max(peak, size)
+        if uw is not None and size > uw.transport.get_write_buffer_limits()[1]:
             since = since or loop.time()
             if loop.time() - since >= hold:
-                return True
-        else:
-            since = None
+                return True, None
+        elif since is not None:
+            since, resets = None, resets + 1
         await asyncio.sleep(0.02)
-    return False
+    sock = seen["uw"].transport.get_extra_info("socket") if "uw" in seen else None
+    return False, {
+        "flooded": sent.get("bytes", 0), "peak_buffer": peak, "resets": resets,
+        "upstream_sndbuf": sock and sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF),
+        "sink_rcvbuf": sink.rcvbuf(), "sink_mss": sink.mss(),
+    }
 
 
 async def test_a_tunnel_to_a_gone_app_with_its_upload_blocked_upstream_ends_both_ways(monkeypatch):
@@ -1278,14 +1332,15 @@ async def test_a_tunnel_to_a_gone_app_with_its_upload_blocked_upstream_ends_both
     gw.liveness = G.Liveness(every=0.05, look=_gone_when(gone))
     listener = G.ProxyListener(gw, "127.0.0.1", 0)
     watching = asyncio.create_task(gw.liveness.run())
-    stop = asyncio.Event()
-    r, w = await asyncio.open_connection("127.0.0.1", listener.sock.getsockname()[1])
+    stop, sent = asyncio.Event(), {}
+    r, w = await _app_connect(listener.sock.getsockname()[1])
     flooding = None
     try:
         w.write(f"CONNECT sink.example.com:{port} HTTP/1.1\r\n\r\n".encode())
         assert (await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 5)).startswith(b"HTTP/1.1 200")
-        flooding = asyncio.create_task(_flood(w, stop))
-        assert await _blocked(seen), "the upload never backed up"
+        flooding = asyncio.create_task(_flood(w, stop, sent))
+        ok, saw = await _blocked(seen, sink, sent)
+        assert ok, ("the upload never backed up", saw)
         assert gw.active == 1 and len(sink.conns) == 1
         gone["on"] = True
         assert await _wait_for(lambda: gw.active == 0), ("the slot is still held", gw.stats())
@@ -1311,11 +1366,12 @@ async def test_a_relay_to_a_gone_app_with_its_upload_blocked_upstream_ends_both_
     gw.relay_liveness = G.Liveness(every=0.05, look=_gone_when(gone))
     watching = asyncio.create_task(gw.relay_liveness.run())
     relay = await asyncio.start_server(gw.relay, "127.0.0.1", 0)
-    stop = asyncio.Event()
-    r, w = await asyncio.open_connection("127.0.0.1", relay.sockets[0].getsockname()[1])
-    flooding = asyncio.create_task(_flood(w, stop))
+    stop, sent = asyncio.Event(), {}
+    r, w = await _app_connect(relay.sockets[0].getsockname()[1])
+    flooding = asyncio.create_task(_flood(w, stop, sent))
     try:
-        assert await _blocked(seen), "the upload never backed up"
+        ok, saw = await _blocked(seen, sink, sent)
+        assert ok, ("the upload never backed up", saw)
         assert gw.relay_active == 1 and len(sink.conns) == 1
         gone["on"] = True
         assert await _wait_for(lambda: gw.relay_active == 0), ("the slot is still held", gw.stats())
