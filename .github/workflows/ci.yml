@@ -32,14 +32,10 @@ jobs:
     # the sandbox and enforces the memory budget.
     runs-on: ubuntu-latest
     steps:
-      - name: Drop the runner's built-in Docker Hub login
-        # Hosted runners ship ~/.docker/config.json with a Docker Hub login that
-        # Docker Hub rejects at times (401, then 429 "too many failed login
-        # attempts"), which fails every base-image pull. Pull anonymously.
-        run: |
-          docker logout >/dev/null
-          ! grep -qs 'index.docker.io' "${DOCKER_CONFIG:-$HOME/.docker}/config.json"
       - uses: actions/checkout@v4
+      - name: Pull from Docker Hub anonymously
+        # The runner's built-in Docker Hub login is rejected at times (#582).
+        run: bash scripts/ci_dockerhub_anonymous.sh
       - uses: actions/checkout@v4
         with:
           repository: blackdiamondhub/bdh-sdk
@@ -73,12 +69,10 @@ jobs:
     env:
       DOCKER_VERSION: "27.5.1"
     steps:
-      - name: Drop the runner's built-in Docker Hub login
-        # See the integration job.
-        run: |
-          docker logout >/dev/null
-          ! grep -qs 'index.docker.io' "${DOCKER_CONFIG:-$HOME/.docker}/config.json"
       - uses: actions/checkout@v4
+      - name: Pull from Docker Hub anonymously
+        # The runner's built-in Docker Hub login is rejected at times (#582).
+        run: bash scripts/ci_dockerhub_anonymous.sh
       - uses: actions/checkout@v4
         with:
           repository: blackdiamondhub/bdh-sdk
@@ -111,12 +105,10 @@ jobs:
   candidate-images:
     runs-on: ubuntu-latest
     steps:
-      - name: Drop the runner's built-in Docker Hub login
-        # See the integration job.
-        run: |
-          docker logout >/dev/null
-          ! grep -qs 'index.docker.io' "${DOCKER_CONFIG:-$HOME/.docker}/config.json"
       - uses: actions/checkout@v4
+      - name: Pull from Docker Hub anonymously
+        # The runner's built-in Docker Hub login is rejected at times (#582).
+        run: bash scripts/ci_dockerhub_anonymous.sh
       - name: Build the candidate images
         run: |
           for img in runtime:bdh-app-runtime supervisor:bdh-supervisor; do
