@@ -33,6 +33,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Pull from Docker Hub anonymously
+        # The runner's built-in Docker Hub login is rejected at times (#582).
+        run: bash scripts/ci_dockerhub_anonymous.sh
       - uses: actions/checkout@v4
         with:
           repository: blackdiamondhub/bdh-sdk
@@ -67,6 +70,9 @@ jobs:
       DOCKER_VERSION: "27.5.1"
     steps:
       - uses: actions/checkout@v4
+      - name: Pull from Docker Hub anonymously
+        # The runner's built-in Docker Hub login is rejected at times (#582).
+        run: bash scripts/ci_dockerhub_anonymous.sh
       - uses: actions/checkout@v4
         with:
           repository: blackdiamondhub/bdh-sdk
@@ -100,6 +106,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Pull from Docker Hub anonymously
+        # The runner's built-in Docker Hub login is rejected at times (#582).
+        run: bash scripts/ci_dockerhub_anonymous.sh
       - name: Build the candidate images
         run: |
           for img in runtime:bdh-app-runtime supervisor:bdh-supervisor; do
