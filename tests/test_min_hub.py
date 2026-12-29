@@ -120,12 +120,16 @@ def http_error(code):
 @pytest.mark.parametrize("reply, want", [
     (json.dumps({"hub_level": 1}).encode(), (1, True)),
     (json.dumps({"hub_level": 0}).encode(), (0, True)),
-    # An answer without a usable level: an older or broken hub, 0 for sure.
-    (b"{}", (0, True)), (b"[]", (0, True)), (b"nope", (0, True)),
-    (json.dumps({"hub_level": "1"}).encode(), (0, True)), (json.dumps({"hub_level": True}).encode(), (0, True)),
-    (json.dumps({"hub_level": -1}).encode(), (0, True)),
-    (http_error(404), (0, True)), (http_error(405), (0, True)),
+    # A 200 without a complete, usable level is no answer: 0, and not definite.
+    (b"{}", (0, False)), (b"[]", (0, False)), (b"nope", (0, False)), (b"", (0, False)),
+    (b'{"hub_level": 1, "legacy_ha": tr', (0, False)),  # truncated
+    (b'{"hub_level": 1, "pad": "' + b"x" * 5000 + b'"}', (0, False)),  # more than MAX_BODY
+    (json.dumps({"hub_level": "1"}).encode(), (0, False)), (json.dumps({"hub_level": True}).encode(), (0, False)),
+    (json.dumps({"hub_level": -1}).encode(), (0, False)),
+    # Only a genuine 404 is an older hub (it has no such route): 0 for sure.
+    (http_error(404), (0, True)),
     # No answer: 0, and not definite (nothing new starts; nothing running stops).
+    (http_error(405), (0, False)), (http_error(500), (0, False)),
     (http_error(502), (0, False)), (OSError("refused"), (0, False)), (TimeoutError(), (0, False)),
 ])
 def test_hub_level_probe(reply, want):
@@ -448,15 +452,43 @@ async def test_rollback_to_a_scoped_version_is_not_asked_about(manager, catalog,
     ({"hub_level": 1, "legacy_ha": False}, False),
     ({"hub_level": 1, "legacy_ha": "yes"}, False),
     ({"hub_level": 1}, False),       # a scoped hub that couldn't say: no
-    ({"hub_level": 0}, True),        # an older hub: today's behaviour
-    ({}, True),
+    ({"hub_level": 0}, True),        # a level-0 hub doesn't police it: today's behaviour
+    ({}, None),                      # no usable level: no answer
 ])
 def test_legacy_ha_probe(body, want):
     opener, _ = probe_with(json.dumps(body).encode())
     assert HubLevel(Config(), opener=opener).legacy_ha() is want
 
 
-@pytest.mark.parametrize("reply, want", [(http_error(404), True), (http_error(502), None), (OSError("x"), None)])
+@pytest.mark.parametrize("reply, want", [
+    (http_error(404), True), (http_error(405), None), (http_error(502), None), (OSError("x"), None),
+    (b'{"hub_level": 1, "legacy_ha": tr', None),  # a truncated 200 is no answer, never "an old hub"
+    (b"<html>", None),
+])
 def test_legacy_ha_probe_without_an_answer(reply, want):
     opener, _ = probe_with(reply)
     assert HubLevel(Config(), opener=opener).legacy_ha() is want
+
+
+def test_legacy_ha_is_read_from_its_own_response_when_probes_overlap():
+    """A health pass or catalog poll that probes between the rollback's response and its read never
+    changes what the rollback is told."""
+    bodies = [{"hub_level": 1, "legacy_ha": True}, {"hub_level": 1, "legacy_ha": False}]
+
+    def opener(url, timeout):
+        return Resp(json.dumps(bodies.pop(0)).encode())
+
+    calls = [0]
+    probe = None
+
+    def clock():
+        # HubLevel reads the clock before asking and again after the answer: the second read of the
+        # rollback's probe is where another caller's whole probe gets in.
+        calls[0] += 1
+        if calls[0] == 2:
+            assert probe.get(fresh=True) == (1, True)  # the other caller: legacy_ha false
+        return 0.0
+
+    probe = HubLevel(Config(), opener=opener, clock=clock)
+    assert probe.legacy_ha() is True
+    assert bodies == []  # both asked
