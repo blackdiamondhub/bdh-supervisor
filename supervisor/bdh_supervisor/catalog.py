@@ -123,6 +123,7 @@ def image_ref(entry, app_id, prefix):
         image=_pinned(entry.get("image"), [app_repo(p, app_id) for p in prefixes], "image"),
         base=_pinned(entry.get("base"), [base_repo(p) for p in prefixes], "base"),
         build=build,
+        min_hub=min_hub(entry),
     )
 
 

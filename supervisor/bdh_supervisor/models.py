@@ -66,6 +66,9 @@ class ImageRef:
     image: str
     base: str
     build: str = ""
+    # The catalog entry's own min_hub (0: none). Kept with the digest through staging, install and
+    # rollback, so the requirement checked at admission is never dropped for the image manifest's.
+    min_hub: int = 0
 
     @property
     def digest(self):

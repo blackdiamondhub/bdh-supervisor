@@ -263,6 +263,37 @@ async def test_past_deadline_refuses_before_anything_changes(manager, driver, mo
     assert not running(driver)
 
 
+async def test_a_live_level_probe_that_answers_after_the_deadline_starts_nothing(
+        manager, driver, hub, monkeypatch):
+    """A scoped app: the hub-level probe (slow while the hub restarts) answers after the caller's
+    authority expired. Rechecked after the probe: nothing touched, recorded or started."""
+    driver.manifest_for("hello", min_hub=1)
+    hub.value = 1
+    await installed(manager)
+    now = [1000.0]
+    monkeypatch.setattr(manager_mod, "wall_clock", lambda: now[0])
+    real_get = hub.get
+
+    def slow_get(fresh=False):
+        now[0] = 1010.0  # the probe took 10 s
+        return real_get(fresh)
+
+    hub.get = slow_get
+    rec = manager.apps["hello"]
+    before = (dict(rec), len(driver.started()))
+    asks = hub.asks
+    with pytest.raises(RequestError) as err:
+        await manager.start("hello", wait=False, if_desired=IDLE, not_after=1005.0)
+    assert err.value.kind == "deadline_passed"
+    assert hub.asks == asks + 1  # the probe was asked (the first deadline check passed)
+    assert (dict(rec), len(driver.started())) == before  # desired, last_activity, start_pending unchanged
+    assert not running(driver)
+    # Negative control: the same probe answering in time starts it.
+    now[0] = 1000.0
+    out = await manager.start("hello", wait=False, if_desired=IDLE, not_after=1020.0)
+    assert out["desired"] == RUNNING and running(driver)
+
+
 def test_api_wake_past_its_deadline_is_409_and_starts_nothing(client):
     _install(client)
     r = client.post("/apps/hello/wake", json={"if_desired": "idle", "not_after": time.time() - 1})

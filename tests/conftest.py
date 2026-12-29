@@ -83,7 +83,8 @@ class FakeCatalog:
             raise self.error
         self._needs_hub(app_id, version, hub_level)
         build = self.builds.get(app_id, "")
-        return ImageRef(version, image_for(app_id, version, build), BASE, build)
+        return ImageRef(version, image_for(app_id, version, build), BASE, build,
+                        self.min_hub.get((app_id, version), 0))
 
     def load(self, force=False):
         self.loads += 1
@@ -103,7 +104,8 @@ class FakeCatalog:
                 raise self.error
             self._needs_hub(app_id, version, hub_level)
             build = data["builds"].get(app_id, "")
-            ref = ImageRef(version, image_for(app_id, version, build), BASE, build)
+            ref = ImageRef(version, image_for(app_id, version, build), BASE, build,
+                           self.min_hub.get((app_id, version), 0))
         else:  # a test replaced image(): follow it
             ref = self.image(app_id, version, hub_api, False, hub_level)
         wider = list(self.widen.get(app_id) or [])
