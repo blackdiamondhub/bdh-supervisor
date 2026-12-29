@@ -50,6 +50,10 @@ class InstallRequest(BaseModel):
         "install", description="install: install or move to version; settings: runtime settings only "
                                "(version ignored); rebuild: the live version's current catalog build.")
     auto_update: bool | None = Field(None, description="Nightly rebuilds on/off; None keeps the stored value.")
+    hub_level: int | None = Field(
+        None, ge=0, le=10_000,
+        description="Ignored (accepted so a hub that sends it isn't refused): the hub's level is read "
+                    "live from the hub before every start, install, rebuild and rollback.")
     expect_image: str | None = Field(
         None, max_length=512, pattern=IMAGE_PIN,
         description="The build the hub checked and minted the request's token for (install, rebuild, and "
@@ -293,7 +297,14 @@ def create_app(cfg, driver, catalog=None, verifier=None, run_background=True):
                 # The hub doesn't rely on this flag: a supervisor without the route answers 404, so
                 # a rollback fails closed.
                 # 2: /wake requires not_after (a deadline the start is decided by, 409 deadline_passed).
-                "conditional_start": 2}
+                "conditional_start": 2,
+                # Capability flags: min_hub checked against the hub's level, read
+                # live from the hub, on every install, rebuild, rollback, start and
+                # health pass; token_id in app views.
+                "min_hub": True, "hub_level_live": True, "token_id": True,
+                # GET /apps/<id>: running, container_image and container_token_id
+                # from one inspection (the hub's HA fence needs this to be True).
+                "container_evidence": True}
 
     @app.get("/ops/{op}")
     async def op_status(op: str):

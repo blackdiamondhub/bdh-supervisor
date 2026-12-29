@@ -93,7 +93,7 @@ class RegistryCatalog:
         self.build = 0
         self.extra = {}  # another version -> the hello build listed for it (a stage that can't settle)
 
-    def image(self, app_id, version, hub_api, force=True):
+    def image(self, app_id, version, hub_api, force=True, hub_level=0):
         from bdh_supervisor.models import ImageRef
 
         if version in self.extra:
@@ -105,7 +105,7 @@ class RegistryCatalog:
     def load(self, force=False):
         return {"build": self.build}
 
-    def check(self, data, app_id, version, hub_api, manifest):
+    def check(self, data, app_id, version, hub_api, manifest, hub_level=0):
         return {"ref": self.image(app_id, version, hub_api), "newer": False, "blocked": "", "widened": []}
 
 

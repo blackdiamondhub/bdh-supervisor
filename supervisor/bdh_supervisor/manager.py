@@ -19,8 +19,9 @@ from pathlib import Path
 from . import rebuild_log as H
 from . import templates as T
 from .attest import AttestationError, NoVerification
-from .catalog import CatalogError, same_image
+from .catalog import CatalogError, NeedsNewerHub, asks_unlimited_ha, min_hub, same_image
 from .driver import DriverError, token_fingerprint
+from .hublevel import HubLevel
 from .models import (
     MAX_HOLD_S,
     MAX_HOLDS,
@@ -258,8 +259,10 @@ SHARED_DRIVER_CALLS = frozenset({"prepare", "refresh_companions", "gateway_tick"
 
 
 class Manager:
-    def __init__(self, cfg, driver, catalog, verifier=None, clock=time.time):
+    def __init__(self, cfg, driver, catalog, verifier=None, clock=time.time, hub_probe=None):
         self.cfg = cfg
+        # The hub's level, asked live (hublevel.py): never what a hub sent once.
+        self.hub_probe = hub_probe or HubLevel(cfg)
         self.driver = driver
         self.catalog = catalog
         self.verifier = verifier or NoVerification()
@@ -591,10 +594,26 @@ class Manager:
         # Hub M2: whether the build that will run is the one the current token was paired with (the hub
         # re-pairs a connector that isn't: its container can't start otherwise).
         out["paired"] = self._paired(rec, self._target(rec))
+        # Which token the containers run, without the token: the hub's swap
+        # fence matches it to a generation.
+        out["token_id"] = T.token_id(rec.get("token"))
         if state is not None:
+            # One inspection: whether it runs, the image it was created from
+            # and the token it was handed (a fingerprint). The hub binds HA
+            # writes to these, not to what this record says should run.
             out["running"] = state.running
             out["container_status"] = state.status
+            out.update(self._evidence(state))
         return out
+
+    @staticmethod
+    def _evidence(state):
+        """The container's own evidence for the hub's HA fence, from the same inspection as
+        ``running``: the image reference it was created from and the fingerprint of the token in its
+        env (``container_token_id``, never the token). Always both keys, so the hub can tell an
+        inspected view from an older supervisor's."""
+        return {"container_image": state.image_ref if state.exists else "",
+                "container_token_id": state.token_id if state.exists else None}
 
     # -- install / upgrade -----------------------------------------------
 
@@ -690,7 +709,11 @@ class Manager:
                                    f"{app_id} {req['version']} runs {running}, not {want}; nothing changed")
             return None
         try:
-            ref = await asyncio.to_thread(self.catalog.image, app_id, req["version"], self.cfg.hub_api, True)
+            # The hub's level is read live (an entry whose min_hub is above it is refused).
+            ref = await asyncio.to_thread(self.catalog.image, app_id, req["version"], self.cfg.hub_api, True,
+                                          self._live_level)
+        except NeedsNewerHub as exc:
+            raise RequestError(409, "needs_newer_hub", f"{exc}; nothing changed") from exc
         except (CatalogError, OSError) as exc:
             raise RequestError(503, "catalog_unavailable", f"catalog: {exc}") from exc
         if not same_image(ref.image, want, prefixes):
@@ -798,6 +821,7 @@ class Manager:
             rec["hub_builds"] = bool(req["hub_builds"]) or reports_appliances(rec.get("manifest"))
         if req.get("generation") is not None:
             rec["generation"] = req["generation"]
+        rec.pop("hub_level", None)  # never trusted: the level is read live (hublevel.py)
         return changed
 
     def _installed(self, app_id):
@@ -866,8 +890,9 @@ class Manager:
             except (CatalogError, OSError) as exc:
                 raise RequestError(503, "catalog_unavailable", f"catalog: {exc}") from exc
             try:
-                chk = self.catalog.check(data, app_id, rec["installed_version"], self.cfg.hub_api,
-                                         rec.get("manifest") or {})
+                chk = await asyncio.to_thread(self.catalog.check, data, app_id, rec["installed_version"],
+                                              self.cfg.hub_api, rec.get("manifest") or {},
+                                              hub_level=self._live_level)
             except CatalogError as exc:
                 raise RequestError(409, "not_in_catalog", str(exc)) from exc
             ref = chk["ref"]
@@ -1084,7 +1109,8 @@ class Manager:
                 if staged:
                     ref = ImageRef(up["version"], up["image"], up["base"], up.get("build", ""))
                 else:
-                    ref = await asyncio.to_thread(self.catalog.image, app_id, version, self.cfg.hub_api, force)
+                    ref = await asyncio.to_thread(self.catalog.image, app_id, version, self.cfg.hub_api, force,
+                                                  self._live_level)
             except (CatalogError, OSError) as exc:
                 if rec.get("installed_version") == version and rec.get("image"):
                     # Offline (or the catalog dropped it): keep running what we have.
@@ -1155,12 +1181,19 @@ class Manager:
             # connector moves only to the build the hub paired its current token with, checked on the
             # record and again on the pulled manifest. THE gate is in _start, where a container is made.
             self._refuse_unpaired(rec, ref, up)
+            if up["stage"] in ("pulled", "snapshot"):
+                # Resumed after a restart: the pulled image's own min_hub is
+                # checked again against the hub that runs now (it may have
+                # been downgraded meanwhile).
+                await self._refuse_newer(up.get("manifest"), app_id, ref.version)
             if up["stage"] == "pending":
                 await asyncio.to_thread(self.verifier.verify, ref)
                 up["stage"] = "verified"
                 self.save()
             if up["stage"] == "verified":
                 result = await self._docker("pull", app_id, ref)
+                # The image itself says so (a staged build, or an entry that left it out).
+                await self._refuse_newer(result["manifest"], app_id, ref.version)
                 up.update(manifest=result["manifest"], image_id=result["image_id"], stage="pulled")
                 self.save()
             self._refuse_unpaired(rec, ref, up)
@@ -1271,6 +1304,20 @@ class Manager:
                                    f"{app_id}'s previous build is {prev['image']}, not {expect_image}; "
                                    f"nothing changed")
             paired = {"token": token, "generation": generation} if token else None
+            try:
+                await self._refuse_newer(prev.get("manifest"), app_id, prev.get("version"))
+            except CatalogError as exc:
+                raise ConflictError(str(exc)) from exc
+            if asks_unlimited_ha(prev.get("manifest")):
+                # Asked live, before anything is stopped or restored: a hub
+                # whose HA limits are on (or that can't answer) never gets an
+                # unlimited version back this way.
+                legacy = await asyncio.to_thread(self.hub_probe.legacy_ha)
+                if legacy is not True:
+                    why = ("the hub isn't answering" if legacy is None
+                           else "the hub no longer lets it control Home Assistant without limits")
+                    raise ConflictError(f"{app_id} {prev.get('version')} can't be restored: it asks for "
+                                        f"unlimited Home Assistant access and {why}")
             # The restore and the record that says so finish together.
             restart = await _uncancellable(self._roll_back(rec, prev, paired), self)
         if restart:
@@ -1331,6 +1378,15 @@ class Manager:
         """
         self._check_start(rec, plan)
         now = self.clock()
+        need = min_hub(rec.get("manifest"))
+        if need > 0 and need > (await asyncio.to_thread(self.hub_probe.get, True))[0]:
+            # A cached image the hub that runs now can't police (asked live,
+            # before every start; no answer counts as 0): never start it.
+            msg = f"{rec['app_id']} {rec.get('installed_version')} needs a newer hub"
+            rec["start_pending"] = False
+            self._record_failure(rec, msg)  # with backoff: the reconcile loop retries it
+            self.save()
+            return msg
         rec.update({"desired": RUNNING, "start_pending": True, "last_start": now, "next_start": 0})
         self.save()
         try:
@@ -1706,7 +1762,8 @@ class Manager:
         finally:
             lock.release()
         state = await self._state_now(app_id)
-        view.update(running=state.running, container_status=state.status, settled=True)
+        view.update(running=state.running, container_status=state.status, settled=True,
+                    **self._evidence(state))
         return view
 
     async def health(self, app_id):
@@ -1815,6 +1872,8 @@ class Manager:
         async with lock:
             now = self.clock()
             plan = self.plan(rec)
+            if await self._stop_if_hub_too_old(rec, plan):
+                return
             if rec["desired"] != RUNNING:
                 return
             if rec.get("start_pending"):
@@ -1871,6 +1930,95 @@ class Manager:
                 return
             await self._start_gated(rec, plan)
 
+    def _running_min_hub(self, rec, state):
+        """The min_hub of the image the app container actually runs: the
+        installed one, an upgrade's or the previous one, matched by the
+        container's own image reference; the highest of them when it can't
+        be matched (a container from none of them)."""
+        known = {}
+        for src in (rec, rec.get("upgrade") or {}, rec.get("previous") or {}):
+            if src.get("image"):
+                known.setdefault(src["image"], min_hub(src.get("manifest")))
+        ref = state.image_ref
+        if ref and ref in known:
+            return known[ref]
+        if not state.running and rec.get("image") in known:
+            return known[rec["image"]]  # only companions run: they belong to the installed version
+        return max(known.values(), default=min_hub(rec.get("manifest")))
+
+    async def fence_hub_level(self):
+        """Every health pass, for every app, whatever its lock or upgrade:
+        stop the containers of an app whose running image needs a newer hub
+        than the one that answers now. The hub is asked once per pass, and
+        only when something that needs a level runs. Nothing is stopped
+        without a definite answer. Starting again is left to the usual
+        paths, which ask the level before every start."""
+        level = None
+        for app_id, rec in list(self.apps.items()):
+            if not rec.get("installed_version"):
+                continue
+            if not any(min_hub(src.get("manifest")) > 0
+                       for src in (rec, rec.get("upgrade") or {}, rec.get("previous") or {})):
+                continue  # no build of it needs a hub level: never inspected or stopped here
+            try:
+                # The bounded inspection pool, failing fast: a stalled Docker never piles up threads
+                # here (the next pass asks again).
+                state = await self._inspect(app_id, self.driver.state, app_id, fail_fast=True,
+                                            timeout=INSPECT_TIMEOUT, slot_wait=0)
+            except (StateUnknown, TimeoutError) as exc:
+                log.info("hub level fence: %s state unknown: %s", app_id, exc or "timeout")
+                continue
+            except Exception as exc:  # noqa: BLE001 - one app must not stop the pass
+                log.warning("hub level fence: %s state unknown: %s", app_id, exc)
+                continue
+            if not (state.running or any((state.companions or {}).values())):
+                continue
+            need = self._running_min_hub(rec, state)
+            if need <= 0:
+                continue
+            if level is None:
+                level = await asyncio.to_thread(self.hub_probe.get, True)
+            lvl, definite = level
+            if not definite or need <= lvl:
+                continue
+            log.warning("%s needs hub level %s, the hub is at %s; stopping (lock-free)", app_id, need, lvl)
+            await self._docker("stop", app_id)
+            if self.apps.get(app_id) is rec:
+                rec["start_pending"] = False
+                self._record_failure(rec, f"{app_id} {rec.get('installed_version')} needs a newer hub")
+                self.save()
+
+    async def _stop_if_hub_too_old(self, rec, plan):
+        """Before any lifecycle recovery (a pending start, a dead companion,
+        a backoff restart, whatever is desired): a version that needs a newer
+        hub than the one that runs now (a hub downgraded under it: its older
+        broker would give it broader access) is stopped if any of its
+        containers (the app or a companion) runs. Only on a definite answer:
+        a hub restarting (no answer) doesn't stop anything. ``_start`` asks
+        again before it starts anything, so it comes back (with backoff) once
+        the hub is new enough. Returns True when it stopped it."""
+        need = min_hub(rec.get("manifest"))
+        if need <= 0:
+            return False
+        try:
+            # Under the app's lock: bounded and fail-fast, like the reconcile pass's own inspection.
+            state = await self._inspect(rec["app_id"], self.driver.state, rec["app_id"], fail_fast=True,
+                                        timeout=INSPECT_TIMEOUT, slot_wait=0)
+        except (StateUnknown, TimeoutError):
+            return False  # can't tell: nothing stopped on a guess (the next pass asks again)
+        if not (state.running or any((state.companions or {}).values())):
+            return False
+        lvl, definite = await asyncio.to_thread(self.hub_probe.get)
+        if not definite or need <= lvl:
+            return False
+        app_id = rec["app_id"]
+        log.warning("%s needs hub level %s, the hub is at %s; stopping", app_id, need, lvl)
+        await self._docker("stop", app_id)
+        rec["start_pending"] = False
+        self._record_failure(rec, f"{app_id} {rec.get('installed_version')} needs a newer hub")
+        self.save()
+        return True
+
     async def resume(self):
         """Finish upgrades a restart interrupted (Watchtower may restart us mid-way)."""
         for app_id, rec in list(self.apps.items()):
@@ -1908,7 +2056,8 @@ class Manager:
             return {"rebuild_available": self._available(), "error": str(exc)}
         fetched_at = self.clock()
         widened = {}
-        available = self._detect(data, widened)
+        level = await asyncio.to_thread(self._live_level)
+        available = self._detect(data, widened, level)
         self.last_poll = self.clock()
         self._emit_detected(opened, widened)
         # Per window: what this poll found there, then what the pass actually did there.
@@ -1948,14 +2097,24 @@ class Manager:
     def _available(self):
         return sorted(a for a, rec in self.apps.items() if rec.get("rebuild_available"))
 
-    def _detect(self, data, widened=None):
+    def _live_level(self):
+        """The hub's level now (a fresh probe; no answer counts as 0)."""
+        return self.hub_probe.get(True)[0]
+
+    async def _refuse_newer(self, manifest, app_id, version):
+        """Raise CatalogError when ``manifest`` needs a newer hub than runs now."""
+        need = min_hub(manifest)
+        if need > 0 and need > await asyncio.to_thread(self._live_level):
+            raise NeedsNewerHub(f"{app_id} {version} needs a newer hub")
+
+    def _detect(self, data, widened=None, level=0):
         now = self.clock()
         for app_id, rec in sorted(self.apps.items()):
             if not rec.get("installed_version") or not rec.get("image"):
                 continue
             try:
                 chk = self.catalog.check(data, app_id, rec["installed_version"], self.cfg.hub_api,
-                                         rec.get("manifest") or {})
+                                         rec.get("manifest") or {}, hub_level=level)
             except CatalogError as exc:
                 log.info("catalog poll: %s %s: %s", app_id, rec["installed_version"], exc)
                 rec.update({"rebuild_available": None, "rebuild_blocked": "unknown", "catalog_image": ""})
@@ -2010,16 +2169,16 @@ class Manager:
             return "the hub wants another version"
         return ""
 
-    def _admit(self, rec, data, now):
+    def _admit(self, rec, data, now, level=0):
         """``(reason, ref, chk)``: why the nightly pass skips ``rec``, or the build
         to stage; ``chk`` is the catalog check the decision used (None if the
-        gate refused before reading the catalog)."""
+        gate refused before reading the catalog). ``level``: the hub's level, read live."""
         reason = self._gate(rec, now)
         if reason:
             return reason, None, None
         try:
             chk = self.catalog.check(data, rec["app_id"], rec["installed_version"], self.cfg.hub_api,
-                                     rec.get("manifest") or {})
+                                     rec.get("manifest") or {}, hub_level=level)
         except CatalogError as exc:
             return f"catalog: {exc}", None, None
         ref = chk["ref"]
@@ -2094,9 +2253,11 @@ class Manager:
                 data, fetched_at = fresh
                 rec = self.apps.get(app_id)
                 # Everything again, now: the fetch or the lock wait may have
-                # taken us past the window, and a PUT or rollback may have landed.
+                # taken us past the window, and a PUT, rollback or hub
+                # downgrade may have landed (so the level is asked again too).
+                level = await asyncio.to_thread(self._live_level)
                 now = self.clock()
-                reason, ref, chk = self._admit(rec, data, now)
+                reason, ref, chk = self._admit(rec, data, now, level)
                 if reason:
                     log.info("rebuild %s skipped: %s", app_id, reason)
                     self._emit_skip(app_id, where(app_id), reason, chk)
@@ -2171,6 +2332,10 @@ class Manager:
             self._poll_task = self._spawn(self._poll(apply=not first, trigger="startup" if first else "scheduled"))
         if self.prepared:
             await self.run_wakes()
+        # First, and without the app lock or waiting for an upgrade: a hub
+        # downgraded under a running scoped app (a stalled pull holds the
+        # lock for as long as it takes).
+        await self.fence_hub_level()
         for app_id in list(self.apps):
             await self.reconcile_app(app_id)
 
