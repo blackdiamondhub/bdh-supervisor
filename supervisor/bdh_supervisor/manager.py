@@ -715,9 +715,13 @@ class Manager:
             if not same_image(running, want, prefixes):
                 raise RequestError(409, "image_mismatch",
                                    f"{app_id} {req['version']} runs {running}, not {want}; nothing changed")
-            # The build that runs keeps the requirement it was admitted with: a same-version request
-            # (a token or settings change for it) is refused on a hub below it, before anything changes.
-            need = need_of(rec)
+            # The build the request names keeps the requirement it was admitted with: a same-version
+            # request (a token or settings change for it) is refused on a hub below it, before anything
+            # changes. That is the staged rebuild's requirement when the request names it, else the
+            # installed build's.
+            up = rec.get("upgrade")
+            named_stage = bool(up and up.get("version") == req["version"] and up.get("image"))
+            need = need_of(up if named_stage else rec)
             if need > 0 and need > await asyncio.to_thread(self._live_level):
                 raise RequestError(409, "needs_newer_hub",
                                    f"{app_id} {req['version']} needs a newer hub; nothing changed")
@@ -805,6 +809,10 @@ class Manager:
             up = {"version": ref.version, "image": ref.image, "base": ref.base, "build": ref.build,
                   "min_hub": ref.min_hub, "stage": "pending"}
             rec["upgrade"] = up
+        else:
+            # The same digest again (a retry, an alias): it keeps the highest requirement either side
+            # states, so a stage made without one never drops the catalog's.
+            up["min_hub"] = max(min_hub(up), ref.min_hub)
         self._keep_revert(rec, up, before)
 
     @staticmethod
@@ -1325,17 +1333,17 @@ class Manager:
                                    f"{app_id}'s previous build is {prev['image']}, not {expect_image}; "
                                    f"nothing changed")
             paired = {"token": token, "generation": generation} if token else None
-            try:
-                await self._refuse_newer(need_of(prev), app_id, prev.get("version"))
-            except CatalogError as exc:
-                raise ConflictError(str(exc)) from exc
-            if asks_unlimited_ha(prev.get("manifest")):
-                # Asked live, before anything is stopped or restored: a hub
-                # whose HA limits are on (or that can't answer) never gets an
-                # unlimited version back this way.
-                legacy = await asyncio.to_thread(self.hub_probe.legacy_ha)
-                if legacy is not True:
-                    why = ("the hub isn't answering" if legacy is None
+            need, unlimited = need_of(prev), asks_unlimited_ha(prev.get("manifest"))
+            if need > 0 or unlimited:
+                # ONE fresh answer, before anything is stopped or restored, decides both: two probes could
+                # straddle a hub restart (a new hub's level with an old hub's legacy fallback).
+                ans = await asyncio.to_thread(self.hub_probe.answer, True)
+                if need > 0 and need > ans.level:
+                    raise ConflictError(f"{app_id} {prev.get('version')} needs a newer hub")
+                if unlimited and ans.legacy_ha is not True:
+                    # A hub whose HA limits are on (or that can't answer) never gets an unlimited version
+                    # back this way.
+                    why = ("the hub isn't answering" if ans.legacy_ha is None
                            else "the hub no longer lets it control Home Assistant without limits")
                     raise ConflictError(f"{app_id} {prev.get('version')} can't be restored: it asks for "
                                         f"unlimited Home Assistant access and {why}")
@@ -1400,7 +1408,13 @@ class Manager:
         """
         self._check_start(rec, plan)
         need = need_of(rec)
-        if need > 0 and need > (await asyncio.to_thread(self.hub_probe.get, True))[0]:
+        level = (await asyncio.to_thread(self.hub_probe.get, True))[0] if need > 0 else None
+        if not_after is not None and wall_clock() > not_after:
+            # Checked right after the live probe (a hub restarting answers slowly), before either outcome
+            # below touches the record: the caller's authority ran out while it was asked, so nothing is
+            # recorded (no failure, no backoff), touched or started.
+            raise RequestError(409, "deadline_passed", f"{rec['app_id']}: the start came too late; not started")
+        if need > 0 and need > level:
             # A cached image the hub that runs now can't police (asked live,
             # before every start; no answer counts as 0): never start it.
             msg = f"{rec['app_id']} {rec.get('installed_version')} needs a newer hub"
@@ -1408,10 +1422,6 @@ class Manager:
             self._record_failure(rec, msg)  # with backoff: the reconcile loop retries it
             self.save()
             return msg
-        if not_after is not None and wall_clock() > not_after:
-            # Checked again after the live probe (a hub restarting answers slowly): the caller's
-            # authority ran out while it was asked, so nothing is touched, recorded or started.
-            raise RequestError(409, "deadline_passed", f"{rec['app_id']}: the start came too late; not started")
         now = self.clock()
         if touch:
             rec["last_activity"] = now

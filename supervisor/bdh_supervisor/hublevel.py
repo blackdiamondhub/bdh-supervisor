@@ -8,13 +8,15 @@ hub that runs now.
 * An answer with a level: that level (definite).
 * A hub that has no such route (a genuine 404): 0 (definite): an older hub.
 * No answer (the hub restarting, a timeout), any other status, or a reply
-  that isn't a complete ``{"hub_level": n}`` (truncated, malformed): 0, but
+  that isn't a complete ``{"hub_level": n}`` (a body shorter than its
+  Content-Length, a truncated chunked body, malformed JSON or fields): 0, but
   not definite. Nothing new starts on it, and nothing already running is
   stopped for it alone.
 
 Every answer is one ``Answer`` (level, definite, legacy_ha) taken from one
 response, so callers that ask at the same time never see each other's parts.
 """
+import http.client
 import json
 import logging
 import threading
@@ -74,25 +76,38 @@ class HubLevel:
     def legacy_ha(self):
         """Whether the hub that runs now lets a version that asks for
         unlimited Home Assistant access run (asked live, read from that one
-        response): True for an older hub that doesn't police it (no route,
-        or level 0 without the field), the hub's own answer otherwise, None
-        when the hub doesn't give a complete answer."""
+        response): True only for its own ``legacy_ha: true`` or a genuine 404
+        (an older hub with no level route, which doesn't police it); False
+        for ``false`` or a level answer that leaves the field out (the hub's
+        documented "can't tell: no"); None when the hub doesn't give a
+        complete, well-formed answer."""
         return self.answer(True).legacy_ha
 
     def _ask(self):
         try:
             with self.opener(self.url, timeout=TIMEOUT_S) as resp:
-                raw = resp.read(MAX_BODY + 1)
+                status = getattr(resp, "status", None)
+                if status is not None and status != 200:
+                    log.info("hub level: %s answered %s", self.url, status)
+                    return UNKNOWN
+                raw = _read_whole(resp)
+                length = _content_length(resp)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
-                return OLD_HUB  # an older hub: no such route
+                return OLD_HUB  # an older hub: no such route (the only old-hub answer)
             log.info("hub level: %s answered %s", self.url, exc.code)
             return UNKNOWN
-        except (OSError, ValueError) as exc:
-            log.info("hub level: no answer from %s: %s", self.url, exc)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            # No answer, or a body cut short (IncompleteRead, a truncated chunked body).
+            log.info("hub level: no complete answer from %s: %r", self.url, exc)
             return UNKNOWN
-        if len(raw) > MAX_BODY:
+        if raw is None:
             log.info("hub level: %s answered more than %d bytes", self.url, MAX_BODY)
+            return UNKNOWN
+        if length is not None and length != len(raw):
+            # A short (or garbled) body under a Content-Length: never read as an answer, even when
+            # what arrived happens to parse.
+            log.info("hub level: %s sent %d of %s bytes", self.url, len(raw), length)
             return UNKNOWN
         try:
             body = json.loads(raw)
@@ -103,14 +118,40 @@ class HubLevel:
         if not isinstance(level, int) or isinstance(level, bool) or level < 0:
             log.info("hub level: %s answered without a usable hub_level", self.url)
             return UNKNOWN
-        if "legacy_ha" in body:
-            # One that sends anything but true is read as no.
-            legacy = body["legacy_ha"] is True
-        else:
-            # A hub that has the field but can't tell (its DB down) leaves it out: a hub that polices HA
-            # scope (level > 0) and couldn't say means no; a level-0 hub doesn't police it.
-            legacy = level == 0
+        if "legacy_ha" not in body:
+            # The hub leaves it out when it can't tell (its DB down): documented as "treat as no",
+            # whatever the level. Only a genuine 404 (no level route at all) is an older hub.
+            return Answer(level, True, False)
+        legacy = body["legacy_ha"]
+        if not isinstance(legacy, bool):
+            log.info("hub level: %s answered a malformed legacy_ha", self.url)
+            return UNKNOWN
         return Answer(level, True, legacy)
+
+
+def _read_whole(resp):
+    """The whole body, read to its end (None: more than MAX_BODY). A body the server cut short raises
+    (http.client.IncompleteRead for chunked framing; a Content-Length mismatch is the caller's check)."""
+    buf = b""
+    while len(buf) <= MAX_BODY:
+        chunk = resp.read(MAX_BODY + 1 - len(buf))
+        if not chunk:
+            return buf
+        buf += chunk
+    return None
+
+
+def _content_length(resp):
+    """The response's declared Content-Length, or None when it declares none. A malformed one raises
+    ValueError (no answer)."""
+    headers = getattr(resp, "headers", None)
+    value = headers.get("Content-Length") if headers is not None else None
+    if value is None:
+        return None
+    value = value.strip()
+    if not value.isdigit():
+        raise ValueError(f"bad Content-Length {value!r}")
+    return int(value)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

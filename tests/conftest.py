@@ -7,6 +7,7 @@ from bdh_supervisor import templates as T
 from bdh_supervisor.catalog import NeedsNewerHub
 from bdh_supervisor.config import Config
 from bdh_supervisor.driver import ContainerState, DriverError, RuntimeDriver, token_fingerprint
+from bdh_supervisor.hublevel import Answer
 from bdh_supervisor.manager import zone
 from bdh_supervisor.models import ImageRef
 
@@ -24,19 +25,28 @@ def local_ts(text, tz="America/Vancouver"):
 
 class FakeHub:
     """The hub's live level (hublevel.HubLevel): ``level`` and ``definite``
-    (False: the hub didn't answer). ``asks`` counts the probes."""
+    (False: the hub didn't answer). ``asks`` counts the probes. ``script``: Answers handed out one per
+    probe, whichever method asks (a hub changing between probes), before ``value``/``legacy`` apply."""
 
     def __init__(self, level=0, definite=True):
         self.value, self.definite, self.asks = level, definite, 0
         self.legacy = True  # what the hub's level answer says about legacy_ha
+        self.script = []
+
+    def answer(self, fresh=False):
+        self.asks += 1
+        if self.script:
+            return self.script.pop(0)
+        if not self.definite:
+            return Answer(0, False, None)
+        return Answer(self.value, True, self.legacy)
 
     def legacy_ha(self):
-        self.asks += 1
-        return self.legacy if self.definite else None
+        return self.answer(True).legacy_ha
 
     def get(self, fresh=False):
-        self.asks += 1
-        return (self.value if self.definite else 0), self.definite
+        got = self.answer(fresh)
+        return got.level, got.definite
 
     def level(self):
         return self.get()[0]

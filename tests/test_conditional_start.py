@@ -4,6 +4,7 @@ The hub wakes an idle app for events with ``if_desired="idle"``. An admin's stop
 timing: a check made outside the lock followed by a plain start would undo a stop that landed in between.
 """
 import asyncio
+import copy
 import threading
 import time
 
@@ -292,6 +293,36 @@ async def test_a_live_level_probe_that_answers_after_the_deadline_starts_nothing
     now[0] = 1000.0
     out = await manager.start("hello", wait=False, if_desired=IDLE, not_after=1020.0)
     assert out["desired"] == RUNNING and running(driver)
+
+
+@pytest.mark.parametrize("level, definite", [(1, True), (0, True), (0, False)],
+                         ids=["sufficient", "insufficient", "no answer"])
+async def test_a_late_probe_reply_of_any_kind_changes_nothing(manager, driver, hub, monkeypatch, level, definite):
+    """Whatever the late probe says (enough, too low, or nothing), the expired wake records nothing:
+    no failure, no retry backoff, no error, no save."""
+    driver.manifest_for("hello", min_hub=1)
+    hub.value = 1
+    await installed(manager)
+    rec = manager.apps["hello"]
+    now = [1000.0]
+    monkeypatch.setattr(manager_mod, "wall_clock", lambda: now[0])
+    real_get = hub.get
+
+    def slow_get(fresh=False):
+        now[0] = 1010.0
+        hub.value, hub.definite = level, definite
+        return real_get(fresh)
+
+    hub.get = slow_get
+    before = (copy.deepcopy(rec), len(driver.started()))
+    saves = []
+    real_save = manager.save
+    monkeypatch.setattr(manager, "save", lambda *a, **k: (saves.append(1), real_save(*a, **k))[1])
+    with pytest.raises(RequestError) as err:
+        await manager.start("hello", wait=False, if_desired=IDLE, not_after=1005.0)
+    assert err.value.kind == "deadline_passed"
+    assert (rec, len(driver.started())) == before  # no failure, backoff, error or last_activity
+    assert not saves and not running(driver)
 
 
 def test_api_wake_past_its_deadline_is_409_and_starts_nothing(client):

@@ -450,9 +450,12 @@ async def test_rollback_to_a_scoped_version_is_not_asked_about(manager, catalog,
 @pytest.mark.parametrize("body, want", [
     ({"hub_level": 1, "legacy_ha": True}, True),
     ({"hub_level": 1, "legacy_ha": False}, False),
-    ({"hub_level": 1, "legacy_ha": "yes"}, False),
-    ({"hub_level": 1}, False),       # a scoped hub that couldn't say: no
-    ({"hub_level": 0}, True),        # a level-0 hub doesn't police it: today's behaviour
+    ({"hub_level": 0, "legacy_ha": True}, True),
+    ({"hub_level": 1, "legacy_ha": "yes"}, None),   # a malformed field: no answer
+    ({"hub_level": 1, "legacy_ha": 1}, None),
+    ({"hub_level": 1, "legacy_ha": None}, None),
+    ({"hub_level": 1}, False),       # the hub couldn't say: documented as no
+    ({"hub_level": 0}, False),       # level only is no 404: never the old-hub fallback
     ({}, None),                      # no usable level: no answer
 ])
 def test_legacy_ha_probe(body, want):
