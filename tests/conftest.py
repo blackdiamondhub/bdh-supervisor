@@ -4,8 +4,10 @@ from datetime import datetime
 import pytest
 
 from bdh_supervisor import templates as T
+from bdh_supervisor.catalog import NeedsNewerHub
 from bdh_supervisor.config import Config
 from bdh_supervisor.driver import ContainerState, DriverError, RuntimeDriver, token_fingerprint
+from bdh_supervisor.hublevel import Answer
 from bdh_supervisor.manager import zone
 from bdh_supervisor.models import ImageRef
 
@@ -19,6 +21,43 @@ def local_ts(text, tz="America/Vancouver"):
     """Unix time of `text` (`YYYY-MM-DD HH:MM[:SS]`) in `tz`."""
     fmt = "%Y-%m-%d %H:%M:%S" if text.count(":") == 2 else "%Y-%m-%d %H:%M"
     return datetime.strptime(text, fmt).replace(tzinfo=zone(tz)).timestamp()
+
+
+class FakeHub:
+    """The hub's live level (hublevel.HubLevel): ``level`` and ``definite``
+    (False: the hub didn't answer). ``asks`` counts the probes. ``script``: Answers handed out one per
+    probe, whichever method asks (a hub changing between probes), before ``value``/``legacy`` apply."""
+
+    def __init__(self, level=0, definite=True):
+        self.value, self.definite, self.asks = level, definite, 0
+        self.legacy = True  # what the hub's level answer says about legacy_ha
+        self.script = []
+
+    def answer(self, fresh=False):
+        self.asks += 1
+        if self.script:
+            return self.script.pop(0)
+        if not self.definite:
+            return Answer(0, False, None)
+        return Answer(self.value, True, self.legacy)
+
+    def legacy_ha(self):
+        return self.answer(True).legacy_ha
+
+    def get(self, fresh=False):
+        got = self.answer(fresh)
+        return got.level, got.definite
+
+    def level(self):
+        return self.get()[0]
+
+
+@pytest.fixture(autouse=True)
+def hub(monkeypatch):
+    """Every Manager built in a test gets this hub (never a real HTTP probe)."""
+    fake = FakeHub()
+    monkeypatch.setattr("bdh_supervisor.manager.HubLevel", lambda cfg: fake)
+    return fake
 
 
 def image_for(app_id, version, build=""):
@@ -41,13 +80,21 @@ class FakeCatalog:
         self.newer = set()  # apps with a newer version that wins over a rebuild
         self.widen = {}  # app -> what its new build asks for beyond the installed manifest
         self.checked = []  # (app, read number) per check
+        self.min_hub = {}  # (app, version) -> the entry's min_hub
 
-    def image(self, app_id, version, hub_api, force=True):
+    def _needs_hub(self, app_id, version, hub_level):
+        need = self.min_hub.get((app_id, version), 0)
+        if need and need > (hub_level() if callable(hub_level) else hub_level):
+            raise NeedsNewerHub(f"{app_id} {version} needs a newer hub")
+
+    def image(self, app_id, version, hub_api, force=True, hub_level=0):
         self.calls.append((app_id, version, hub_api))
         if self.error:
             raise self.error
+        self._needs_hub(app_id, version, hub_level)
         build = self.builds.get(app_id, "")
-        return ImageRef(version, image_for(app_id, version, build), BASE, build)
+        return ImageRef(version, image_for(app_id, version, build), BASE, build,
+                        self.min_hub.get((app_id, version), 0))
 
     def load(self, force=False):
         self.loads += 1
@@ -58,17 +105,19 @@ class FakeCatalog:
         # A snapshot: a check against this read sees the catalog as it was then.
         return {"read": self.loads, "builds": dict(self.builds), "newer": set(self.newer)}
 
-    def check(self, data, app_id, version, hub_api, manifest):
+    def check(self, data, app_id, version, hub_api, manifest, hub_level=0):
         assert data and "read" in data
         self.checked.append((app_id, data["read"]))
         if getattr(self.image, "__func__", None) is FakeCatalog.image:
             self.calls.append((app_id, version, hub_api))
             if self.error:
                 raise self.error
+            self._needs_hub(app_id, version, hub_level)
             build = data["builds"].get(app_id, "")
-            ref = ImageRef(version, image_for(app_id, version, build), BASE, build)
+            ref = ImageRef(version, image_for(app_id, version, build), BASE, build,
+                           self.min_hub.get((app_id, version), 0))
         else:  # a test replaced image(): follow it
-            ref = self.image(app_id, version, hub_api, False)
+            ref = self.image(app_id, version, hub_api, False, hub_level)
         wider = list(self.widen.get(app_id) or [])
         return {"ref": ref, "newer": app_id in data["newer"], "blocked": "needs_approval" if wider else "",
                 "widened": wider}
@@ -238,7 +287,8 @@ class FakeDriver(RuntimeDriver):
         self._ensure_volume(plan.app_id, "data")
         self.orphans.pop(plan.app_id, None)  # like Docker's start: every container of the app is replaced
         self.containers[plan.app_id] = {"running": True, "plan": plan, "exit": None, "oom": False,
-                                        "image": self.image_id(plan.image), "token": plan.token,
+                                        "image": self.image_id(plan.image), "ref": plan.image,
+                                        "token": plan.token,
                                         "companions": {n: True for n in plan.companions}, "stale": [],
                                         "outdated": []}
 
@@ -247,6 +297,7 @@ class FakeDriver(RuntimeDriver):
         if app_id in self.containers:
             self.containers[app_id]["running"] = False
             self.containers[app_id]["exit"] = 0
+            self.containers[app_id]["companions"] = {n: False for n in self.containers[app_id]["companions"]}
 
     def remove(self, app_id, purge_data=False):
         self.calls.append(("remove", app_id, purge_data))
@@ -272,6 +323,7 @@ class FakeDriver(RuntimeDriver):
         return ContainerState(exists=True, running=c["running"], exit_code=c["exit"], oom_killed=c["oom"],
                               image_id=c["image"], status="running" if c["running"] else "exited",
                               token_fp=token_fingerprint(c.get("token") or ""),
+                              image_ref=c.get("ref", ""), token_id=T.token_id(c.get("token")),
                               companions=dict(c["companions"]), stale_companions=list(c["stale"]),
                               outdated=list(c["outdated"]) if plan else [])
 

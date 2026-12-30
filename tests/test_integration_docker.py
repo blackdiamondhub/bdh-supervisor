@@ -12,6 +12,7 @@ throwaway host or CI runner.
 """
 import asyncio
 import collections
+import hashlib
 import json
 import os
 import re
@@ -93,7 +94,7 @@ class RegistryCatalog:
         self.build = 0
         self.extra = {}  # another version -> the hello build listed for it (a stage that can't settle)
 
-    def image(self, app_id, version, hub_api, force=True):
+    def image(self, app_id, version, hub_api, force=True, hub_level=0):
         from bdh_supervisor.models import ImageRef
 
         if version in self.extra:
@@ -105,7 +106,7 @@ class RegistryCatalog:
     def load(self, force=False):
         return {"build": self.build}
 
-    def check(self, data, app_id, version, hub_api, manifest):
+    def check(self, data, app_id, version, hub_api, manifest, hub_level=0):
         return {"ref": self.image(app_id, version, hub_api), "newer": False, "blocked": "", "widened": []}
 
 
@@ -400,6 +401,19 @@ async def test_hello_end_to_end(env):
     assert env_vars["BDH_IMAGE_DIGEST"] == images["hello"][0].split("@", 1)[1], env_vars
     assert env_vars["BDH_IMAGE_DIGEST"] in pulled, (env_vars["BDH_IMAGE_DIGEST"], pulled)
 
+    # The hub's HA fence evidence (#116), from the real container: GET /apps/<id> (plain and settled)
+    # reports what Docker runs, the image it was created from and the fingerprint of the token in
+    # its env, computed here independently from what Docker reports. The list view never inspects.
+    want_id = hashlib.sha256(env_vars["BDH_APP_TOKEN"].encode()).hexdigest()[:16]
+    assert env_vars["BDH_APP_TOKEN"] == TOKEN and want_id == hashlib.sha256(TOKEN.encode()).hexdigest()[:16]
+    for settled in (False, True):
+        view = await manager.status(APP, settled=settled)
+        assert view["running"] is True, view
+        assert view["container_image"] == attrs["Config"]["Image"] == images["hello"][0], view
+        assert view["container_token_id"] == want_id and view["token_id"] == want_id, view
+    listed = manager.view(manager.apps[APP])
+    assert "container_image" not in listed and "container_token_id" not in listed
+
     # The hub's view: unsigned requests are refused, signed ones work.
     status, _ = _get(upstream, "/_bdh/health", signed=False)
     assert status == 200
@@ -441,6 +455,8 @@ async def test_hello_end_to_end(env):
     # Lifecycle.
     assert (await manager.stop(APP))["app_id"] == APP
     assert not driver.state(APP).running
+    stopped = await manager.status(APP)
+    assert stopped["running"] is False, stopped  # the hub refuses scoped calls for it
     assert driver.logs(APP, 50), "no logs"
 
 

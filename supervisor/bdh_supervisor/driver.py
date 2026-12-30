@@ -30,6 +30,11 @@ class ContainerState:
     oom_killed: bool = False
     started_at: str = ""
     image_id: str = ""
+    # From the same inspection: the image reference the app container was
+    # created from and the fingerprint of the token it was handed (never
+    # the token): the evidence the hub's HA fence checks.
+    image_ref: str = ""
+    token_id: str | None = None
     status: str = "missing"
     # The fingerprint of the app token the container was started with (token_fingerprint), "" if
     # unknown.
